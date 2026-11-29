@@ -1132,7 +1132,10 @@ namespace sogen
                     c.emu, process_information, process_information_length, return_length,
                     [&](SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>& information) {
                         const auto& executable = *c.win_emu.mod_manager.executable;
-                        if (executable.machine == IMAGE_FILE_MACHINE_I386)
+                        const auto dos_header = c.emu.read_memory<PEDosHeader_t>(executable.image_base);
+                        const auto magic = c.emu.read_memory<uint16_t>(executable.image_base + dos_header.e_lfanew + sizeof(uint32_t) +
+                                                                       sizeof(PEFileHeader_t));
+                        if (magic == PEOptionalHeader_t<uint32_t>::k_Magic)
                         {
                             fill_image_information<uint32_t>(c, executable, information);
                         }

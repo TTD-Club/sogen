@@ -274,6 +274,11 @@ namespace sogen
 
             if (handle_store && handle_store->erase(h))
             {
+                if (closing)
+                {
+                    update_reparse_points_after_close(c.proc, *closing);
+                }
+
                 if (section_view_storage_id != 0)
                 {
                     c.proc.section_views.release_storage(section_view_storage_id);

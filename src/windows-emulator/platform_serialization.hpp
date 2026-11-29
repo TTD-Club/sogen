@@ -23,10 +23,9 @@ namespace sogen
     {
         buffer.write_zero_padded(value, &EMU_SOUNDSENTRY::cbSize, &EMU_SOUNDSENTRY::dwFlags, &EMU_SOUNDSENTRY::iFSTextEffect,
                                  &EMU_SOUNDSENTRY::iFSTextEffectMSec, &EMU_SOUNDSENTRY::iFSTextEffectColorBits,
-                                 &EMU_SOUNDSENTRY::iFSGrafEffect, &EMU_SOUNDSENTRY::iFSGrafEffectMSec,
-                                 &EMU_SOUNDSENTRY::iFSGrafEffectColor, &EMU_SOUNDSENTRY::iWindowsEffect,
-                                 &EMU_SOUNDSENTRY::iWindowsEffectMSec, &EMU_SOUNDSENTRY::lpszWindowsEffectDLL,
-                                 &EMU_SOUNDSENTRY::iWindowsEffectOrdinal);
+                                 &EMU_SOUNDSENTRY::iFSGrafEffect, &EMU_SOUNDSENTRY::iFSGrafEffectMSec, &EMU_SOUNDSENTRY::iFSGrafEffectColor,
+                                 &EMU_SOUNDSENTRY::iWindowsEffect, &EMU_SOUNDSENTRY::iWindowsEffectMSec,
+                                 &EMU_SOUNDSENTRY::lpszWindowsEffectDLL, &EMU_SOUNDSENTRY::iWindowsEffectOrdinal);
     }
 
     // A union of a status and a pointer: the pointer covers both.

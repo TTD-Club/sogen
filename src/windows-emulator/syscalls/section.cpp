@@ -187,7 +187,7 @@ namespace sogen
 
             // The named (non-image) section of that name; image sections carry their module's name instead.
             std::optional<handle_store<handle_types::section, section>::index_type> find_named_section(process_context& process,
-                                                                                                           const std::u16string_view name)
+                                                                                                       const std::u16string_view name)
             {
                 for (auto& [index, section] : process.sections)
                 {

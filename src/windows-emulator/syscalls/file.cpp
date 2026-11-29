@@ -837,7 +837,8 @@ namespace sogen
                 // directory).
                 std::error_code ec{};
                 if (existing && !onto_itself && (existing->st_mode & S_IFMT) == S_IFDIR &&
-                    !std::filesystem::equivalent(c.win_emu.file_sys.translate(source_path).value_or(std::filesystem::path{}), c.win_emu.file_sys.translate(new_path).value_or(std::filesystem::path{}), ec))
+                    !std::filesystem::equivalent(c.win_emu.file_sys.translate(source_path).value_or(std::filesystem::path{}),
+                                                 c.win_emu.file_sys.translate(new_path).value_or(std::filesystem::path{}), ec))
                 {
                     return STATUS_ACCESS_DENIED;
                 }
@@ -1102,7 +1103,8 @@ namespace sogen
             const auto host_reparse_points = file_sys.is_host_mode();
             const auto exact = !file_mask.empty() && file_mask.find_first_of(u"*?<>\"") == std::u16string_view::npos;
             const auto host_entries = host_reparse_points
-                                          ? compat_host_entries(file_sys.translate(win_path).value_or(std::filesystem::path{}), exact ? std::u16string(file_mask) : u"*")
+                                          ? compat_host_entries(file_sys.translate(win_path).value_or(std::filesystem::path{}),
+                                                                exact ? std::u16string(file_mask) : u"*")
                                           : std::map<std::u16string, compat_host_entry>{};
             const auto make_file_entry = [deterministic_time, host_reparse_points,
                                           &host_entries](const std::filesystem::path& file_path, const bool is_directory,

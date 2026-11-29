@@ -790,8 +790,8 @@ namespace sogen
             {
                 auto request = read_request(win_emu, c);
                 const auto spm_api_number = request ? spm_api(*request) : std::nullopt;
-                if (spm_api_number == spm_query_context_attributes && writer.pointer_size() == utils::aligned_binary_writer::pointer_size_64 &&
-                    writer.offset() == 0x18)
+                if (spm_api_number == spm_query_context_attributes &&
+                    writer.pointer_size() == utils::aligned_binary_writer::pointer_size_64 && writer.offset() == 0x18)
                 {
                     uint32_t message_length{};
                     uint64_t message_count{};

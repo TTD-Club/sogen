@@ -1815,7 +1815,8 @@ namespace sogen
 
             if (!file.is_open())
             {
-                file.open(win_emu.file_sys.translate(windows_path{view.file_name}).value_or(std::filesystem::path{}), std::ios::in | std::ios::out | std::ios::binary);
+                file.open(win_emu.file_sys.translate(windows_path{view.file_name}).value_or(std::filesystem::path{}),
+                          std::ios::in | std::ios::out | std::ios::binary);
                 if (!file)
                 {
                     return;

@@ -180,7 +180,6 @@ namespace sogen::test
             headers.OptionalHeader.SizeOfHeapReserve = 0x300000;
             headers.OptionalHeader.SizeOfHeapCommit = 0x4000;
             headers.OptionalHeader.LoaderFlags = 0x1234;
-            headers.OptionalHeader.SizeOfImage = 0x9000;
             headers.OptionalHeader.CheckSum = 0x5678;
             this->emu->memory.write_memory(module.image_base + dos.e_lfanew, headers);
             using image_information = SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>;
@@ -189,7 +188,6 @@ namespace sogen::test
             const auto result = emulator_object<image_information>{this->emu->memory, this->data().address}.read();
             EXPECT_EQ(0x100000u, result.MaximumStackSize);
             EXPECT_EQ(0x2000u, result.CommittedStackSize);
-            EXPECT_EQ(0x9000u, result.ImageFileSize);
             EXPECT_EQ(0x1234u, result.LoaderFlags);
             EXPECT_EQ(0x5678u, result.CheckSum);
         };

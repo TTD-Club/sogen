@@ -1399,8 +1399,7 @@ namespace sogen
             buffer.write(this->renamed_to);
             buffer.write(this->host_path.u16string());
             buffer.write(this->handle);
-            buffer.write_zero_padded_vector(this->change_watches, &directory_change_watch::thread_id, &directory_change_watch::event,
-                                            &directory_change_watch::io_status_block);
+            buffer.write_vector(this->change_watches);
             buffer.write_optional(this->completion_association);
             buffer.write(this->completion_notification_flags);
         }

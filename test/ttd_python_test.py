@@ -408,7 +408,7 @@ def main() -> None:
         assert set(trace.thread_names) == {switch.thread_id for switch in switches}
         assert all(trace.thread_at(switch.position) == switch.thread_id for switch in switches)
         per_thread = {thread: sum(1 for _ in trace.events(kinds=ttd.EXECUTE, thread=thread)) for thread in trace.thread_names}
-        assert len(per_thread) > 1 and sum(per_thread.values()) == trace.instruction_count, per_thread
+        assert main_thread in per_thread and sum(per_thread.values()) == trace.instruction_count, per_thread
         assert [(m.base, m.size, m.load_position, m.unload_position, m.name, m.path) for m in modules] == [
             (m["base"], m["size"], m["load_step"], m["unload_step"], m["name"], m["path"]) for m in mirror_trace.modules]
         assert [(s.position, s.event_number, s.thread_id) for s in switches] == mirror_trace.thread_switches

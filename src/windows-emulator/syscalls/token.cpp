@@ -1356,8 +1356,7 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                const auto level = anonymous ? SecurityAnonymous : SecurityImpersonation;
-                emulator_object<SECURITY_IMPERSONATION_LEVEL>{c.emu, token_information}.write(level);
+                emulator_object<SECURITY_IMPERSONATION_LEVEL>{c.emu, token_information}.write(SecurityImpersonation);
                 return STATUS_SUCCESS;
             }
 

@@ -236,6 +236,9 @@ namespace sogen
             void write_zero_padded(const T& object, Members T::*... members)
             {
                 static_assert(std::is_trivially_copyable_v<T>);
+                static_assert(!Serializable<T> && !detail::has_deserialize_function<T>::value &&
+                                  !detail::has_deserializer_constructor<T>::value,
+                              "Type deserializes itself: write it with its own serializer");
                 std::array<std::byte, sizeof(T)> bytes{};
                 copy_members(object, bytes.data(), members...);
                 this->write(bytes.data(), bytes.size());
@@ -247,6 +250,9 @@ namespace sogen
             void write_zero_padded_vector(const std::vector<T>& vec, Members T::*... members)
             {
                 static_assert(std::is_trivially_copyable_v<T>);
+                static_assert(!Serializable<T> && !detail::has_deserialize_function<T>::value &&
+                                  !detail::has_deserializer_constructor<T>::value,
+                              "Type deserializes itself: write it with its own serializer");
                 this->write(static_cast<uint64_t>(vec.size()));
 
                 std::vector<std::byte> bytes(vec.size() * sizeof(T));
