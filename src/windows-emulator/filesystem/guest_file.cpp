@@ -256,7 +256,8 @@ namespace sogen
 
         if (this->host_reparse_point_)
         {
-            FILE* native_file = compat_open_reparse_point(this->file_sys_->translate(this->path_), is_write_open_mode(mode));
+            FILE* native_file = compat_open_reparse_point(this->file_sys_->translate(this->path_).value_or(std::filesystem::path{}),
+                                                          is_write_open_mode(mode));
             if (!native_file)
             {
                 throw std::runtime_error("Failed to reopen reparse point " + this->path_.string());

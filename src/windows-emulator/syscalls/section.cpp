@@ -3,6 +3,7 @@
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
 #include "../memory_manager.hpp"
+#include "../module/module_mapping.hpp"
 
 #include <utils/io.hpp>
 
@@ -185,14 +186,15 @@ namespace sogen
             }
 
             // The named (non-image) section of that name; image sections carry their module's name instead.
-            std::optional<handle> find_named_section(process_context& process, const std::u16string_view name)
+            std::optional<handle_store<handle_types::section, section>::index_type> find_named_section(process_context& process,
+                                                                                                       const std::u16string_view name)
             {
                 for (auto& [index, section] : process.sections)
                 {
                     if (!section.is_image() && !section.name.empty() &&
                         utils::string::equals_ignore_case(std::u16string_view{section.name}, name))
                     {
-                        return process.sections.make_handle(index);
+                        return index;
                     }
                 }
 
@@ -325,14 +327,20 @@ namespace sogen
         }
 
         NTSTATUS handle_NtCreateSection(const syscall_context& c, const emulator_object<handle> section_handle,
-                                        const ACCESS_MASK /*desired_access*/,
+                                        const ACCESS_MASK desired_access,
                                         const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                         const emulator_object<ULARGE_INTEGER> maximum_size, const ULONG section_page_protection,
                                         const ULONG allocation_attributes, const handle file_handle)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             section s{};
             s.section_page_protection = section_page_protection;
             s.allocation_attributes = allocation_attributes;
+            s.granted_access = section::map_generic_access(desired_access);
 
             const auto* file = c.proc.files.get(file_handle);
             if (file)
@@ -359,13 +367,7 @@ namespace sogen
                             return STATUS_OBJECT_NAME_COLLISION;
                         }
 
-                        const auto opened = c.proc.sections.duplicate(*existing);
-                        if (!opened)
-                        {
-                            return STATUS_INVALID_HANDLE;
-                        }
-
-                        section_handle.write(*opened);
+                        section_handle.write(c.proc.sections.open_by_index(*existing, get_handle_attributes(object_attributes)));
                         return STATUS_OBJECT_NAME_EXISTS;
                     }
 
@@ -391,6 +393,11 @@ namespace sogen
                 std::vector<std::byte> file_data;
                 if (c.win_emu.file_sys.read_file(s.file_name, &file_data))
                 {
+                    if (const auto status = check_image(file_data); status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+
                     s.cache_image_info_from_filedata(file_data);
                 }
             }
@@ -409,6 +416,11 @@ namespace sogen
                                           const emulator_object<MEM_EXTENDED_PARAMETER64> extended_parameters,
                                           const ULONG extended_parameter_count)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (const auto status = validate_section_extended_parameters(c, extended_parameters, extended_parameter_count);
                 status != STATUS_SUCCESS)
             {
@@ -423,6 +435,11 @@ namespace sogen
                                       const ACCESS_MASK /*desired_access*/,
                                       const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto attributes = object_attributes.read();
 
             auto filename = read_unicode_string(c.emu, attributes.ObjectName);
@@ -477,11 +494,9 @@ namespace sogen
                                attributes.RootDirectory == KNOWN_DLLS_DIRECTORY ||
                                utils::string::starts_with_ignore_case(filename_sv, u"\\KnownDlls\\"sv);
 
-            if (!is_knowndll && attributes.RootDirectory != BASE_NAMED_OBJECTS_DIRECTORY)
+            if (!is_knowndll && !attributes.RootDirectory && !filename_sv.starts_with(u'\\'))
             {
-                c.win_emu.log.error("Unsupported section: %s\n", u16_to_u8(filename_sv).c_str());
-                c.emu.stop();
-                return STATUS_NOT_SUPPORTED;
+                return STATUS_OBJECT_PATH_SYNTAX_BAD;
             }
 
             if (is_knowndll)
@@ -512,16 +527,14 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
-            // Another reference to the section, so that closing either handle leaves the other open.
+            if (attributes.RootDirectory && attributes.RootDirectory != BASE_NAMED_OBJECTS_DIRECTORY)
+            {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+
             if (const auto existing = find_named_section(c.proc, filename))
             {
-                const auto opened = c.proc.sections.duplicate(*existing);
-                if (!opened)
-                {
-                    return STATUS_INVALID_HANDLE;
-                }
-
-                section_handle.write(*opened);
+                section_handle.write(c.proc.sections.open_by_index(*existing, get_handle_attributes(object_attributes)));
                 return STATUS_SUCCESS;
             }
 
@@ -669,17 +682,14 @@ namespace sogen
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                if (section_entry->view_storage_id == 0 && section_entry->backing_address == 0 &&
-                    section_entry->allocation_attributes != SEC_RESERVE && c.win_emu.memory.can_alias_host_memory_anywhere())
+                try
                 {
-                    try
-                    {
-                        section_entry->view_storage_id = c.proc.section_views.create_storage(backing_size);
-                    }
-                    catch (const std::bad_alloc&)
-                    {
-                        return STATUS_NO_MEMORY;
-                    }
+                    c.proc.section_view_storage(*section_entry, c.win_emu.memory.can_alias_host_memory_anywhere(),
+                                                c.win_emu.processes() != nullptr);
+                }
+                catch (const std::bad_alloc&)
+                {
+                    return STATUS_NO_MEMORY;
                 }
 
                 if (section_entry->view_storage_id != 0)
@@ -724,7 +734,7 @@ namespace sogen
             }
 
             // File-backed section: map a fresh copy of the file contents, including what open handles wrote and still buffer.
-            const auto host_path = c.win_emu.file_sys.translate(section_entry->file_name);
+            const auto host_path = c.win_emu.file_sys.translate(section_entry->file_name).value_or(std::filesystem::path{});
             for (const auto& open_file : c.proc.files | std::views::values)
             {
                 // The paths may differ in case (a handle keeps the path it was opened with).

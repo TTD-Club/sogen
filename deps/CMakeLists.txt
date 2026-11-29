@@ -167,3 +167,7 @@ set(USE_SHARED_MBEDTLS_LIBRARY OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
 set(MBEDTLS_USER_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/mbedtls_user_config.h")
 add_subdirectory(mbedtls EXCLUDE_FROM_ALL)
+
+if(SOGEN_ENABLE_SYMBOLS)
+  include(symbol-libraries.cmake)
+endif()

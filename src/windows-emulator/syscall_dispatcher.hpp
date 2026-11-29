@@ -106,6 +106,7 @@ namespace sogen
     {
         cbt_create,
         creation_messages,
+        min_max_info,
     };
 
     struct window_create_state : completion_state
@@ -120,6 +121,8 @@ namespace sogen
         std::vector<uint64_t> converted_create_struct_text{};
         std::vector<qmsg> message_queue{};
         window_show_data show_data{};
+        int requested_width{};
+        int requested_height{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -134,6 +137,8 @@ namespace sogen
             buffer.write_vector(this->converted_create_struct_text);
             buffer.write_vector(this->message_queue);
             this->show_data.serialize(buffer);
+            buffer.write(this->requested_width);
+            buffer.write(this->requested_height);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -148,6 +153,8 @@ namespace sogen
             buffer.read_vector(this->converted_create_struct_text);
             buffer.read_vector(this->message_queue);
             this->show_data.deserialize(buffer);
+            buffer.read(this->requested_width);
+            buffer.read(this->requested_height);
         }
     };
 
@@ -334,8 +341,11 @@ namespace sogen
         UINT message{};
         uint64_t scratch_text{}; // guest buffer holding a re-encoded text payload; freed on completion
         bool dispatching_result_callback{};
+        bool dispatching_nested_send{};
         bool destroying_window{};
         window_destroy_data destruction{};
+        emulator_stack_allocation min_max_info_alloc{};
+        uint64_t result_info{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -344,8 +354,11 @@ namespace sogen
             buffer.write(this->message);
             buffer.write(this->scratch_text);
             buffer.write(this->dispatching_result_callback);
+            buffer.write(this->dispatching_nested_send);
             buffer.write(this->destroying_window);
             this->destruction.serialize(buffer);
+            buffer.write(this->min_max_info_alloc);
+            buffer.write(this->result_info);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -354,8 +367,11 @@ namespace sogen
             buffer.read(this->message);
             buffer.read(this->scratch_text);
             buffer.read(this->dispatching_result_callback);
+            buffer.read(this->dispatching_nested_send);
             buffer.read(this->destroying_window);
             this->destruction.deserialize(buffer);
+            buffer.read(this->min_max_info_alloc);
+            buffer.read(this->result_info);
         }
     };
 
@@ -401,19 +417,47 @@ namespace sogen
         }
     };
 
-    struct get_message_hook_state : completion_state
+    enum class message_retrieval_callback : uint8_t
     {
+        get_message_hook,
+        sent_message,
+    };
+
+    struct message_retrieval_state : completion_state
+    {
+        message_retrieval_callback callback{};
         msg message{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
+            buffer.write(this->callback);
             buffer.write(this->message);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
+            buffer.read(this->callback);
             buffer.read(this->message);
+        }
+    };
+
+    struct hook_call_state : completion_state
+    {
+        int hook_id{};
+        std::vector<uint64_t> converted_text{};
+
+      private:
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->hook_id);
+            buffer.write_vector(this->converted_text);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->hook_id);
+            buffer.read_vector(this->converted_text);
         }
     };
 
@@ -430,7 +474,8 @@ namespace sogen
         void dispatch(windows_emulator& win_emu, vcpu_context& vcpu);
         static void dispatch_callback(windows_emulator& win_emu, std::string& syscall_name);
         dispatch_result dispatch_completion(windows_emulator& win_emu, vcpu_context& vcpu, callback_id callback_id,
-                                            completion_state* completion_state, const user_callback_result& callback_result);
+                                            completion_state* completion_state, const user_callback_result& callback_result,
+                                            uint64_t trap_stack_pointer);
 
         void serialize(utils::buffer_serializer& buffer) const;
         void deserialize(utils::buffer_deserializer& buffer);

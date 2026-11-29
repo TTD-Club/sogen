@@ -60,11 +60,10 @@ namespace sogen
 
         bool read_file(const windows_path& path, std::vector<std::byte>* data) const;
         std::vector<std::byte> read_file(const windows_path& path) const;
+        static bool read_file(i_file& file, std::vector<std::byte>* data);
+        std::optional<std::filesystem::path> translate(const windows_path& path) const;
 
         friend struct file_system_test_access;
-
-        // Returns an empty path if no mount resolves the guest path.
-        std::filesystem::path translate(const windows_path& path) const;
 
         // The host path at which to create `win_path`, a new entry the guest named `spelled` (see spell_created_leaf).
         std::filesystem::path translate_for_creation(const windows_path& win_path, std::u16string_view spelled, bool renamed = false) const;

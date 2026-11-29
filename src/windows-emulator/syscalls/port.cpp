@@ -147,7 +147,8 @@ namespace sogen
             {
                 return STATUS_PORT_DISCONNECTED;
             }
-            const auto key = static_cast<uint32_t>(port_handle.bits & 0xffffffff);
+            const auto port_reference = c.proc.ports.reference_of(port_handle);
+            const auto key = port_reference ? port_reference->index : 0;
             const auto replies = c.proc.pending_alpc_reply_views.find(key);
             if (replies != c.proc.pending_alpc_reply_views.end())
             {
@@ -223,6 +224,11 @@ namespace sogen
                                          const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                          const emulator_object<ALPC_PORT_ATTRIBUTES<EmulatorTraits<Emu64>>> port_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (!port_handle)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -237,7 +243,7 @@ namespace sogen
                 if (attributes.ObjectName)
                 {
                     emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> name{c.emu, attributes.ObjectName};
-                    port_name = std::u16string(read_unicode_string(c.emu, name));
+                    port_name = read_unicode_string(c.emu, name);
                 }
             }
 
@@ -269,6 +275,11 @@ namespace sogen
                                           const emulator_pointer /*in_message_attributes*/,
                                           const emulator_object<LARGE_INTEGER> /*timeout*/)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             auto port_name = read_unicode_string(c.emu, server_port_name);
             c.win_emu.callbacks.on_generic_access("Connecting port", port_name);
             port_creation_data data{};
@@ -300,6 +311,16 @@ namespace sogen
             const emulator_object<EmulatorTraits<Emu64>::SIZE_T> buffer_length, const emulator_pointer out_message_attributes,
             const emulator_pointer in_message_attributes, const emulator_object<LARGE_INTEGER> timeout)
         {
+            if (const auto status = validate_object_attributes(connection_port_object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            if (const auto status = validate_object_attributes(client_port_object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (!connection_port_object_attributes)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -503,23 +524,6 @@ namespace sogen
 
         // The received message's attributes say what it carries: a reply without a view must not keep the view the
         // same attribute buffer described when it was sent.
-        void clear_received_view_attribute(const emulator_object<ALPC_MESSAGE_ATTRIBUTES>& attributes)
-        {
-            if (!attributes)
-            {
-                return;
-            }
-
-            auto header = attributes.try_read();
-            if (!header || (header->ValidAttributes & ALPC_MESSAGE_VIEW_ATTRIBUTE) == 0)
-            {
-                return;
-            }
-
-            header->ValidAttributes &= ~ALPC_MESSAGE_VIEW_ATTRIBUTE;
-            attributes.try_write(*header);
-        }
-
         bool write_reply_view_attribute(const syscall_context& c, const emulator_object<ALPC_MESSAGE_ATTRIBUTES>& attributes,
                                         const uint64_t view_base, const uint64_t view_size)
         {
@@ -563,6 +567,27 @@ namespace sogen
                 (header.ValidAttributes & (ALPC_MESSAGE_CONTEXT_ATTRIBUTE | ALPC_MESSAGE_HANDLE_ATTRIBUTE)) | ALPC_MESSAGE_VIEW_ATTRIBUTE;
             attributes.write(header);
             return true;
+        }
+
+        // AlpcpExposeAttributes starts every receive with no valid attributes, and each attribute the message exposes sets
+        // its own bit. Callers usually receive the reply into the attributes they sent the request with, so keeping the
+        // request's bits would report a view or handles the reply does not carry (rpcrt4 then reads a reply without a view
+        // as a malformed small response).
+        NTSTATUS reset_reply_attributes(const emulator_object<ALPC_MESSAGE_ATTRIBUTES>& attributes)
+        {
+            if (!attributes)
+            {
+                return STATUS_SUCCESS;
+            }
+
+            auto header = attributes.try_read();
+            if (!header)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            header->ValidAttributes = 0;
+            return attributes.try_write(*header) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
         }
 
         // Deliver reply handles (e.g. the shared render section in an audio Initialize reply) to the receiver via
@@ -697,7 +722,8 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            const auto port_key = static_cast<uint32_t>(port_handle.bits & 0xFFFFFFFF);
+            const auto port_reference = c.proc.ports.reference_of(port_handle);
+            const auto port_key = port_reference ? port_reference->index : 0;
             if (send_message)
             {
                 const auto send_header = lpc_port_message::read(send_message);
@@ -733,6 +759,17 @@ namespace sogen
                 return context_attribute_status;
             }
 
+            // AlpcpReceiveMessage checks the receive attributes before it takes a message.
+            if (receive_message && receive_message_attributes)
+            {
+                if (const auto status = probe_range(c.win_emu, receive_message_attributes.value(), sizeof(ALPC_MESSAGE_ATTRIBUTES),
+                                                    memory_permission::write);
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+            }
+
             auto result = port->handle_message(c.win_emu, context);
 
             if (receive_message && NT_SUCCESS(result.status))
@@ -745,11 +782,14 @@ namespace sogen
                     throw std::runtime_error("Unexpected success result returned by port handler");
                 }
 
-                if (result.view_payload.empty())
+                // The send attributes were read before the request was handled, so the receive buffer, which may be the
+                // same one, can be rebuilt now.
+                if (const auto status = reset_reply_attributes(receive_message_attributes); status != STATUS_SUCCESS)
                 {
-                    clear_received_view_attribute(receive_message_attributes);
+                    return status;
                 }
-                else
+
+                if (!result.view_payload.empty())
                 {
                     const auto allocation_start = c.proc.is_wow64_process ? DEFAULT_ALLOCATION_ADDRESS_32BIT : 0;
                     const auto aligned_view_size = page_align_up(static_cast<uint64_t>(result.view_payload.size()));
@@ -887,11 +927,10 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        template <typename Traits>
         NTSTATUS read_completion_association(const syscall_context& c, const emulator_pointer port_information, const uint32_t length,
                                              uint64_t& completion_key, handle& completion_port)
         {
-            ALPC_PORT_ASSOCIATE_COMPLETION_PORT<Traits> association{};
+            ALPC_PORT_ASSOCIATE_COMPLETION_PORT<EmulatorTraits<Emu64>> association{};
             if (length < sizeof(association))
             {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -924,10 +963,7 @@ namespace sogen
 
             uint64_t completion_key{};
             handle completion_port{};
-            const auto status =
-                c.proc.is_wow64_process
-                    ? read_completion_association<EmulatorTraits<Emu32>>(c, port_information, length, completion_key, completion_port)
-                    : read_completion_association<EmulatorTraits<Emu64>>(c, port_information, length, completion_key, completion_port);
+            const auto status = read_completion_association(c, port_information, length, completion_key, completion_port);
             if (status != STATUS_SUCCESS)
             {
                 return status;
@@ -967,6 +1003,83 @@ namespace sogen
 
             attribute.ContextHandle = internal_port->create_security_context();
             security_attribute.write(attribute);
+            return STATUS_SUCCESS;
+        }
+
+        // NtAlpcCreateResourceReserve hands out the reserve's handle with this bit set, and NtAlpcDeleteResourceReserve rejects
+        // an identifier without it (ntoskrnl.exe 10.0.19041).
+        constexpr ULONG resource_reserve_id_bit = 0x80000000;
+
+        // A reserve guarantees the kernel can deliver the reply to an asynchronous request. Replies here are queued without a
+        // memory budget, so a reserve only has to be a valid identifier on its port.
+        NTSTATUS handle_NtAlpcCreateResourceReserve(const syscall_context& c, const handle port_handle, const ULONG flags,
+                                                    const uint64_t message_size, const emulator_object<ULONG> resource_id)
+        {
+            // AlpcpCreateReserve: a reserve holds at least a PORT_MESSAGE header and at most the largest ALPC message.
+            constexpr uint64_t minimum_message_size = 0x28;
+            constexpr uint64_t maximum_message_size = 0xFFD7;
+
+            if (flags != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (const auto status = probe_range(c.win_emu, resource_id.value(), sizeof(ULONG), memory_permission::write);
+                status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            auto* port = c.proc.ports.get(port_handle);
+            if (!port)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (message_size > maximum_message_size)
+            {
+                return STATUS_BUFFER_OVERFLOW;
+            }
+
+            if (message_size < minimum_message_size)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto* internal_port = port->get_internal_port();
+            if (internal_port->disconnected)
+            {
+                return STATUS_PORT_DISCONNECTED;
+            }
+
+            const auto reserve = internal_port->next_resource_reserve;
+            internal_port->next_resource_reserve += 4;
+            internal_port->resource_reserves.push_back(reserve);
+            resource_id.write(static_cast<ULONG>(reserve) | resource_reserve_id_bit);
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtAlpcDeleteResourceReserve(const syscall_context& c, const handle port_handle, const ULONG flags,
+                                                    const ULONG resource_id)
+        {
+            if (flags != 0 || (resource_id & resource_reserve_id_bit) == 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto* port = c.proc.ports.get(port_handle);
+            if (!port)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            auto& reserves = port->get_internal_port()->resource_reserves;
+            const auto reserve = std::ranges::find(reserves, static_cast<uint64_t>(resource_id & ~resource_reserve_id_bit));
+            if (reserve == reserves.end())
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            reserves.erase(reserve);
             return STATUS_SUCCESS;
         }
 

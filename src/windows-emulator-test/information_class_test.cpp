@@ -1,5 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -164,6 +163,39 @@ namespace sogen::test
         }
     }
 
+    TEST_F(InformationClassTest, ProcessImageInformationReadsTheImageOptionalHeaderFormat)
+    {
+        mapped_module module{};
+        module.image_base = this->storage + 0x400;
+        this->emu->mod_manager.executable = &module;
+        PEDosHeader_t dos{};
+        dos.e_lfanew = 0x100;
+        this->emu->memory.write_memory(module.image_base, dos);
+
+        const auto check = [&]<typename T>() {
+            PENTHeaders_t<T> headers{};
+            headers.OptionalHeader.Magic = PEOptionalHeader_t<T>::k_Magic;
+            headers.OptionalHeader.SizeOfStackReserve = 0x100000;
+            headers.OptionalHeader.SizeOfStackCommit = 0x2000;
+            headers.OptionalHeader.SizeOfHeapReserve = 0x300000;
+            headers.OptionalHeader.SizeOfHeapCommit = 0x4000;
+            headers.OptionalHeader.LoaderFlags = 0x1234;
+            headers.OptionalHeader.CheckSum = 0x5678;
+            this->emu->memory.write_memory(module.image_base + dos.e_lfanew, headers);
+            using image_information = SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>;
+            ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessImageInformation,
+                                                          {.address = this->data().address, .length = sizeof(image_information)}));
+            const auto result = emulator_object<image_information>{this->emu->memory, this->data().address}.read();
+            EXPECT_EQ(0x100000u, result.MaximumStackSize);
+            EXPECT_EQ(0x2000u, result.CommittedStackSize);
+            EXPECT_EQ(0x1234u, result.LoaderFlags);
+            EXPECT_EQ(0x5678u, result.CheckSum);
+        };
+        check.operator()<uint32_t>();
+        check.operator()<uint64_t>();
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);
@@ -239,6 +271,24 @@ namespace sogen::test
         const emulator_object<ULONG> fields{this->emu->memory, this->data().address};
         EXPECT_NE(0u, fields.read(0));
         EXPECT_EQ(fields.read(0), fields.read(1));
+    }
+
+    // The output's probe takes a guard page's guard and fails the query with STATUS_GUARD_PAGE_VIOLATION; the next query
+    // finds an ordinary page (19041 on the host).
+    TEST_F(InformationClassTest, QueryProcessOutputOnAGuardPageFailsWithItsGuard)
+    {
+        constexpr uint32_t io_counters_size = 6 * sizeof(uint64_t);
+        const auto guarded = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto guard = [&] {
+            return this->emu->memory.protect_memory(guarded, 0x1000,
+                                                    nt_memory_permission(memory_permission::read_write, memory_permission_ext::guard));
+        };
+
+        ASSERT_TRUE(guard());
+        EXPECT_EQ(STATUS_GUARD_PAGE_VIOLATION,
+                  this->query_process(CURRENT_PROCESS, ProcessIoCounters, {.address = guarded, .length = io_counters_size}));
+        EXPECT_EQ(STATUS_SUCCESS,
+                  this->query_process(CURRENT_PROCESS, ProcessIoCounters, {.address = guarded, .length = io_counters_size}));
     }
 
     TEST_F(InformationClassTest, SetProcessRejectsClassesPastTheLastOneBeforeLookingAtTheHandle)

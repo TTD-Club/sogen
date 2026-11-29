@@ -1,10 +1,13 @@
 #include "../std_include.hpp"
 #include "../emulator_utils.hpp"
+#include "../io_completion_wait.hpp"
 #include "../syscall_utils.hpp"
 #include "utils/io.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cstddef>
+#include <cstring>
 #include <utils/finally.hpp>
 #include <utils/wildcard.hpp>
 #include "utils/stat.hpp"
@@ -13,6 +16,8 @@
 
 #include "../devices/named_pipe.hpp"
 #include "../filesystem/host_directory_provider.hpp"
+#include "../devices/console.hpp"
+#include "../devices/mountmgr.hpp"
 
 namespace sogen
 {
@@ -186,7 +191,7 @@ namespace sogen
                     return std::nullopt;
                 }
 
-                return compat_reparse_data(c.win_emu.file_sys.translate(windows_path(path)));
+                return compat_reparse_data(c.win_emu.file_sys.translate(windows_path(path)).value_or(std::filesystem::path{}));
             }
 
             // The tag of the reparse point at `path`, 0 for none.
@@ -747,7 +752,7 @@ namespace sogen
                     return STATUS_ACCESS_DENIED;
                 }
 
-                const auto source = c.win_emu.file_sys.translate(f->name);
+                const auto source = c.win_emu.file_sys.translate(f->name).value_or(std::filesystem::path{});
                 const auto target = c.win_emu.file_sys.translate_for_creation(*link_name, *link_name);
                 std::error_code ec{};
                 if (std::filesystem::is_directory(source, ec))
@@ -832,7 +837,8 @@ namespace sogen
                 // directory).
                 std::error_code ec{};
                 if (existing && !onto_itself && (existing->st_mode & S_IFMT) == S_IFDIR &&
-                    !std::filesystem::equivalent(c.win_emu.file_sys.translate(source_path), c.win_emu.file_sys.translate(new_path), ec))
+                    !std::filesystem::equivalent(c.win_emu.file_sys.translate(source_path).value_or(std::filesystem::path{}),
+                                                 c.win_emu.file_sys.translate(new_path).value_or(std::filesystem::path{}), ec))
                 {
                     return STATUS_ACCESS_DENIED;
                 }
@@ -850,9 +856,9 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                if (!is_readable_range(c.win_emu.memory, file_information, length))
+                if (const auto status = probe_range(c.win_emu, file_information, length, memory_permission::read); status != STATUS_SUCCESS)
                 {
-                    return STATUS_ACCESS_VIOLATION;
+                    return status;
                 }
 
                 if (!(f->access_mask & DELETE))
@@ -876,9 +882,9 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                if (!is_readable_range(c.win_emu.memory, file_information, length))
+                if (const auto status = probe_range(c.win_emu, file_information, length, memory_permission::read); status != STATUS_SUCCESS)
                 {
-                    return STATUS_ACCESS_VIOLATION;
+                    return status;
                 }
 
                 const auto info = c.emu.read_memory<FILE_DISPOSITION_INFORMATION_EX>(file_information);
@@ -1097,7 +1103,8 @@ namespace sogen
             const auto host_reparse_points = file_sys.is_host_mode();
             const auto exact = !file_mask.empty() && file_mask.find_first_of(u"*?<>\"") == std::u16string_view::npos;
             const auto host_entries = host_reparse_points
-                                          ? compat_host_entries(file_sys.translate(win_path), exact ? std::u16string(file_mask) : u"*")
+                                          ? compat_host_entries(file_sys.translate(win_path).value_or(std::filesystem::path{}),
+                                                                exact ? std::u16string(file_mask) : u"*")
                                           : std::map<std::u16string, compat_host_entry>{};
             const auto make_file_entry = [deterministic_time, host_reparse_points,
                                           &host_entries](const std::filesystem::path& file_path, const bool is_directory,
@@ -1371,19 +1378,45 @@ namespace sogen
                 }
             });
 
-            const auto ret = [&](const NTSTATUS status, size_t size = 0) {
+            const auto ret = [&](const NTSTATUS status, uint64_t size = 0) {
                 block->Status = status;
                 block->Information = size;
                 return status;
             };
 
-            const auto write_information = [&](const auto& information) {
-                if (length < sizeof(information))
+            const auto write_information = [&](const uint64_t address, const void* information, const size_t information_size,
+                                               const NTSTATUS status = STATUS_SUCCESS) {
+                if (length < information_size)
                 {
                     return ret(STATUS_INFO_LENGTH_MISMATCH);
                 }
-                c.emu.write_memory(file_information, information);
-                return ret(STATUS_SUCCESS, sizeof(information));
+
+                c.emu.write_memory(address, information, information_size);
+                return ret(status, information_size);
+            };
+
+            const auto write_name_information = [&](const std::u16string_view name, const uint64_t address) {
+                if (length < sizeof(FILE_NAME_INFORMATION))
+                {
+                    return ret(STATUS_INFO_LENGTH_MISMATCH);
+                }
+
+                constexpr auto name_offset = offsetof(FILE_NAME_INFORMATION, FileName);
+                const auto name_length = static_cast<ULONG>(name.size() * sizeof(char16_t));
+                const auto copy_length = std::min<size_t>(name_length, length - name_offset);
+                std::vector<std::byte> information(name_offset + copy_length);
+                std::memcpy(information.data(), &name_length, sizeof(name_length));
+                if (copy_length)
+                {
+                    std::memcpy(information.data() + name_offset, name.data(), copy_length);
+                }
+
+                const auto status = copy_length == name_length ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+                return write_information(address, information.data(), information.size(), status);
+            };
+
+            const auto write_value = [&](const auto& information) {
+                return write_information(file_information, &information, sizeof(information));
             };
 
             // As console handles (ConDrv) answer on Windows 11: these four classes, nothing else. Callers such as Python's
@@ -1394,14 +1427,14 @@ namespace sogen
                 {
                 case FileAccessInformation: {
                     constexpr ACCESS_MASK file_generic_read_write = 0x12019F;
-                    return write_information(FILE_ACCESS_INFORMATION{file_generic_read_write});
+                    return write_value(FILE_ACCESS_INFORMATION{file_generic_read_write});
                 }
                 case FilePositionInformation:
-                    return write_information(FILE_POSITION_INFORMATION{});
+                    return write_value(FILE_POSITION_INFORMATION{});
                 case FileModeInformation:
-                    return write_information(FILE_MODE_INFORMATION{FILE_SYNCHRONOUS_IO_NONALERT});
+                    return write_value(FILE_MODE_INFORMATION{FILE_SYNCHRONOUS_IO_NONALERT});
                 case FileAlignmentInformation:
-                    return write_information(FILE_ALIGNMENT_INFORMATION{FILE_BYTE_ALIGNMENT});
+                    return write_value(FILE_ALIGNMENT_INFORMATION{FILE_BYTE_ALIGNMENT});
                 default:
                     return ret(STATUS_INVALID_DEVICE_REQUEST);
                 }
@@ -1414,15 +1447,38 @@ namespace sogen
                     switch (info_class)
                     {
                     case FileModeInformation:
-                        return write_information(FILE_MODE_INFORMATION{pipe->create_options & FILE_MODE_MASK});
+                        return write_value(FILE_MODE_INFORMATION{pipe->create_options & FILE_MODE_MASK});
                     case FileAccessInformation:
-                        return write_information(FILE_ACCESS_INFORMATION{container->granted_access});
+                        return write_value(FILE_ACCESS_INFORMATION{container->granted_access});
                     case FilePipeInformation:
-                        return write_information(std::array<ULONG, 2>{pipe->read_mode, pipe->completion_mode});
+                        return write_value(std::array<ULONG, 2>{pipe->read_mode, pipe->completion_mode});
                     // A pipe has no position: it reads as 0, and setting it is ignored (so SetFilePointerEx succeeds, and
                     // CPython opens a pipe with open(name, 'w+b')).
                     case FilePositionInformation:
-                        return write_information(FILE_POSITION_INFORMATION{});
+                        return write_value(FILE_POSITION_INFORMATION{});
+                    case FileNameInformation: {
+                        if (length < sizeof(FILE_NAME_INFORMATION))
+                        {
+                            return ret(STATUS_INFO_LENGTH_MISMATCH);
+                        }
+                        if (pipe->is_directory())
+                        {
+                            return ret(STATUS_INVALID_PARAMETER);
+                        }
+                        if (!pipe->server_end && pipe->is_disconnected())
+                        {
+                            return ret(STATUS_PIPE_DISCONNECTED);
+                        }
+
+                        constexpr std::u16string_view prefix = u"\\Device\\NamedPipe\\";
+                        std::u16string_view name = pipe->name;
+                        if (utils::string::starts_with_ignore_case(name, prefix))
+                        {
+                            name.remove_prefix(prefix.size() - 1);
+                        }
+
+                        return write_name_information(name, file_information);
+                    }
                     // The end of a pipe is the data waiting to be read, which SetFilePointerEx(FILE_END) seeks past
                     // (CPython opens a pipe with open(fd, 'a')).
                     case FileStandardInformation: {
@@ -1430,7 +1486,7 @@ namespace sogen
                         information.AllocationSize.QuadPart = static_cast<LONGLONG>(pipe->inbound_quota) + pipe->outbound_quota;
                         information.EndOfFile.QuadPart = pipe->bytes_available();
                         information.NumberOfLinks = 1;
-                        return write_information(information);
+                        return write_information(file_information, &information, sizeof(information));
                     }
                     default:
                         return ret(STATUS_INVALID_INFO_CLASS);
@@ -1621,7 +1677,7 @@ namespace sogen
 
             if (info_class == FileVolumeNameInformation)
             {
-                const auto volume_name = u8_to_u16("\\Device\\HarddiskVolume" + std::to_string(f->drive_number));
+                const auto volume_name = f->volume_device_name();
                 const auto name_bytes = static_cast<uint32_t>(volume_name.size() * sizeof(char16_t));
 
                 const uint32_t required_length = offsetof(FILE_VOLUME_NAME_INFORMATION, DeviceName) + name_bytes;
@@ -1956,42 +2012,13 @@ namespace sogen
             {
                 // In the case the file system keeps, as GetFinalPathNameByHandle reports it.
                 const auto relative_path = c.win_emu.file_sys.true_case(f->name);
-                const auto required_length = static_cast<uint32_t>((relative_path.size() * 2) + offsetof(FILE_NAME_INFORMATION, FileName));
-
-                if (length < sizeof(FILE_NAME_INFORMATION))
+                const auto address = file_information + (all_info ? offsetof(FILE_ALL_INFORMATION, NameInformation) : 0);
+                const auto status = write_name_information(relative_path, address);
+                if (all_info && (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW))
                 {
-                    return ret(STATUS_INFO_LENGTH_MISMATCH);
+                    return ret(STATUS_SUCCESS, all_length + block->Information);
                 }
-
-                const uint32_t copy_length = std::min(length, required_length) - offsetof(FILE_NAME_INFORMATION, FileName);
-
-                auto address = file_information;
-                if (all_info)
-                {
-                    address += offsetof(FILE_ALL_INFORMATION, NameInformation);
-                }
-
-                c.emu.write_memory(address, FILE_NAME_INFORMATION{
-                                                .FileNameLength = static_cast<ULONG>(relative_path.size() * 2),
-                                                .FileName = {},
-                                            });
-
-                c.emu.write_memory(address + offsetof(FILE_NAME_INFORMATION, FileName), relative_path.c_str(), copy_length);
-
-                const uint32_t total_copied = copy_length + offsetof(FILE_NAME_INFORMATION, FileName);
-
-                if (!all_info)
-                {
-                    return ret(total_copied == required_length ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW, total_copied);
-                }
-
-                length -= total_copied;
-                all_length += total_copied;
-            }
-
-            if (all_info)
-            {
-                return ret(STATUS_SUCCESS, all_length);
+                return status;
             }
 
             if (info_class == FileIoCompletionNotificationInformation)
@@ -2016,6 +2043,11 @@ namespace sogen
                                                  const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
                                                  const uint64_t file_information, const uint32_t length, const uint32_t info_class)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (!is_file_information_class(info_class))
             {
                 c.win_emu.log.error("Unsupported NtQueryInformationByName info class: 0x%X\n", info_class);
@@ -2240,14 +2272,13 @@ namespace sogen
             {
                 if (auto* e = c.proc.events.get(event))
                 {
-                    e->signaled = true;
-                    c.win_emu.wake_idle_vcpu();
+                    c.win_emu.signal_event(*e);
                 }
             }
 
             if (apc_routine)
             {
-                c.thread().pending_apcs.push_back({
+                c.thread().queue_user_apc({
                     .flags = 0,
                     .apc_routine = apc_routine,
                     .apc_argument1 = apc_context,
@@ -2274,7 +2305,8 @@ namespace sogen
             }
 
             io_device_context context{c.emu};
-            context.event = make_handle(event);
+            context.event = c.proc.reference_of(make_handle(event));
+            context.event_low_bit = (event & 1) != 0;
             context.apc_context = apc_context;
             context.io_status_block = io_status_block;
             context.completion_port = f.completion_association->completion_port;
@@ -2296,7 +2328,12 @@ namespace sogen
             }
             io_device_context context{c.emu};
             context.source_handle = file_handle;
-            context.event = make_handle(event);
+            context.event = c.proc.reference_of(make_handle(event));
+            if (event != 0 && !context.event)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            context.event_low_bit = (event & 1) != 0;
             context.apc_routine = apc_routine;
             context.apc_context = apc_context;
             context.io_status_block = io_status_block;
@@ -2312,6 +2349,8 @@ namespace sogen
             return pipe->start_io(c.win_emu, container->prepare_io_context(context), reading);
         }
 
+        NTSTATUS check_completion_event(const syscall_context& c, handle event);
+
         NTSTATUS handle_NtReadFile(const syscall_context& c, const handle file_handle, const uint64_t event, const uint64_t apc_routine,
                                    const uint64_t apc_context,
                                    const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, const uint64_t buffer,
@@ -2322,9 +2361,39 @@ namespace sogen
 
             if (file_handle == STDIN_HANDLE)
             {
-                const auto data = c.win_emu.console().read_input(length);
-                commit_file_data(data, c.emu, io_status_block, buffer);
-                return STATUS_SUCCESS;
+                if (const auto status = probe_range(c.win_emu, io_status_block.value(), sizeof(IO_STATUS_BLOCK<EmulatorTraits<Emu64>>),
+                                                    memory_permission::write);
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+                if (length != 0)
+                {
+                    if (const auto status = probe_range(c.win_emu, buffer, length, memory_permission::write); status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+                }
+                if (const auto status = check_completion_event(c, make_handle(event)); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+                io_device_context context{c.emu};
+                context.source_handle = file_handle;
+                context.event = c.proc.reference_of(make_handle(event));
+                if (event != 0 && !context.event)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+                context.event_low_bit = (event & 1) != 0;
+                context.apc_routine = apc_routine;
+                context.apc_context = apc_context;
+                context.io_status_block = io_status_block;
+                context.output_buffer = buffer;
+                context.output_buffer_length = length;
+                context.vcpu = &c.vcpu;
+                context.wow64_io_status_block.set_address(wow64_io_status_block);
+                return read_console_input(c.win_emu, context);
             }
 
             if (const auto* container = c.proc.devices.get(file_handle); container && container->get_internal_device<named_pipe>())
@@ -2419,7 +2488,8 @@ namespace sogen
             template <typename Predicate>
             size_t cancel_change_watches(const syscall_context& c, file& directory, const Predicate& matches)
             {
-                const auto cancelled = std::erase_if(directory.change_watches, [&](const directory_change_watch& watch) {
+                std::vector<object_reference> completion_events{};
+                const auto cancelled = std::erase_if(directory.change_watches, [&](directory_change_watch& watch) {
                     if (!matches(watch))
                     {
                         return false;
@@ -2430,13 +2500,19 @@ namespace sogen
                         write_io_status_block(c, watch.io_status_block, STATUS_CANCELLED);
                     }
 
-                    if (auto* event = c.proc.events.get(watch.event))
-                    {
-                        event->signaled = true;
-                    }
-
+                    completion_events.push_back(watch.event);
                     return true;
                 });
+
+                // Signaling evaluates the released waiters right away, so it runs once the cancelled watches are gone.
+                for (auto& event_reference : completion_events)
+                {
+                    if (auto* event = c.proc.get_object_as<sogen::event>(event_reference))
+                    {
+                        c.win_emu.signal_event(*event);
+                    }
+                    io_completion_wait::release_reference(c.proc, event_reference);
+                }
 
                 if (cancelled != 0)
                 {
@@ -2454,7 +2530,9 @@ namespace sogen
             {
                 return STATUS_INVALID_PARAMETER;
             }
-            const auto resolved = c.proc.resolve_object_pseudo_handle(file_handle, c.vcpu.active_thread);
+            const auto resolved = file_handle == STDIN_HANDLE && c.proc.console_handle.bits
+                                      ? c.proc.console_handle
+                                      : c.proc.resolve_object_pseudo_handle(file_handle, c.vcpu.active_thread);
             if (auto* device = c.proc.devices.get(resolved))
             {
                 device->cancel_io(c.win_emu, 0, c.thread().id);
@@ -2487,7 +2565,9 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            const auto resolved_handle = c.proc.resolve_object_pseudo_handle(file_handle, c.vcpu.active_thread);
+            const auto resolved_handle = file_handle == STDIN_HANDLE
+                                             ? c.proc.console_handle
+                                             : c.proc.resolve_object_pseudo_handle(file_handle, c.vcpu.active_thread);
             auto* device = c.proc.devices.get(resolved_handle);
             if (!device)
             {
@@ -2698,12 +2778,13 @@ namespace sogen
             const auto range_length = static_cast<uint64_t>(lock_length.QuadPart);
             const auto is_exclusive = exclusive_lock != FALSE;
             const auto lock_key = f->handle.path().u16string();
+            const auto owner = c.proc.reference_of(file_handle);
 
             if (const auto lock_it = c.proc.file_locks.find(lock_key); lock_it != c.proc.file_locks.end())
             {
                 for (const auto& existing : lock_it->second.locks)
                 {
-                    if (existing.owner == file_handle || !does_lock_range_overlap(existing, offset, *lock_end))
+                    if (existing.owner == owner || !does_lock_range_overlap(existing, offset, *lock_end))
                     {
                         continue;
                     }
@@ -2725,7 +2806,7 @@ namespace sogen
                 .length = range_length,
                 .key = key,
                 .exclusive = is_exclusive,
-                .owner = file_handle,
+                .owner = owner,
             });
 
             write_lock_io_status(io_status_block, STATUS_SUCCESS);
@@ -2768,8 +2849,9 @@ namespace sogen
             }
 
             auto& locks = lock_it->second.locks;
+            const auto owner = c.proc.reference_of(file_handle);
             const auto entry = std::ranges::find_if(locks, [&](const file_lock_range& existing) {
-                return existing.owner == file_handle && existing.offset == offset && existing.length == range_length && existing.key == key;
+                return existing.owner == owner && existing.offset == offset && existing.length == range_length && existing.key == key;
             });
 
             if (entry == locks.end())
@@ -2983,6 +3065,11 @@ namespace sogen
                                     const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, ULONG share_access,
                                     ULONG create_disposition, ULONG create_options, uint64_t ea_buffer, ULONG ea_length)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             constexpr ULONG file_opened = 1;
 
             if (create_options & FILE_DELETE_ON_CLOSE && !(desired_access & DELETE))
@@ -3192,7 +3279,7 @@ namespace sogen
                 return STATUS_ACCESS_DENIED;
             }
 
-            f.host_path = file_sys.translate(path);
+            f.host_path = file_sys.translate(path).value_or(std::filesystem::path{});
             const auto existing_stat = file_sys.stat(path);
             const bool file_exists = existing_stat.has_value();
 
@@ -3370,6 +3457,11 @@ namespace sogen
                                                   const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                                   const emulator_object<FILE_NETWORK_OPEN_INFORMATION> file_information)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (!object_attributes)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -3451,6 +3543,11 @@ namespace sogen
                                               const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                               const emulator_object<FILE_BASIC_INFORMATION> file_information)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             if (!object_attributes)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -3531,6 +3628,11 @@ namespace sogen
                                    const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, const ULONG share_access,
                                    const ULONG open_options)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             return handle_NtCreateFile(c, file_handle, desired_access, object_attributes, io_status_block, {c.emu.memory()}, 0,
                                        share_access, FILE_OPEN, open_options, 0, 0);
         }
@@ -3539,6 +3641,11 @@ namespace sogen
                                               const ACCESS_MASK /*desired_access*/,
                                               const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto attributes = object_attributes.read();
             const auto object_name = read_unicode_string(c.emu, attributes.ObjectName);
 
@@ -3579,6 +3686,11 @@ namespace sogen
                                                 const ACCESS_MASK /*desired_access*/,
                                                 const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto attributes = object_attributes.read();
 
             if (attributes.ObjectName == 0)
@@ -3593,6 +3705,11 @@ namespace sogen
                                                  ACCESS_MASK /*desired_access*/,
                                                  const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto attributes = object_attributes.read();
             const auto object_name = read_unicode_string(c.emu, attributes.ObjectName);
 
@@ -3691,6 +3808,11 @@ namespace sogen
                                               ULONG completion_mode, ULONG maximum_instances, ULONG inbound_quota, ULONG outbound_quota,
                                               emulator_object<LARGE_INTEGER> default_timeout)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             constexpr ULONG file_created = 2;
 
             (void)share_access;
@@ -3860,16 +3982,30 @@ namespace sogen
 
         NTSTATUS check_completion_event(const syscall_context& c, const handle event)
         {
-            if (!event.bits || c.proc.events.get(event))
+            if (!event.bits)
             {
                 return STATUS_SUCCESS;
             }
-            auto* store = c.proc.get_handle_store(event);
-            return store && store->get_object(event) ? STATUS_OBJECT_TYPE_MISMATCH : STATUS_INVALID_HANDLE;
+
+            // A nonzero event that names no object is invalid, not "no event": reference_of alone would collapse it to an
+            // empty reference and the I/O would run as if Event were NULL.
+            const auto reference = c.proc.reference_of(event);
+            if (!reference)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            return reference.object_type() == handle_types::event ? STATUS_SUCCESS : STATUS_OBJECT_TYPE_MISMATCH;
         }
 
         namespace
         {
+            bool is_bare_drive(const file& f)
+            {
+                constexpr std::u16string_view prefix = u"\\??\\";
+                return f.name.size() == prefix.size() + 2 && f.name.starts_with(prefix) && f.name.back() == u':';
+            }
+
             // The I/O manager copies the input of every transfer method except METHOD_NEITHER into a system buffer before the
             // driver runs, so an unreadable input fails there; a NULL input is not copied and reaches the driver.
             bool is_control_input_readable(const syscall_context& c, const ULONG control_code, const emulator_pointer input_buffer,
@@ -3879,6 +4015,107 @@ namespace sogen
                 return (control_code & method_neither) == method_neither || !input_buffer ||
                        is_memory_readable(c.emu, input_buffer, input_buffer_length);
             }
+        }
+
+        NTSTATUS handle_file_io_control(const syscall_context& c, const file& f, const handle event, const emulator_pointer apc_routine,
+                                        const emulator_pointer apc_context,
+                                        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
+                                        const ULONG io_control_code, const emulator_pointer input_buffer, const ULONG input_buffer_length,
+                                        const emulator_pointer output_buffer, const ULONG output_buffer_length)
+        {
+            if (io_control_code != IOCTL_MOUNTDEV_QUERY_DEVICE_NAME)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            // IopXxxControlFile probes the status block, then every page of the declared output, before it looks at the handle.
+            if (const auto status = probe_range(c.win_emu, io_status_block.value(), sizeof(IO_STATUS_BLOCK<EmulatorTraits<Emu64>>),
+                                                memory_permission::write);
+                status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            if (output_buffer && output_buffer_length != 0)
+            {
+                if (const auto status = probe_range(c.win_emu, output_buffer, output_buffer_length, memory_permission::write);
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+            }
+
+            if (f.completion_association && (apc_routine & ~uint64_t{1}) != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (const auto status = check_completion_event(c, event); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            auto* completion_event = c.proc.events.get(event);
+            if (completion_event)
+            {
+                completion_event->set_signaled(false);
+            }
+
+            if (!is_control_input_readable(c, io_control_code, input_buffer, input_buffer_length))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            constexpr ULONG header_size = sizeof(USHORT) + sizeof(char16_t);
+            if (!is_bare_drive(f) || !output_buffer || output_buffer_length < header_size)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto device_name = f.volume_device_name();
+            const auto name_length = static_cast<USHORT>(device_name.size() * sizeof(char16_t));
+            c.emu.write_memory(output_buffer, &name_length, sizeof(name_length));
+
+            auto status = STATUS_BUFFER_OVERFLOW;
+            uint64_t information = sizeof(name_length);
+            if (output_buffer_length >= sizeof(name_length) + name_length)
+            {
+                c.emu.write_memory(output_buffer + sizeof(name_length), device_name.data(), name_length);
+                status = STATUS_SUCCESS;
+                information += name_length;
+            }
+
+            io_device_context context{c.emu};
+            context.io_status_block = io_status_block;
+            attach_wow64_io_status_block(c, context);
+
+            IO_STATUS_BLOCK<EmulatorTraits<Emu64>> block{};
+            block.Status = status;
+            block.Information = information;
+            io_status_block.write(block);
+
+            const auto user_apc_routine = f.completion_association ? 0 : apc_routine & ~uint64_t{1};
+            deliver_file_io_completion(c, event.bits, user_apc_routine, apc_context, io_status_block, context.wow64_io_status_block.value(),
+                                       status, information);
+
+            if (!f.completion_association)
+            {
+                return status;
+            }
+
+            context.event = c.proc.reference_of(event);
+            context.event_low_bit = (event.bits & 1) != 0;
+            context.apc_context = apc_context;
+            context.completion_port = f.completion_association->completion_port;
+            context.completion_key = f.completion_association->key;
+
+            constexpr ULONG skip_completion_port_on_success = 0x1;
+            if (status == STATUS_BUFFER_OVERFLOW || !(f.completion_notification_flags & skip_completion_port_on_success))
+            {
+                io_device::queue_io_completion(c.win_emu, context);
+            }
+
+            return status == STATUS_BUFFER_OVERFLOW ? STATUS_PENDING : status;
         }
 
         NTSTATUS handle_NtFsControlFile(const syscall_context& c, const handle file_handle, const handle event,
@@ -3898,7 +4135,7 @@ namespace sogen
                     {
                         if (auto* e = c.proc.events.get(event); e && NT_SUCCESS(*status))
                         {
-                            e->signaled = true;
+                            c.win_emu.signal_event(*e);
                         }
                         return *status;
                     }
@@ -3916,6 +4153,20 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
+            if (event.bits != 0 && !event.value.is_pseudo)
+            {
+                const auto reference = c.proc.reference_of(event);
+                if (!reference)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                if (reference.object_type() != handle_types::event)
+                {
+                    return STATUS_OBJECT_TYPE_MISMATCH;
+                }
+            }
+
             if (const auto block = io_status_block.try_read(); !block || !io_status_block.try_write(*block))
             {
                 return STATUS_ACCESS_VIOLATION;
@@ -3928,7 +4179,7 @@ namespace sogen
 
             if (auto* e = c.proc.events.get(event))
             {
-                e->signaled = false;
+                e->set_signaled(false);
             }
 
             if (!is_control_input_readable(c, fs_control_code, input_buffer, input_buffer_length))
@@ -3937,7 +4188,8 @@ namespace sogen
             }
 
             io_device_context context{c.emu};
-            context.event = event;
+            context.event = c.proc.reference_of(event);
+            context.event_low_bit = (event.bits & 1) != 0;
             context.apc_routine = apc_routine;
             context.apc_context = apc_context;
             context.io_status_block = io_status_block;
