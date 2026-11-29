@@ -231,6 +231,111 @@ namespace sogen
 
     static_assert(sizeof(EMU_NONCLIENTMETRICS) == 0x1F8);
 
+    struct EMU_ICONMETRICS
+    {
+        UINT cbSize;
+        LONG iHorzSpacing;
+        LONG iVertSpacing;
+        LONG iTitleWrap;
+        EMU_LOGFONTW lfFont;
+    };
+
+    static_assert(sizeof(EMU_ICONMETRICS) == 0x6C);
+
+    struct EMU_ANIMATIONINFO
+    {
+        UINT cbSize;
+        LONG iMinAnimate;
+    };
+
+    static_assert(sizeof(EMU_ANIMATIONINFO) == 8);
+
+    struct EMU_HIGHCONTRAST
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+        pointer lpszDefaultScheme;
+    };
+
+    static_assert(sizeof(EMU_HIGHCONTRAST) == 16);
+
+    struct EMU_FILTERKEYS
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+        DWORD iWaitMSec;
+        DWORD iDelayMSec;
+        DWORD iRepeatMSec;
+        DWORD iBounceMSec;
+    };
+
+    static_assert(sizeof(EMU_FILTERKEYS) == 24);
+
+    struct EMU_TOGGLEKEYS
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+    };
+
+    static_assert(sizeof(EMU_TOGGLEKEYS) == 8);
+
+    struct EMU_STICKYKEYS
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+    };
+
+    static_assert(sizeof(EMU_STICKYKEYS) == 8);
+
+    struct EMU_MOUSEKEYS
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+        DWORD iMaxSpeed;
+        DWORD iTimeToMaxSpeed;
+        DWORD iCtrlSpeed;
+        DWORD dwReserved1;
+        DWORD dwReserved2;
+    };
+
+    static_assert(sizeof(EMU_MOUSEKEYS) == 28);
+
+    struct EMU_ACCESSTIMEOUT
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+        DWORD iTimeOutMSec;
+    };
+
+    static_assert(sizeof(EMU_ACCESSTIMEOUT) == 12);
+
+    struct EMU_SOUNDSENTRY
+    {
+        UINT cbSize;
+        DWORD dwFlags;
+        DWORD iFSTextEffect;
+        DWORD iFSTextEffectMSec;
+        DWORD iFSTextEffectColorBits;
+        DWORD iFSGrafEffect;
+        DWORD iFSGrafEffectMSec;
+        DWORD iFSGrafEffectColor;
+        DWORD iWindowsEffect;
+        DWORD iWindowsEffectMSec;
+        pointer lpszWindowsEffectDLL;
+        DWORD iWindowsEffectOrdinal;
+    };
+
+    static_assert(sizeof(EMU_SOUNDSENTRY) == 56);
+
+    struct EMU_AUDIODESCRIPTION
+    {
+        UINT cbSize;
+        BOOL Enabled;
+        DWORD Locale;
+    };
+
+    static_assert(sizeof(EMU_AUDIODESCRIPTION) == 12);
+
     struct EMU_MENUITEMINFO
     {
         UINT cbSize;
@@ -272,6 +377,9 @@ namespace sogen
 #ifndef OS_WINDOWS
 #define MAXINTATOM                  0xC000
 
+#define CS_PARENTDC                 0x0080
+
+#define WS_OVERLAPPED               0x00000000L
 #define WS_POPUP                    0x80000000L
 #define WS_CHILD                    0x40000000L
 #define WS_VISIBLE                  0x10000000L
@@ -314,12 +422,19 @@ namespace sogen
 #define SWP_HIDEWINDOW              0x0080
 #define SWP_NOSENDCHANGING          0x0400
 
+#define SW_HIDE                     0
 #define SW_SHOWNORMAL               1
 #define SW_SHOWMINIMIZED            2
 #define SW_SHOWMAXIMIZED            3
 #define SW_SHOWNOACTIVATE           4
+#define SW_SHOW                     5
+#define SW_MINIMIZE                 6
 #define SW_SHOWMINNOACTIVE          7
 #define SW_SHOWNA                   8
+#define SW_RESTORE                  9
+#define SW_SHOWDEFAULT              10
+
+#define CS_SAVEBITS                 0x0800
 
 #define WM_CREATE                   0x0001
 #define WM_DESTROY                  0x0002
@@ -339,6 +454,7 @@ namespace sogen
 #define WM_ERASEBKGND               0x0014
 #define WM_NCHITTEST                0x0084
 #define WM_GETMINMAXINFO            0x0024
+#define WM_ICONERASEBKGND           0x0027
 #define WM_KEYDOWN                  0x0100
 #define WM_KEYUP                    0x0101
 #define WM_CHAR                     0x0102
@@ -366,7 +482,12 @@ namespace sogen
 #define WM_MOUSEHWHEEL              0x020E
 #define WM_COMMAND                  0x0111
 #define WM_TIMER                    0x0113
+#define WM_RENDERFORMAT             0x0305
+#define WM_RENDERALLFORMATS         0x0306
+#define WM_DESTROYCLIPBOARD         0x0307
+#define WM_DRAWCLIPBOARD            0x0308
 #define WM_HOTKEY                   0x0312
+#define WM_CLIPBOARDUPDATE          0x031D
 #define WM_DWMNCRENDERINGCHANGED    0x031F
 #define WM_WINDOWPOSCHANGING        0x0046
 #define WM_WINDOWPOSCHANGED         0x0047
@@ -412,6 +533,7 @@ namespace sogen
 
 #define RIDEV_REMOVE                0x00000001
 #define RIDEV_EXCLUDE               0x00000010
+#define RIDEV_EXMODEMASK            0x000000F0
 #define RIDEV_INPUTSINK             0x00000100
 
 #define MOUSE_MOVE_RELATIVE         0x0000

@@ -230,6 +230,11 @@ namespace sogen
             };
         }
 
+        if (this->proc_.clipboard.owner == win.handle)
+        {
+            frame.message_queue.insert(frame.message_queue.begin() + 1, {.message = WM_RENDERALLFORMATS, .wParam = 0, .lParam = 0});
+        }
+
         if (is_direct_target && (win.style & WS_CHILD) != 0 && (win.ex_style & WS_EX_NOPARENTNOTIFY) == 0 && win.parent_handle != 0)
         {
             uint64_t child_id{};
@@ -305,27 +310,9 @@ namespace sogen
 
     static void clear_cached_window(const emulator_thread& thread, const hwnd handle, const uint64_t guest_pointer)
     {
-        if (thread.teb64)
+        if (thread.teb64 && get_cached_window(*thread.teb64) == std::pair{static_cast<uint64_t>(handle), guest_pointer})
         {
-            thread.teb64->access([&](TEB64& teb) {
-                if (teb.Win32ClientInfo.arr[8] == handle && teb.Win32ClientInfo.arr[9] == guest_pointer)
-                {
-                    teb.Win32ClientInfo.arr[8] = 0;
-                    teb.Win32ClientInfo.arr[9] = 0;
-                }
-            });
-        }
-
-        if (thread.teb32)
-        {
-            thread.teb32->access([&](TEB32& teb) {
-                if (teb.Win32ClientInfo[8] == static_cast<uint32_t>(handle) &&
-                    teb.Win32ClientInfo[9] == static_cast<uint32_t>(guest_pointer))
-                {
-                    teb.Win32ClientInfo[8] = 0;
-                    teb.Win32ClientInfo[9] = 0;
-                }
-            });
+            set_cached_window(*thread.teb64, 0, 0);
         }
     }
 
@@ -349,6 +336,7 @@ namespace sogen
 
         this->ui_.destroy_window(frame.handle);
         this->proc_.release_mouse_capture(frame.handle);
+        this->proc_.release_update_lock(frame.handle);
         this->proc_.gdi_window_surfaces.erase(static_cast<uint32_t>(frame.handle));
         (void)this->proc_.windows.erase(frame.handle);
     }

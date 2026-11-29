@@ -68,12 +68,27 @@ namespace sogen::test
                 machine->write_memory(code_address, code.data(), code.size());
             }
 
+            bool syscall_reached{};
+
             void stop_on_syscall()
             {
-                machine->hook_instruction(x86_hookable_instructions::syscall, [](cpu_interface& cpu, uint64_t) {
+                machine->hook_instruction(x86_hookable_instructions::syscall, [this](cpu_interface& cpu, uint64_t) {
+                    this->syscall_reached = true;
                     cpu.stop();
                     return instruction_hook_continuation::skip_instruction;
                 });
+            }
+
+            // A violation hook that moves the instruction pointer ends the run on some backends.
+            bool run_to_syscall()
+            {
+                this->syscall_reached = false;
+                for (int runs = 0; !this->syscall_reached && runs < 8; ++runs)
+                {
+                    machine->start();
+                }
+
+                return this->syscall_reached;
             }
         };
     }
@@ -106,6 +121,28 @@ namespace sogen::test
         EXPECT_EQ(services, (std::vector<uint64_t>{0x2C, 7}));
         EXPECT_EQ(machine->read_memory<uint64_t>(data_address), 100u);
         EXPECT_EQ(machine->read_instruction_pointer(), code_address + 17);
+    }
+
+    TEST_F(X8664BackendTest, XsaveAndXrstorRestoreSseRegisters)
+    {
+        const std::array<uint64_t, 2> value{0x0123456789ABCDEF, 0xFEDCBA9876543210};
+        machine->write_memory(data_address, value.data(), sizeof(value));
+        machine->reg(x86_register::rbx, data_address);
+        machine->reg(x86_register::rsi, data_address + 0x100);
+        machine->reg(x86_register::rdi, data_address + 0x800);
+        // Read XCR0, save XMM0, clear it, then restore it from the guest's aligned XSAVE area.
+        load_code(std::array<uint8_t, 40>{
+            0x31, 0xC9, 0x0F, 0x01, 0xD0, 0x89, 0x07, 0xF3, 0x0F, 0x6F, 0x03, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x31, 0xD2, 0x0F, 0xAE,
+            0x26, 0x66, 0x0F, 0xEF, 0xC0, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0xAE, 0x2E, 0xF3, 0x0F, 0x7F, 0x47, 0x10, 0x0F, 0x05,
+        });
+        stop_on_syscall();
+
+        machine->start();
+
+        EXPECT_EQ(machine->read_instruction_pointer(), code_address + 40);
+        EXPECT_EQ(machine->read_memory<uint32_t>(data_address + 0x800) & 3u, 3u);
+        EXPECT_EQ(machine->read_memory<uint64_t>(data_address + 0x810), value[0]);
+        EXPECT_EQ(machine->read_memory<uint64_t>(data_address + 0x818), value[1]);
     }
 
     TEST_F(X8664BackendTest, CpuidHookSuppliesTheResult)
@@ -241,6 +278,153 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 9u);
     }
 
+    TEST_F(X8664BackendTest, VectorAndStackStoresToReadOnlyPagesAreReportedAsWrites)
+    {
+        ASSERT_TRUE(memory.allocate_memory(read_only_address, 0x1000, memory_permission::read));
+        // movups [rdx], xmm0; mov [rsp], rax; mov eax, 9; syscall
+        load_code(std::array<uint8_t, 14>{0x0F, 0x11, 0x02, 0x48, 0x89, 0x04, 0x24, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        machine->reg(x86_register::rdx, read_only_address);
+        machine->reg(x86_register::rsp, read_only_address + 0x100);
+
+        struct fault
+        {
+            uint64_t address;
+            uint64_t rip;
+            memory_operation operation;
+            memory_violation_type type;
+            bool operator==(const fault&) const = default;
+        };
+
+        std::vector<fault> faults{};
+        machine->hook_memory_violation(
+            [&](cpu_interface& raw, const uint64_t address, size_t, const memory_operation operation, const memory_violation_type type) {
+                auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+                const auto rip = cpu.read_instruction_pointer();
+                faults.push_back({.address = address, .rip = rip, .operation = operation, .type = type});
+                cpu.reg(x86_register::rip, rip + (faults.size() == 1 ? 3 : 4));
+                return memory_violation_continuation::resume;
+            });
+        bool done{};
+        machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface& cpu, uint64_t) {
+            done = true;
+            cpu.stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+
+        for (int runs = 0; !done && runs < 8; ++runs)
+        {
+            machine->start();
+        }
+        ASSERT_TRUE(done);
+        const std::vector<fault> expected{
+            {.address = read_only_address,
+             .rip = code_address,
+             .operation = memory_operation::write,
+             .type = memory_violation_type::protection},
+            {.address = read_only_address + 0x100,
+             .rip = code_address + 3,
+             .operation = memory_operation::write,
+             .type = memory_violation_type::protection},
+        };
+        EXPECT_EQ(faults, expected);
+    }
+
+    TEST_F(X8664BackendTest, APageMadeWritableTakesAWriteFromAVcpuThatReadItWhileReadOnly)
+    {
+        // mov al, [rbx]; syscall; mov byte ptr [rbx], 1; syscall
+        load_code(std::array<uint8_t, 9>{0x8A, 0x03, 0x0F, 0x05, 0xC6, 0x03, 0x01, 0x0F, 0x05});
+        machine->reg(x86_register::rbx, data_address);
+        stop_on_syscall();
+        size_t faults{};
+        machine->hook_memory_violation([&](cpu_interface& cpu, uint64_t, size_t, memory_operation, memory_violation_type) {
+            ++faults;
+            cpu.stop();
+            return memory_violation_continuation::stop;
+        });
+
+        ASSERT_TRUE(memory.protect_memory(data_address, 0x1000, memory_permission::read));
+        machine->start();
+        ASSERT_TRUE(memory.protect_memory(data_address, 0x1000, memory_permission::read_write));
+        machine->start();
+        EXPECT_EQ(faults, 0u);
+        EXPECT_EQ(machine->read_memory<uint64_t>(data_address), 1u);
+    }
+
+    TEST_F(X8664BackendTest, AWriteAfterThePageIsReadOnlyAgainFaults)
+    {
+        // mov byte ptr [rbx], 1; syscall; mov byte ptr [rbx], 2; syscall
+        load_code(std::array<uint8_t, 10>{0xC6, 0x03, 0x01, 0x0F, 0x05, 0xC6, 0x03, 0x02, 0x0F, 0x05});
+        machine->reg(x86_register::rbx, data_address);
+        stop_on_syscall();
+
+        struct fault
+        {
+            uint64_t address;
+            memory_operation operation;
+            memory_violation_type type;
+            bool operator==(const fault&) const = default;
+        };
+
+        std::vector<fault> faults{};
+        machine->hook_memory_violation(
+            [&](cpu_interface& raw, const uint64_t address, size_t, const memory_operation operation, const memory_violation_type type) {
+                faults.push_back({.address = address, .operation = operation, .type = type});
+                auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+                cpu.reg(x86_register::rip, cpu.read_instruction_pointer() + 3);
+                return memory_violation_continuation::resume;
+            });
+
+        const std::vector<fault> expected{
+            {.address = data_address, .operation = memory_operation::write, .type = memory_violation_type::protection}};
+        constexpr uint64_t cleared{};
+        for (int round = 0; round < 3; ++round)
+        {
+            faults.clear();
+            machine->write_memory(data_address, &cleared, sizeof(cleared));
+            ASSERT_TRUE(memory.protect_memory(data_address, 0x1000, memory_permission::read));
+            ASSERT_TRUE(memory.protect_memory(data_address, 0x1000, memory_permission::read_write));
+            machine->reg(x86_register::rip, code_address);
+            ASSERT_TRUE(run_to_syscall());
+            EXPECT_EQ(machine->read_memory<uint64_t>(data_address), 1u) << "round " << round;
+            ASSERT_TRUE(memory.protect_memory(data_address, 0x1000, memory_permission::read));
+            ASSERT_TRUE(run_to_syscall());
+            EXPECT_EQ(faults, expected) << "round " << round;
+            EXPECT_EQ(machine->read_memory<uint64_t>(data_address), 1u) << "round " << round;
+        }
+    }
+
+    TEST_F(X8664BackendTest, ReadWriteCodeFaultsWhenRunUntilMadeExecutable)
+    {
+        constexpr std::array<uint8_t, 1> ret{0xC3};
+        ASSERT_TRUE(memory.allocate_memory(no_execute_address, 0x1000, memory_permission::read_exec));
+        machine->write_memory(no_execute_address, ret.data(), ret.size());
+        // call r8; syscall
+        load_code(std::array<uint8_t, 5>{0x41, 0xFF, 0xD0, 0x0F, 0x05});
+        machine->reg(x86_register::r8, no_execute_address);
+        stop_on_syscall();
+        std::vector<std::pair<uint64_t, memory_operation>> faults{};
+        machine->hook_memory_violation(
+            [&](cpu_interface& raw, const uint64_t address, size_t, const memory_operation operation, memory_violation_type) {
+                faults.emplace_back(address, operation);
+                auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+                const auto sp = cpu.reg(x86_register::rsp);
+                cpu.reg(x86_register::rip, cpu.read_memory<uint64_t>(sp));
+                cpu.reg(x86_register::rsp, sp + 8);
+                return memory_violation_continuation::resume;
+            });
+
+        ASSERT_TRUE(memory.protect_memory(no_execute_address, 0x1000, memory_permission::read_write));
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(faults, (std::vector<std::pair<uint64_t, memory_operation>>{{no_execute_address, memory_operation::exec}}));
+
+        faults.clear();
+        ASSERT_TRUE(memory.protect_memory(no_execute_address, 0x1000, memory_permission::read_exec));
+        machine->reg(x86_register::rip, code_address);
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_TRUE(faults.empty());
+        EXPECT_EQ(machine->read_instruction_pointer(), code_address + 5);
+    }
+
     TEST_F(X8664BackendTest, ExecutionRangeHooksSeeEachInstructionOnceAndCanBeRemoved)
     {
         // mov eax, 1; add eax, 1; add eax, 1; syscall
@@ -374,6 +558,151 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::mxcsr), 0x1F80u);
         EXPECT_EQ(machine->get_segment_base(x86_register::gs), 0x7FF000000000ull);
         EXPECT_EQ(machine->reg(x86_register::r15), 0x55u);
+    }
+
+    // Every backend with x87 registers gives the tag word in FXSAVE's abridged form, one bit for each register in use,
+    // whatever form its processor keeps: fninit leaves every register empty, and an abridged word written in reads back as
+    // it was.
+    TEST_F(X8664BackendTest, TheX87TagWordHasOneBitForEachRegisterInUse)
+    {
+        if (!machine->supports_x87_registers())
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend has no x87 registers";
+        }
+
+        constexpr uint16_t all_registers_empty = 0;
+        constexpr uint16_t only_register_7_in_use = 0x80;
+
+        // fninit; syscall
+        load_code(std::array<uint8_t, 4>{0xDB, 0xE3, 0x0F, 0x05});
+        stop_on_syscall();
+        machine->start();
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::fptag), all_registers_empty);
+
+        machine->reg<uint16_t>(x86_register::fptag, only_register_7_in_use);
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::fptag), only_register_7_in_use);
+    }
+
+    TEST_F(X8664BackendTest, SavedStatesCarryTheirOwnDebugRegisters)
+    {
+        constexpr std::array debug_registers{x86_register::dr0, x86_register::dr1, x86_register::dr2,
+                                             x86_register::dr3, x86_register::dr6, x86_register::dr7};
+        // Local enables for breakpoints 0 and 1, which watch instruction fetches at data addresses no test executes.
+        constexpr uint64_t dr7_breakpoints_0_and_1 = 0x5;
+
+        const auto read_debug_registers = [&] {
+            std::array<uint64_t, debug_registers.size()> values{};
+            for (size_t i = 0; i < debug_registers.size(); ++i)
+            {
+                values[i] = machine->reg(debug_registers[i]);
+            }
+            return values;
+        };
+
+        machine->reg(x86_register::dr0, data_address);
+        machine->reg(x86_register::dr1, data_address + 8);
+        machine->reg(x86_register::dr7, dr7_breakpoints_0_and_1);
+        const auto armed = read_debug_registers();
+        const auto armed_state = machine->save_registers();
+
+        machine->reg(x86_register::dr0, 0u);
+        machine->reg(x86_register::dr1, 0u);
+        machine->reg(x86_register::dr7, 0u);
+        const auto clear = read_debug_registers();
+        const auto clear_state = machine->save_registers();
+        ASSERT_NE(armed, clear);
+
+        machine->restore_registers(armed_state);
+        EXPECT_EQ(read_debug_registers(), armed);
+        machine->restore_registers(clear_state);
+        EXPECT_EQ(read_debug_registers(), clear);
+        machine->restore_registers(clear_state);
+        EXPECT_EQ(read_debug_registers(), clear);
+        machine->restore_registers(armed_state);
+        EXPECT_EQ(read_debug_registers(), armed);
+    }
+
+    TEST_F(X8664BackendTest, SavedStatesRestoreDr6AfterTheGuestTakesADebugException)
+    {
+        // pushfq; or qword ptr [rsp], 0x100 (TF); popfq; nop; nop; syscall
+        load_code(std::array<uint8_t, 14>{0x9C, 0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9D, 0x90, 0x90, 0x0F, 0x05});
+        constexpr int debug_exception = 1;
+        std::vector<int> interrupts{};
+        machine->hook_interrupt([&](cpu_interface& cpu, const int interrupt) {
+            interrupts.push_back(interrupt);
+            cpu.stop();
+        });
+
+        const auto dr6 = machine->reg(x86_register::dr6);
+        const auto saved = machine->save_registers();
+        machine->start();
+        ASSERT_EQ(interrupts, (std::vector<int>{debug_exception}));
+        ASSERT_NE(machine->reg(x86_register::dr6), dr6);
+
+        machine->restore_registers(saved);
+        EXPECT_EQ(machine->reg(x86_register::dr6), dr6);
+    }
+
+    TEST_F(X8664BackendTest, SavedStatesCarryTheirOwnFloatingPointState)
+    {
+        const auto make_state = [](const uint16_t control_word, const uint32_t mxcsr, const uint8_t pattern) {
+            x86_64_cpu::floating_point_state state{};
+            state.control_word = control_word;
+            state.mxcsr = mxcsr;
+            for (size_t i = 0; i < state.xmm.size(); ++i)
+            {
+                state.xmm[i].fill(static_cast<std::byte>(pattern + i));
+            }
+            return state;
+        };
+
+        const auto same = [](const x86_64_cpu::floating_point_state& a, const x86_64_cpu::floating_point_state& b) {
+            return a.control_word == b.control_word && a.status_word == b.status_word && a.tag_word == b.tag_word && a.mxcsr == b.mxcsr &&
+                   a.st == b.st && a.xmm == b.xmm;
+        };
+
+        x86_64_cpu::floating_point_state first{};
+        machine->write_floating_point_state(make_state(0x27F, 0x1F80, 0x10));
+        machine->read_floating_point_state(first);
+        const auto first_state = machine->save_registers();
+
+        x86_64_cpu::floating_point_state second{};
+        machine->write_floating_point_state(make_state(0x37F, 0x9FC0, 0x80));
+        machine->read_floating_point_state(second);
+        const auto second_state = machine->save_registers();
+        ASSERT_FALSE(same(first, second));
+
+        x86_64_cpu::floating_point_state observed{};
+        machine->restore_registers(first_state);
+        machine->read_floating_point_state(observed);
+        EXPECT_TRUE(same(observed, first));
+        machine->restore_registers(second_state);
+        machine->read_floating_point_state(observed);
+        EXPECT_TRUE(same(observed, second));
+    }
+
+    TEST_F(X8664BackendTest, GdtLoadsTakeEffectAroundSavedStates)
+    {
+        constexpr uint32_t gdt_limit = 0x7F;
+        const auto gdt_base = [&] {
+            x86_64_cpu::descriptor_table_register gdtr{};
+            EXPECT_TRUE(machine->read_descriptor_table(static_cast<int>(x86_register::gdtr), gdtr));
+            EXPECT_EQ(gdtr.limit, gdt_limit);
+            return gdtr.base;
+        };
+
+        machine->load_gdt(data_address, gdt_limit);
+        const auto saved = machine->save_registers();
+
+        machine->load_gdt(data_address + 0x80, gdt_limit);
+        machine->restore_registers(saved);
+        machine->load_gdt(data_address + 0x80, gdt_limit);
+        EXPECT_EQ(gdt_base(), data_address + 0x80);
+
+        machine->load_gdt(data_address, gdt_limit);
+        EXPECT_EQ(gdt_base(), data_address);
+        machine->load_gdt(data_address, gdt_limit);
+        EXPECT_EQ(gdt_base(), data_address);
     }
 
     TEST_F(X8664BackendTest, GuestAccessesMemoryThroughItsTranslationsAcrossRuns)

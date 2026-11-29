@@ -467,13 +467,13 @@ namespace sogen
     bool file_system::read_file(const windows_path& path, std::vector<std::byte>* data) const
     {
         const auto input = this->open_read(path);
-        if (!input.file)
-        {
-            return false;
-        }
+        return input.file && read_file(*input.file, data);
+    }
 
-        const auto size = input.file->size();
-        if (size < 0 || !input.file->seek(0, SEEK_SET))
+    bool file_system::read_file(i_file& file, std::vector<std::byte>* data)
+    {
+        const auto size = file.size();
+        if (size < 0 || !file.seek(0, SEEK_SET))
         {
             return false;
         }
@@ -483,7 +483,7 @@ namespace sogen
         size_t offset = 0;
         while (offset < data->size())
         {
-            const auto read = input.file->read(std::span{*data}.subspan(offset));
+            const auto read = file.read(std::span{*data}.subspan(offset));
             if (read == 0)
             {
                 return false;
@@ -506,26 +506,21 @@ namespace sogen
         return data;
     }
 
-    std::filesystem::path file_system::translate(const windows_path& path) const
+    std::optional<std::filesystem::path> file_system::translate(const windows_path& path) const
     {
         if (!path.is_absolute())
         {
-            throw std::runtime_error("Only absolute paths can be translated: " + path.string());
+            return std::nullopt;
         }
 
         const auto resolved = this->resolve(path);
-        if (!resolved)
-        {
-            return {};
-        }
-
-        return resolved->provider->get_host_path(resolved->relative).value_or(std::filesystem::path{});
+        return resolved ? resolved->provider->get_host_path(resolved->relative) : std::nullopt;
     }
 
     std::filesystem::path file_system::translate_for_creation(const windows_path& win_path, const std::u16string_view spelled,
                                                               const bool renamed) const
     {
-        return spell_created_leaf(this->translate(win_path), win_path, spelled, renamed);
+        return spell_created_leaf(this->translate(win_path).value_or(std::filesystem::path{}), win_path, spelled, renamed);
     }
 
     std::u16string file_system::true_case(std::u16string_view spelled) const
@@ -573,7 +568,7 @@ namespace sogen
         {
             // The host's spelling of the trailing components that name the same entries.
             std::error_code ec{};
-            const auto host_path = this->translate(windows_path{drive + u"\\" + std::u16string(spelled)});
+            const auto host_path = this->translate(windows_path{drive + u"\\" + std::u16string(spelled)}).value_or(std::filesystem::path{});
             const auto canonical = host_path.empty() ? host_path : std::filesystem::canonical(host_path, ec);
             if (!ec && !canonical.empty())
             {

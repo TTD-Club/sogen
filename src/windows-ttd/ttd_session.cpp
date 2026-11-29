@@ -126,7 +126,7 @@ namespace sogen::ttd
             file_fingerprint fingerprint{};
             for (const auto* dll : system_dlls)
             {
-                fingerprint.add_file(dll, file_sys.translate(system_root / windows_path{"System32"} / windows_path{dll}));
+                fingerprint.add_file(dll, file_sys.translate(system_root / windows_path{"System32"} / windows_path{dll}).value_or(std::filesystem::path{}));
             }
             return fingerprint.text();
         }

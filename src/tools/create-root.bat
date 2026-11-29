@@ -84,6 +84,7 @@ CALL :collect credssp.dll
 CALL :collect crtdll.dll
 CALL :collect crypt32.dll
 CALL :collect cryptbase.dll
+CALL :collect cryptnet.dll
 CALL :collect cryptsp.dll
 CALL :collect d3d10.dll
 CALL :collect d3d10core.dll
@@ -93,11 +94,15 @@ CALL :collect d3d12.dll
 CALL :collect d3d9.dll
 CALL :collect d3dcompiler_43.dll
 CALL :collect d3dcompiler_47.dll
+CALL :collect d3dim700.dll
 CALL :collect dbghelp.dll
 CALL :collect dbgcore.dll
 CALL :collect dciman32.dll
 CALL :collect ddraw.dll
+CALL :collect devenum.dll
 CALL :collect devobj.dll
+CALL :collect dhcpcsvc.dll
+CALL :collect dhcpcsvc6.dll
 CALL :collect diagnosticdatasettings.dll
 CALL :collect dinput.dll
 CALL :collect dinput8.dll
@@ -111,6 +116,9 @@ CALL :collect dwrite.dll
 CALL :collect dxcore.dll
 CALL :collect dxgi.dll
 CALL :collect dxva2.dll
+CALL :collect explorerframe.dll
+CALL :collect_file "%WINDIR%\System32\en-US", explorerframe.dll.mui, %EMU_SYSDIR%\en-us
+CALL :collect_file "%WINDIR%\SysWOW64\en-US", explorerframe.dll.mui, %EMU_SYSDIR_WOW64%\en-us
 CALL :collect fwpuclnt.dll
 CALL :collect gdi32.dll
 CALL :collect gdi32full.dll
@@ -118,6 +126,7 @@ CALL :collect gdiplus.dll
 CALL :collect glu32.dll
 CALL :collect hal.dll
 CALL :collect hid.dll
+CALL :collect iconcodecservice.dll
 CALL :collect imageres.dll
 CALL :collect imm32.dll
 CALL :collect imagehlp.dll
@@ -148,6 +157,7 @@ CALL :collect mscoree.dll
 CALL :collect msdmo.dll
 CALL :collect msimg32.dll
 CALL :collect mskeyprotect.dll
+CALL :collect msmpeg2adec.dll
 CALL :collect msvcp140.dll
 CALL :collect msvcp140_1.dll
 CALL :collect msvcp140_2.dll
@@ -186,6 +196,8 @@ CALL :collect profapi.dll
 CALL :collect propsys.dll
 CALL :collect_file "%WINDIR%", WindowsShell.Manifest, %EMU_WINDIR%
 CALL :collect psapi.dll
+CALL :collect qedit.dll
+CALL :collect quartz.dll
 CALL :collect rasadhlp.dll
 CALL :collect resampledmo.dll
 CALL :collect rpcrt4.dll
@@ -197,6 +209,7 @@ CALL :collect samlib.dll
 CALL :collect schannel.dll
 CALL :collect sechost.dll
 CALL :collect secur32.dll
+CALL :collect sensapi.dll
 CALL :collect setupapi.dll
 CALL :collect shcore.dll
 CALL :collect shell32.dll
@@ -225,6 +238,7 @@ CALL :collect vcruntime140_1.dll
 CALL :collect vcruntime140_1d.dll
 CALL :collect vcruntime140d.dll
 CALL :collect version.dll
+CALL :collect webio.dll
 CALL :collect wer.dll
 CALL :collect win32u.dll
 CALL :collect windows.internal.graphics.display.displaycolormanagement.dll
@@ -234,9 +248,12 @@ CALL :collect windows.ui.immersive.dll
 CALL :collect windowscodecs.dll
 CALL :collect winhttp.dll
 CALL :collect wininet.dll
+CALL :collect_file "%WINDIR%\SystemResources", wininet.dll.mun, %EMU_SYSTEMRESOURCESDIR%
 CALL :collect winmm.dll
 CALL :collect winmmbase.dll
 CALL :collect winnlsres.dll
+CALL :collect winnsi.dll
+CALL :collect_file "%WINDIR%\System32\en-US", winnlsres.dll.mui, %EMU_SYSDIR%\en-us
 CALL :collect wintrust.dll
 CALL :collect wintypes.dll
 CALL :collect wkscli.dll
@@ -276,12 +293,18 @@ CALL :collect l_intl.nls
 CALL :collect c_1252.nls
 CALL :collect c_437.nls
 CALL :collect c_850.nls
+CALL :collect normidna.nls
+CALL :collect normnfc.nls
+CALL :collect normnfd.nls
+CALL :collect normnfkc.nls
+CALL :collect normnfkd.nls
 CALL :collect_file "%WINDIR%\Globalization\Sorting", sortdefault.nls, %EMU_SORTDIR%
 
 CALL :collect wdmaud.drv
 CALL :collect winspool.drv
 
 CALL :collect_file "%WINDIR%\Cursors", aero_arrow.cur, %EMU_CURSORDIR%
+CALL :collect_file "%WINDIR%\Fonts", marlett.ttf, %EMU_FONTDIR%
 
 REM DirectWrite cannot reach the font cache service in the emulator and reads these files instead.
 FOR %%F IN ("%WINDIR%\Fonts\segoeui*.ttf" "%WINDIR%\Fonts\consola*.ttf" "%WINDIR%\Fonts\cour*.ttf") DO CALL :collect_file "%WINDIR%\Fonts", %%~nxF, %EMU_FONTDIR%
