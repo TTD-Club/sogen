@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/pair.h>
 
 #include "sogen_internal.hpp"
@@ -51,6 +52,9 @@ namespace sogen::py
             uint64_t result{};
             uint64_t event_number{};
             uint64_t event_count{};
+            std::optional<std::array<uint64_t, 4>> arguments{};
+            std::optional<uint64_t> stack_pointer{};
+            std::optional<uint64_t> resume_result{};
 
             std::string repr() const
             {
@@ -407,6 +411,15 @@ namespace sogen::py
                 .def_ro("event_count", &ttd_syscall::event_count,
                         "Number of events its handler produced (host writes, and descriptor table reads when it loads segment "
                         "registers): events event_number to event_number + event_count - 1")
+                .def_ro("arguments", &ttd_syscall::arguments,
+                        "r10, rdx, r8 and r9 at the syscall instruction (the first four arguments); None when the trace has "
+                        "no syscall registers")
+                .def_ro("stack_pointer", &ttd_syscall::stack_pointer,
+                        "rsp at the syscall instruction (the fifth argument is at rsp + 0x28); None when the trace has no "
+                        "syscall registers")
+                .def_ro("resume_result", &ttd_syscall::resume_result,
+                        "RAX at the thread's next instruction: for a syscall that blocked, the status the thread woke with; "
+                        "None when unknown")
                 .def("__repr__", &ttd_syscall::repr);
 
             nb::class_<ttd::module_export>(m, "Export", "A symbol a module's export directory lists")
@@ -655,16 +668,26 @@ namespace sogen::py
                     [](const ttd_trace& self) {
                         const auto& native = self.native();
                         std::vector<ttd_syscall> syscalls{};
-                        syscalls.reserve(native.syscalls().size());
-                        for (const auto& entry : native.syscalls())
+                        const auto entries = native.syscalls();
+                        const auto registers = native.syscall_registers();
+                        syscalls.reserve(entries.size());
+                        for (size_t i = 0; i < entries.size(); ++i)
                         {
+                            const auto& entry = entries[i];
                             const auto name = native.syscall_name(entry.id);
-                            syscalls.push_back({.position = entry.step,
-                                                .id = entry.id,
-                                                .name = name ? std::optional<std::string>(*name) : std::nullopt,
-                                                .result = entry.result,
-                                                .event_number = entry.event_number,
-                                                .event_count = entry.event_count});
+                            auto& syscall =
+                                syscalls.emplace_back(ttd_syscall{.position = entry.step,
+                                                                  .id = entry.id,
+                                                                  .name = name ? std::optional<std::string>(*name) : std::nullopt,
+                                                                  .result = entry.result,
+                                                                  .event_number = entry.event_number,
+                                                                  .event_count = entry.event_count});
+                            if (i < registers.size())
+                            {
+                                syscall.arguments = registers[i].arguments;
+                                syscall.stack_pointer = registers[i].stack_pointer;
+                                syscall.resume_result = registers[i].resume_result;
+                            }
                         }
                         return syscalls;
                     },

@@ -178,6 +178,8 @@ namespace sogen::ttd
         std::vector<syscall_entry> entries{};
         // The names of the ids that occur, as the recording emulator's ntdll and win32u export them.
         std::map<uint32_t, std::string> names{};
+        // One per entry, or none when the trace has no syscall registers section.
+        std::vector<syscall_register_entry> registers{};
     };
 
     // The syscalls section is a zstd frame of the entry and name counts, six stream sizes, and six streams: step deltas,
@@ -185,6 +187,15 @@ namespace sogen::ttd
     // little-endian uint64 values, and the names as varint id, varint length, and bytes.
     std::vector<std::byte> encode_syscalls(const syscall_table& table);
     syscall_table decode_syscalls(std::span<const std::byte> compressed);
+
+    // The syscall registers section is a zstd frame of the entry count, seven stream sizes, and seven streams: the four
+    // arguments and the stack pointer as little-endian uint64 values, a byte per entry saying where its resume result is
+    // (resume_unknown, resume_is_result, or resume_stored: the next value of the last stream), and those stored results
+    // as little-endian uint64 values. `registers` has an element for each of `entries`.
+    std::vector<std::byte> encode_syscall_registers(std::span<const syscall_entry> entries,
+                                                    std::span<const syscall_register_entry> registers);
+    std::vector<syscall_register_entry> decode_syscall_registers(std::span<const std::byte> compressed,
+                                                                 std::span<const syscall_entry> entries);
 
     // A symbol a module's export directory lists; `name` is "#<ordinal>" for one exported by ordinal only.
     struct module_export

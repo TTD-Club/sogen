@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,9 @@ namespace sogen::ttd
         // The checkpoints stored as page checkpoints (see checkpoint_entry), encoded as described at
         // encode_page_checkpoint_indices; size = compressed bytes. Requires the checkpoint memory section.
         page_checkpoints = 21,
+        // Per entry of the syscalls section, the registers its instruction ran with and the rax its thread resumed with
+        // (see syscall_register_entry), encoded as described at encode_syscall_registers; size = compressed bytes.
+        syscall_registers = 22,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -275,6 +279,19 @@ namespace sogen::ttd
         uint64_t event_count{};
         uint64_t result{};
         uint32_t id{};
+    };
+
+    // The registers a syscall_entry's instruction ran with, and what its thread saw on return.
+    struct syscall_register_entry
+    {
+        // r10 (where the stub moved rcx), rdx, r8 and r9: the first four arguments.
+        std::array<uint64_t, 4> arguments{};
+        // rsp at the syscall instruction; the fifth argument is at rsp + 0x28.
+        uint64_t stack_pointer{};
+        // rax at the thread's next instruction. For a syscall that blocked this is the status the thread woke with
+        // (STATUS_TIMEOUT for an expired wait), where the entry's result is the one the handler left at once. Nothing
+        // when the thread ran no further instruction or the trace has no execute events.
+        std::optional<uint64_t> resume_result{};
     };
 
     // A window event the host UI delivered between instruction slices. It reached the guest after `event_number`

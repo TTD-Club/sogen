@@ -19,6 +19,14 @@ namespace sogen::ttd
         // Syscall, module, and thread tables.
         constexpr int syscall_compression_level = 19;
         constexpr size_t syscall_stream_count = 6;
+
+        constexpr size_t stack_pointer_stream = 4;
+        constexpr size_t resume_kind_stream = 5;
+        constexpr size_t resume_value_stream = 6;
+        constexpr size_t syscall_register_stream_count = 7;
+        constexpr uint8_t resume_unknown = 0;
+        constexpr uint8_t resume_is_result = 1;
+        constexpr uint8_t resume_stored = 2;
         constexpr uint64_t no_previous_version = UINT64_MAX;
 
         constexpr uint8_t tag_kind_mask = 0x0F;
@@ -188,6 +196,11 @@ namespace sogen::ttd
                 return this->offset_ == this->data_.size();
             }
 
+            size_t size() const
+            {
+                return this->data_.size();
+            }
+
           private:
             std::span<const std::byte> data_{};
             size_t offset_{};
@@ -235,6 +248,49 @@ namespace sogen::ttd
                 append(stream.data(), stream.size());
             }
             return raw;
+        }
+
+        // The streams join_streams wrote after a `prefix_size`-byte prefix; the streams must take up the rest of `raw`.
+        template <size_t Count>
+        std::array<stream_reader, Count> split_streams(const std::span<const std::byte> raw, const size_t prefix_size,
+                                                       const std::string_view name)
+        {
+            const auto invalid = [&] { return std::runtime_error("Invalid TTD " + std::string(name)); };
+            std::array<uint64_t, Count> sizes{};
+            if (raw.size() < prefix_size + sizeof(sizes))
+            {
+                throw invalid();
+            }
+            memcpy(sizes.data(), raw.data() + prefix_size, sizeof(sizes));
+            auto rest = raw.subspan(prefix_size + sizeof(sizes));
+            std::array<stream_reader, Count> streams{};
+            for (size_t i = 0; i < Count; ++i)
+            {
+                if (sizes[i] > rest.size())
+                {
+                    throw invalid();
+                }
+                streams[i] = stream_reader(rest.first(static_cast<size_t>(sizes[i])));
+                rest = rest.subspan(static_cast<size_t>(sizes[i]));
+            }
+            if (!rest.empty())
+            {
+                throw invalid();
+            }
+            return streams;
+        }
+
+        void put_uint64(std::vector<std::byte>& output, const uint64_t value)
+        {
+            const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+            output.insert(output.end(), bytes, bytes + sizeof(value));
+        }
+
+        uint64_t read_uint64(stream_reader& reader)
+        {
+            uint64_t value{};
+            memcpy(&value, reader.bytes(sizeof(value)).data(), sizeof(value));
+            return value;
         }
 
         std::vector<std::byte> compress_table(const std::span<const std::byte> raw, const std::string_view name)
@@ -877,8 +933,7 @@ namespace sogen::ttd
             put_varint(streams[1], entry.event_number - next_event);
             put_varint(streams[2], entry.id);
             put_varint(streams[3], entry.event_count);
-            const auto* result = reinterpret_cast<const std::byte*>(&entry.result);
-            streams[4].insert(streams[4].end(), result, result + sizeof(entry.result));
+            put_uint64(streams[4], entry.result);
             step = entry.step;
             next_event = entry.event_number + entry.event_count;
         }
@@ -896,26 +951,10 @@ namespace sogen::ttd
     {
         const auto raw = utils::compression::zstd::decompress(compressed);
         std::array<uint64_t, 2> counts{};
-        std::array<uint64_t, syscall_stream_count> sizes{};
-        if (raw.size() < sizeof(counts) + sizeof(sizes))
-        {
-            throw std::runtime_error("Invalid TTD syscalls");
-        }
+        auto streams = split_streams<syscall_stream_count>(raw, sizeof(counts), "syscalls");
         memcpy(counts.data(), raw.data(), sizeof(counts));
-        memcpy(sizes.data(), raw.data() + sizeof(counts), sizeof(sizes));
-        auto rest = std::span(raw).subspan(sizeof(counts) + sizeof(sizes));
-        std::array<stream_reader, syscall_stream_count> streams{};
-        for (size_t i = 0; i < streams.size(); ++i)
-        {
-            if (sizes[i] > rest.size())
-            {
-                throw std::runtime_error("Invalid TTD syscalls");
-            }
-            streams[i] = stream_reader(rest.first(static_cast<size_t>(sizes[i])));
-            rest = rest.subspan(static_cast<size_t>(sizes[i]));
-        }
         // Every entry takes at least one byte of the step stream and every name one of the name stream.
-        if (!rest.empty() || counts[0] > sizes[0] || counts[1] > sizes[5])
+        if (counts[0] > streams[0].size() || counts[1] > streams[5].size())
         {
             throw std::runtime_error("Invalid TTD syscalls");
         }
@@ -938,7 +977,7 @@ namespace sogen::ttd
             entry.step = step + step_delta;
             entry.event_number = next_event + event_gap;
             entry.id = static_cast<uint32_t>(id);
-            memcpy(&entry.result, streams[4].bytes(sizeof(entry.result)).data(), sizeof(entry.result));
+            entry.result = read_uint64(streams[4]);
             step = entry.step;
             next_event = entry.event_number + entry.event_count;
         }
@@ -956,6 +995,82 @@ namespace sogen::ttd
             throw std::runtime_error("Invalid TTD syscalls");
         }
         return table;
+    }
+
+    std::vector<std::byte> encode_syscall_registers(const std::span<const syscall_entry> entries,
+                                                    const std::span<const syscall_register_entry> registers)
+    {
+        if (registers.size() != entries.size())
+        {
+            throw std::runtime_error("TTD syscall registers must match the syscalls");
+        }
+        std::array<std::vector<std::byte>, syscall_register_stream_count> streams{};
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            const auto& entry = registers[i];
+            for (size_t argument = 0; argument < entry.arguments.size(); ++argument)
+            {
+                put_uint64(streams[argument], entry.arguments[argument]);
+            }
+            put_uint64(streams[stack_pointer_stream], entry.stack_pointer);
+            if (!entry.resume_result)
+            {
+                streams[resume_kind_stream].push_back(std::byte{resume_unknown});
+            }
+            else if (*entry.resume_result == entries[i].result)
+            {
+                streams[resume_kind_stream].push_back(std::byte{resume_is_result});
+            }
+            else
+            {
+                streams[resume_kind_stream].push_back(std::byte{resume_stored});
+                put_uint64(streams[resume_value_stream], *entry.resume_result);
+            }
+        }
+        const uint64_t count = entries.size();
+        return compress_table(join_streams(std::as_bytes(std::span(&count, 1)), streams), "syscall registers");
+    }
+
+    std::vector<syscall_register_entry> decode_syscall_registers(const std::span<const std::byte> compressed,
+                                                                 const std::span<const syscall_entry> entries)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        uint64_t count{};
+        auto streams = split_streams<syscall_register_stream_count>(raw, sizeof(count), "syscall registers");
+        memcpy(&count, raw.data(), sizeof(count));
+        if (count != entries.size())
+        {
+            throw std::runtime_error("Invalid TTD syscall registers");
+        }
+
+        std::vector<syscall_register_entry> registers(entries.size());
+        for (size_t i = 0; i < registers.size(); ++i)
+        {
+            auto& entry = registers[i];
+            for (size_t argument = 0; argument < entry.arguments.size(); ++argument)
+            {
+                entry.arguments[argument] = read_uint64(streams[argument]);
+            }
+            entry.stack_pointer = read_uint64(streams[stack_pointer_stream]);
+            switch (streams[resume_kind_stream].byte())
+            {
+            case resume_unknown:
+                break;
+            case resume_is_result:
+                entry.resume_result = entries[i].result;
+                break;
+            case resume_stored:
+                entry.resume_result = read_uint64(streams[resume_value_stream]);
+                break;
+            default:
+                throw std::runtime_error("Invalid TTD syscall registers");
+            }
+        }
+        if (!std::ranges::all_of(streams, [](const stream_reader& stream) { return stream.done(); }))
+        {
+            throw std::runtime_error("Invalid TTD syscall registers");
+        }
+        return registers;
     }
 
     std::vector<std::byte> encode_modules(const std::span<const module_entry> modules)

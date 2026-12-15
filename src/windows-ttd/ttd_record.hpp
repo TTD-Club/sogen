@@ -205,11 +205,25 @@ namespace sogen::ttd
         } network_recording_{};
 
         syscall_table syscalls_{};
-        // The syscall whose handler is running: its step and the event count when the handler started.
-        std::optional<syscall_entry> open_syscall_{};
+
+        // The syscall whose handler is running: its step and the event count when the handler started, the registers it
+        // was dispatched with, and its thread.
+        struct open_syscall
+        {
+            syscall_entry entry{};
+            syscall_register_entry registers{};
+            std::optional<uint32_t> thread_id{};
+        };
+
+        std::optional<open_syscall> open_syscall_{};
         syscall_callback syscall_enter_{};
         syscall_callback syscall_exit_{};
         void close_syscall(uint32_t id);
+        // The index in syscalls_ of the syscall that returned last and its thread, until the next instruction runs.
+        std::optional<std::pair<size_t, uint32_t>> returned_syscall_{};
+        // By thread, the index of the syscall a thread that switched away on return made, until the thread runs again.
+        std::unordered_map<uint32_t, size_t> suspended_syscalls_{};
+        void note_syscall_resume(bool thread_switched);
 
         std::vector<module_entry> modules_{};
         // Index in modules_ of each loaded module by image base.
@@ -229,7 +243,8 @@ namespace sogen::ttd
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
         // Lists the regions in [address, address + size) as they are now; at the start (`initial`), only reserved ones.
         void note_memory_regions(uint64_t address, uint64_t size, bool initial);
-        void note_thread(const access_event& event);
+        // Returns whether the event's thread is another than the previous event's.
+        bool note_thread(const access_event& event);
         void note_thread_stack(const emulator_thread& thread, const access_event& event);
 
         bool caches_instructions_{};

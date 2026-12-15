@@ -36,6 +36,8 @@ with ttd.Trace("sample.sogttd") as trace:
     for syscall in trace.syscalls:
         if syscall.name == "NtCreateFile" and syscall.result != 0:
             print(hex(syscall.position), hex(syscall.result))
+    # With its registers (None in older traces): r10, rdx, r8, r9, rsp, and RAX where the thread went on.
+    waits = [s for s in trace.syscalls if s.name == "NtWaitForSingleObject" and s.resume_result == 0x102]
 
     # Modules (name, path, base, size, load/unload positions) and threads, for symbolization and per-thread views.
     module = trace.module_at(store.ip, store.position)  # Module or None
@@ -672,6 +674,20 @@ found through the section table (24-byte entries `type, offset, size`):
 - Page checkpoints (type 21, size = compressed bytes; absent before version
   10): the indices of the page checkpoints, as a zstd frame of varints: the
   count, then the index deltas. Requires the checkpoint memory section.
+- Syscall registers (type 22, size = compressed bytes; absent in older
+  traces): per entry of the syscalls section, in its order, the registers its
+  `syscall` instruction ran with and the RAX its thread resumed with, so
+  argument decoders and blocking calls need no `cpu_view`. A zstd frame of the
+  entry count, seven `uint64_t` stream sizes, and seven streams: R10 (where the
+  stub moved RCX), RDX, R8, R9 and RSP as `uint64_t` values; a byte per entry
+  for its resume result (0 unknown, 1 the entry's result, 2 the next value of
+  the last stream); and those stored resume results as `uint64_t` values. The
+  resume result is RAX at the thread's next instruction: for a wait that timed
+  out it is `STATUS_TIMEOUT` where the entry's result is the 0 the handler left
+  at once, and it is unknown when the thread never ran again or the trace has
+  no execute events. Requires the syscalls section. A `test-sample` recording
+  holds the registers of 5,246 syscalls in 19 KB.
+  `tools/ttd_format.py`: `Syscall.arguments`, `stack_pointer`, `resume_result`.
 
 Unknown section types are ignored, so sections can be added without a new
 version. The library reads versions 1-4 and 7-10 (`ttd::is_supported_trace_version`;
