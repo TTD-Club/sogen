@@ -360,6 +360,7 @@ namespace sogen::ttd
         std::optional<std::vector<std::byte>> exports{};
         std::optional<std::vector<std::byte>> forwarders{};
         std::optional<std::vector<std::byte>> machines{};
+        std::optional<std::vector<std::byte>> syscall_register_bytes{};
         std::vector<uint64_t> page_checkpoint_indices{};
         for (const auto& section : sections)
         {
@@ -466,6 +467,14 @@ namespace sogen::ttd
                     throw std::runtime_error("Invalid TTD trace offsets");
                 }
                 syscalls_ = decode_syscalls(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::syscall_registers)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                syscall_register_bytes = read_bytes(section.offset, section.size);
             }
             else if (section.type == section_type::register_snapshots)
             {
@@ -584,6 +593,14 @@ namespace sogen::ttd
         if (machines)
         {
             decode_module_machines(*machines, modules_);
+        }
+        if (syscall_register_bytes)
+        {
+            if (!syscalls_)
+            {
+                throw std::runtime_error("TTD syscall registers need the syscalls section");
+            }
+            syscalls_->registers = decode_syscall_registers(*syscall_register_bytes, syscalls_->entries);
         }
         if (!checkpoint_memory_offsets_.empty() && checkpoint_memory_offsets_.size() != checkpoints_.size())
         {

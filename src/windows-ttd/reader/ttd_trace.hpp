@@ -256,6 +256,18 @@ namespace sogen::ttd
             return syscalls_ ? std::span<const syscall_entry>(syscalls_->entries) : std::span<const syscall_entry>{};
         }
 
+        // False for traces recorded before syscall registers were recorded.
+        bool has_syscall_registers() const
+        {
+            return syscalls_ && !syscalls_->registers.empty();
+        }
+
+        // The registers of each of syscalls(), at the same index (empty without has_syscall_registers()).
+        std::span<const syscall_register_entry> syscall_registers() const
+        {
+            return syscalls_ ? std::span<const syscall_register_entry>(syscalls_->registers) : std::span<const syscall_register_entry>{};
+        }
+
         // The name the recording emulator gave a syscall id, or nothing when the trace does not know it.
         std::optional<std::string_view> syscall_name(uint32_t id) const;
 

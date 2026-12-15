@@ -433,7 +433,15 @@ namespace sogen::ttd
             });
         }
         syscall_enter_ = syscall_callback(emu_.callbacks.on_syscall_enter, [this](uint32_t) {
-            open_syscall_ = syscall_entry{.step = emu_.get_executed_instructions(), .event_number = header_.event_count};
+            auto& cpu = emu_.active_x64_cpu();
+            const auto* thread = emu_.vcpu(0).active_thread;
+            open_syscall_ = open_syscall{
+                .entry = {.step = emu_.get_executed_instructions(), .event_number = header_.event_count},
+                .registers = {.arguments = {cpu.reg<uint64_t>(x86_register::r10), cpu.reg<uint64_t>(x86_register::rdx),
+                                            cpu.reg<uint64_t>(x86_register::r8), cpu.reg<uint64_t>(x86_register::r9)},
+                              .stack_pointer = cpu.reg<uint64_t>(x86_register::rsp)},
+                .thread_id = thread ? std::optional(thread->id) : std::nullopt,
+            };
         });
         syscall_exit_ = syscall_callback(emu_.callbacks.on_syscall_exit, [this](const uint32_t id) { close_syscall(id); });
 
@@ -481,12 +489,12 @@ namespace sogen::ttd
                             .machine = mod.machine});
     }
 
-    void recorder::note_thread(const access_event& event)
+    bool recorder::note_thread(const access_event& event)
     {
         const auto* thread = emu_.vcpu(0).active_thread;
         if (!thread || running_thread_ == thread->id)
         {
-            return;
+            return false;
         }
         running_thread_ = thread->id;
         // The event is already counted.
@@ -495,6 +503,46 @@ namespace sogen::ttd
         if (std::ranges::find(thread_stacks_, thread->id, &thread_stack::thread_id) == thread_stacks_.end())
         {
             note_thread_stack(*thread, event);
+        }
+        return true;
+    }
+
+    // Called at each instruction before it runs. A syscall that blocks returns at once and leaves its thread's status
+    // for when the thread runs again, so the result a thread sees is rax at its next instruction.
+    void recorder::note_syscall_resume(const bool thread_switched)
+    {
+        if (!returned_syscall_ && (!thread_switched || suspended_syscalls_.empty()))
+        {
+            return;
+        }
+        const auto* thread = emu_.vcpu(0).active_thread;
+        if (!thread)
+        {
+            return;
+        }
+        const auto resume = [this](const size_t index) {
+            syscalls_.registers[index].resume_result = emu_.active_x64_cpu().reg<uint64_t>(x86_register::rax);
+        };
+        if (thread_switched)
+        {
+            if (const auto suspended = suspended_syscalls_.find(thread->id); suspended != suspended_syscalls_.end())
+            {
+                resume(suspended->second);
+                suspended_syscalls_.erase(suspended);
+            }
+        }
+        if (returned_syscall_)
+        {
+            const auto [index, thread_id] = *returned_syscall_;
+            returned_syscall_.reset();
+            if (thread_id == thread->id)
+            {
+                resume(index);
+            }
+            else
+            {
+                suspended_syscalls_[thread_id] = index;
+            }
         }
     }
 
@@ -581,7 +629,7 @@ namespace sogen::ttd
         {
             return;
         }
-        auto entry = *open_syscall_;
+        auto [entry, registers, thread_id] = *open_syscall_;
         open_syscall_.reset();
         entry.id = id;
         entry.event_count = header_.event_count - entry.event_number;
@@ -598,6 +646,11 @@ namespace sogen::ttd
             }
         }
         syscalls_.entries.push_back(entry);
+        syscalls_.registers.push_back(registers);
+        if (tracks_instructions_ && thread_id)
+        {
+            returned_syscall_ = std::pair(syscalls_.entries.size() - 1, *thread_id);
+        }
     }
 
     recorder::~recorder()
@@ -779,7 +832,11 @@ namespace sogen::ttd
         chunk_events_.push_back(event);
         ++header_.event_count;
         // A thread's first instruction after a switch marks the switch; without execute events, any event does.
-        if (event.kind == access_kind::execute || !tracks_instructions_)
+        if (event.kind == access_kind::execute)
+        {
+            note_syscall_resume(note_thread(event));
+        }
+        else if (!tracks_instructions_)
         {
             note_thread(event);
         }
@@ -1211,6 +1268,7 @@ namespace sogen::ttd
         }
         const auto manifest = encode_manifest(manifest_);
         const auto syscalls = encode_syscalls(syscalls_);
+        const auto syscall_registers = encode_syscall_registers(syscalls_.entries, syscalls_.registers);
         const auto modules = encode_modules(modules_);
         const auto threads = encode_threads(threads_);
         const auto exports = encode_exports(modules_);
@@ -1261,6 +1319,8 @@ namespace sogen::ttd
             section_entry{.type = section_type::network_inputs, .offset = append_to_file(network), .size = network.size()},
             section_entry{
                 .type = section_type::page_checkpoints, .offset = append_to_file(page_checkpoints), .size = page_checkpoints.size()},
+            section_entry{
+                .type = section_type::syscall_registers, .offset = append_to_file(syscall_registers), .size = syscall_registers.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

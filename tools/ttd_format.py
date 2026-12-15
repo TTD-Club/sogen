@@ -25,7 +25,10 @@ CHUNK_TABLE, CHECKPOINT_TABLE, PAGE_INDEX, CODE_TABLE, BULK_TABLE, MANIFEST, UI_
 MODULES, THREADS, EXPORTS, EXPORT_FORWARDERS = 9, 10, 11, 12
 REGISTER_SNAPSHOTS, MAPPING_CHANGES = 13, 14
 NETWORK_INPUTS = 20
+SYSCALL_REGISTERS = 22
 SYSCALL_HEADER = struct.Struct("<8Q")
+SYSCALL_REGISTERS_HEADER = struct.Struct("<8Q")
+RESUME_UNKNOWN, RESUME_IS_RESULT, RESUME_STORED = 0, 1, 2
 # checkpoint, event_number, step, window, message, reserved, wparam, lparam
 UI_INPUT = struct.Struct("<4QII2Q")
 MANIFEST_SIZES = struct.Struct("<2I")
@@ -288,11 +291,13 @@ def decode_manifest(data):
 
 
 class Syscall:
-    __slots__ = ("step", "event_number", "event_count", "result", "id", "name")
+    __slots__ = ("step", "event_number", "event_count", "result", "id", "name", "arguments", "stack_pointer",
+                 "resume_result")
 
     def __init__(self, step, event_number, event_count, result, id, name):
         self.step, self.event_number, self.event_count = step, event_number, event_count
         self.result, self.id, self.name = result, id, name
+        self.arguments = self.stack_pointer = self.resume_result = None
 
 
 def decode_syscalls(compressed):
@@ -321,6 +326,32 @@ def decode_syscalls(compressed):
     for entry in entries:
         entry.name = known.get(entry.id)
     return entries
+
+
+def decode_syscall_registers(compressed, entries):
+    """Mirror of decode_syscall_registers in src/windows-ttd/ttd_chunk.cpp: fills in the entries' registers."""
+    raw = zstandard.ZstdDecompressor().decompress(compressed)
+    count, *sizes = SYSCALL_REGISTERS_HEADER.unpack_from(raw)
+    assert count == len(entries), "invalid syscall registers"
+    offset = SYSCALL_REGISTERS_HEADER.size
+    readers = []
+    for size in sizes:
+        readers.append(_Stream(raw[offset:offset + size]))
+        offset += size
+    assert offset == len(raw), "invalid syscall registers"
+    *arguments, stack_pointers, resume_kinds, resume_values = readers
+
+    def u64(reader):
+        return int.from_bytes(reader.bytes(8), "little")
+
+    for entry in entries:
+        entry.arguments = [u64(reader) for reader in arguments]
+        entry.stack_pointer = u64(stack_pointers)
+        kind = resume_kinds.bytes(1)[0]
+        assert kind in (RESUME_UNKNOWN, RESUME_IS_RESULT, RESUME_STORED), "invalid syscall registers"
+        entry.resume_result = {RESUME_UNKNOWN: None, RESUME_IS_RESULT: entry.result}.get(kind)
+        if kind == RESUME_STORED:
+            entry.resume_result = u64(resume_values)
 
 
 def _text(stream):
@@ -482,6 +513,9 @@ class Trace:
         self.ui_inputs = [UI_INPUT.unpack_from(self.bytes, offset + i * UI_INPUT.size) for i in range(size)]
         offset, size = self.sections.get(SYSCALLS, (0, 0))
         self.syscalls = decode_syscalls(self.bytes[offset:offset + size]) if SYSCALLS in self.sections else None
+        if SYSCALL_REGISTERS in self.sections:
+            offset, size = self.sections[SYSCALL_REGISTERS]
+            decode_syscall_registers(self.bytes[offset:offset + size], self.syscalls)
         offset, size = self.sections.get(MODULES, (0, 0))
         self.modules = decode_modules(self.bytes[offset:offset + size]) if MODULES in self.sections else []
         if EXPORTS in self.sections:
