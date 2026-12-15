@@ -6,6 +6,7 @@ does); it is a host path (host mode), or a guest path when EMULATOR_ARGS is `-e 
 from the analyzer's directory.
 """
 
+import bisect
 import gc
 import pathlib
 import random
@@ -157,6 +158,32 @@ def main() -> None:
             assert exception.raise_position is not None, exception
             if exception.code == 0xC0000005:
                 assert trace.cpu_at(exception.raise_position - 1).read_register(registers.rip) == exception.address, exception
+
+        # Syscall registers: the arguments are the registers at the syscall instruction, and the resume result is rax
+        # where the thread runs next, which for a wait that timed out is STATUS_TIMEOUT though its handler left 0.
+        syscalls = trace.syscalls
+        assert all(syscall.arguments is not None for syscall in syscalls)
+        sampled = random.sample(syscalls, min(200, len(syscalls)))
+        for syscall, view in zip(sampled, trace.cpu_at_many([syscall.position - 1 for syscall in sampled])):
+            expected = [view.read_register(register) for register in (registers.r10, registers.rdx, registers.r8, registers.r9)]
+            assert list(syscall.arguments) == expected, syscall
+            assert syscall.stack_pointer == view.read_register(registers.rsp), syscall
+        switches = trace.thread_switches
+        switch_positions = [switch.position for switch in switches]
+
+        def resume_position(position: int) -> int | None:
+            index = bisect.bisect_right(switch_positions, position) - 1
+            if index + 1 == len(switches) or switches[index + 1].position > position + 1:
+                return position + 1 if position < trace.instruction_count else None
+            return next((later.position for later in switches[index + 1:] if later.thread_id == switches[index].thread_id),
+                        None)
+
+        resumed = [syscall for syscall in syscalls if syscall.resume_result != syscall.result]
+        assert any(syscall.name == "NtWaitForSingleObject" and syscall.resume_result == 0x102 for syscall in resumed)
+        for syscall in resumed + random.sample(syscalls, min(100, len(syscalls))):
+            resume = resume_position(syscall.position)
+            expected = None if resume is None else trace.cpu_at(resume - 1).read_register(registers.rax)
+            assert syscall.resume_result == expected, (syscall, syscall.resume_result, expected)
 
         # Cancellation and progress of a long operation.
         reports = []

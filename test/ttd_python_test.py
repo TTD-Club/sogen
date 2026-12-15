@@ -391,6 +391,11 @@ def main() -> None:
         mirrored = mirror_trace.syscalls
         assert [(s.step, s.event_number, s.event_count, s.result, s.id, s.name) for s in mirrored] == [
             (s.position, s.event_number, s.event_count, s.result, s.id, s.name) for s in syscalls]
+        assert [(s.arguments, s.stack_pointer, s.resume_result) for s in mirrored] == [
+            (list(s.arguments), s.stack_pointer, s.resume_result) for s in syscalls]
+        # VirtualQuery(&ttd_info, &ttd_info, ...): NtQueryVirtualMemory(NtCurrentProcess(), info, MemoryBasicInformation,
+        # info, ...).
+        assert list(query.arguments) == [2**64 - 1, info, 0, info], [hex(argument) for argument in query.arguments]
 
         # Modules and threads: the sample's store runs in its own image on the main thread, the first one to run.
         sample_name = pathlib.PureWindowsPath(sample).name.lower()
