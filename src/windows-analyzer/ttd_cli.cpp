@@ -626,10 +626,10 @@ namespace sogen::ttd
         {
             return;
         }
-        // Before anything sets up the process, which reads the registry.
+        // Before anything sets up the process, which reads the registry and
+        // exposes system geometry through the PEB and shared user data.
         trace recorded(options.replay);
-        use_recorded_registry(win_emu, recorded);
-        use_recorded_network(win_emu, recorded);
+        prepare_emulator(win_emu, recorded);
         // A plain seek and the string scan restore their checkpoint themselves; the other scans start from the setup.
         if (options.scan_selfmod || !options.buffers.empty() || !options.strings.empty() || options.is_plain_seek())
         {

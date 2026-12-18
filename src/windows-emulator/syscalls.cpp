@@ -331,6 +331,8 @@ namespace sogen
         NTSTATUS handle_NtOpenProcess(const syscall_context& c, emulator_object<handle> process_handle, ACCESS_MASK desired_access,
                                       emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                       emulator_object<CLIENT_ID64> client_id);
+        NTSTATUS handle_NtGetNextProcess(const syscall_context& c, handle process_handle, ACCESS_MASK desired_access,
+                                         ULONG handle_attributes, ULONG flags, emulator_object<handle> new_process_handle);
         NTSTATUS handle_NtOpenProcessToken(const syscall_context&, handle process_handle, ACCESS_MASK /*desired_access*/,
                                            emulator_object<handle> token_handle);
         NTSTATUS handle_NtOpenProcessTokenEx(const syscall_context& c, handle process_handle, ACCESS_MASK desired_access,
@@ -1923,6 +1925,7 @@ namespace sogen
         add_handler(NtQueryWnfStateData);
         add_handler(NtSubscribeWnfStateChange);
         add_handler(NtOpenProcess);
+        add_handler(NtGetNextProcess);
         add_handler(NtOpenProcessToken);
         add_handler(NtOpenProcessTokenEx);
         add_handler(NtQuerySecurityAttributesToken);

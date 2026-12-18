@@ -71,10 +71,10 @@ namespace sogen
                                                                                                                : STATUS_ACCESS_VIOLATION;
             }
 
-            // Physical memory has holes, so the page numbers span more than the simulated page count.
+            // Physical memory has holes, so the highest page remains above the
+            // reported page count by the same gap as the legacy environment.
             constexpr uint32_t lowest_physical_page = 0x00000001;
-            constexpr uint32_t highest_physical_page = 0x00c9c7ff;
-            constexpr uint32_t physical_page_count = simulated_physical_page_count;
+            constexpr uint32_t physical_page_hole_count = 0x000abea8;
 
             constexpr uint64_t wow64_large_address_aware_maximum = 0xFFFEFFFF;
 
@@ -289,7 +289,7 @@ namespace sogen
 
                 if (info_class == SystemMemoryUsageInformation && system_information_length == sizeof(basic_memory_status_information))
                 {
-                    constexpr uint64_t total_physical_bytes = static_cast<uint64_t>(physical_page_count) * 0x1000;
+                    const uint64_t total_physical_bytes = static_cast<uint64_t>(c.win_emu.fake_env.physical_page_count) * 0x1000;
 
                     const basic_memory_status_information info{
                         .total_physical_bytes = total_physical_bytes,
@@ -710,6 +710,7 @@ namespace sogen
 
             const auto processor_count = c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.ActiveProcessorCount; });
 
+            const auto system_processes = c.win_emu.system_process_inventory();
             std::vector<listed_process> processes{};
             processes.reserve(system_processes.size() + 1);
 
@@ -1516,9 +1517,10 @@ namespace sogen
                         basic_info.Reserved = 0;
                         basic_info.TimerResolution = 0x0002625a;
                         basic_info.PageSize = 0x1000;
-                        basic_info.NumberOfPhysicalPages = physical_page_count;
+                        basic_info.NumberOfPhysicalPages = c.win_emu.fake_env.physical_page_count;
                         basic_info.LowestPhysicalPageNumber = lowest_physical_page;
-                        basic_info.HighestPhysicalPageNumber = highest_physical_page;
+                        basic_info.HighestPhysicalPageNumber =
+                            c.win_emu.fake_env.physical_page_count + physical_page_hole_count - 1;
                         basic_info.AllocationGranularity = ALLOCATION_GRANULARITY;
                         basic_info.MinimumUserModeAddress = MIN_ALLOCATION_ADDRESS;
                         // WoW64 converts this for 32-bit code, whose images are all reported as large address aware.
@@ -1576,10 +1578,11 @@ namespace sogen
 
                 c.emu.set_memory(system_information, 0, system_information_length);
                 emulator_object<SYSTEM_PERFORMANCE_MEMORY_INFORMATION64>{c.emu, system_information}.access(
-                    [](SYSTEM_PERFORMANCE_MEMORY_INFORMATION64& info) {
-                        info.AvailablePages = physical_page_count / 2;
-                        info.CommittedPages = physical_page_count / 4;
-                        info.CommitLimit = physical_page_count + physical_page_count / 2;
+                    [&](SYSTEM_PERFORMANCE_MEMORY_INFORMATION64& info) {
+                        const auto physical_pages = c.win_emu.fake_env.physical_page_count;
+                        info.AvailablePages = physical_pages / 2;
+                        info.CommittedPages = physical_pages / 4;
+                        info.CommitLimit = physical_pages + physical_pages / 2;
                         info.PeakCommitment = info.CommittedPages;
                     });
                 if (return_length)
@@ -1598,10 +1601,12 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 return handle_query<SYSTEM_BASIC_PERFORMANCE_INFORMATION64>(
-                    c.emu, system_information, system_information_length, return_length, [](SYSTEM_BASIC_PERFORMANCE_INFORMATION64& info) {
-                        info.AvailablePages = physical_page_count / 2;
-                        info.CommittedPages = physical_page_count / 4;
-                        info.CommitLimit = physical_page_count + physical_page_count / 2;
+                    c.emu, system_information, system_information_length, return_length,
+                    [&](SYSTEM_BASIC_PERFORMANCE_INFORMATION64& info) {
+                        const auto physical_pages = c.win_emu.fake_env.physical_page_count;
+                        info.AvailablePages = physical_pages / 2;
+                        info.CommittedPages = physical_pages / 4;
+                        info.CommitLimit = physical_pages + physical_pages / 2;
                         info.PeakCommitment = info.CommittedPages;
                     });
 

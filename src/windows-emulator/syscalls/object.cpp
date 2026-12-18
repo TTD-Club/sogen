@@ -1141,7 +1141,8 @@ namespace sogen
             }
             case handle_types::process:
                 // The synthetic Steam process never signals, so a liveness wait times out ("alive").
-                return (h == STEAM_PROCESS_HANDLE || h == PARENT_PROCESS_HANDLE || find_system_process(h) || c.proc.processes.get(h))
+                return (h == STEAM_PROCESS_HANDLE || h == PARENT_PROCESS_HANDLE || c.win_emu.find_system_process(h) ||
+                        c.proc.processes.get(h))
                            ? STATUS_SUCCESS
                            : STATUS_INVALID_HANDLE;
 

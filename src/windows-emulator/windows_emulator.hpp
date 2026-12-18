@@ -29,6 +29,7 @@
 #include <platform/crypt_protect_backend.hpp>
 #include <platform/console_backend.hpp>
 #include <platform/ui_backend.hpp>
+#include "system_processes.hpp"
 
 namespace sogen
 {
@@ -105,17 +106,23 @@ namespace sogen
         }
     };
 
-    // Knobs for values the emulator exposes to the emulated process that don't
-    // depend on the host environment. Samples (particularly anti-analysis
-    // payloads) probe these to detect VM/sandbox; today they are hardcoded in
-    // process_context.cpp (PEB.NumberOfProcessors = 4) and kusd_mmio.cpp
-    // (KUSER_SHARED_DATA.NtProductType = NtProductWinNt). Defaults match the
-    // legacy hardcoded values — behavior is unchanged when consumers leave
-    // this field at its default.
+    // Values exposed by guest-visible system interfaces. Defaults preserve the
+    // emulator's historical behavior; callers can make every related surface
+    // agree with a captured machine instead of patching individual syscalls.
     struct fake_environment_config
     {
         uint32_t number_of_processors{4};
         uint8_t nt_product_type{1}; // NtProductWinNt
+        uint32_t physical_page_count{0x00bf0958};
+        uint32_t volume_bytes_per_sector{0x1000};
+        uint32_t volume_sectors_per_allocation_unit{0x1000};
+        uint64_t volume_total_allocation_units{0x10000};
+        uint64_t volume_available_allocation_units{0x1000};
+        // Minimum number returned by SystemProcessInformation, including the
+        // analyzed process. Extra entries are ordinary svchost.exe instances.
+        uint32_t minimum_process_count{};
+
+        bool operator==(const fake_environment_config&) const = default;
     };
 
     struct emulator_settings
@@ -297,6 +304,7 @@ namespace sogen
         std::unique_ptr<console_backend> console_backend_{};
         const device_registry device_registry_;
         bool setup_completed_{false};
+        std::vector<system_process> system_process_inventory_{};
 
         void initialize_process_manager();
 
@@ -311,7 +319,7 @@ namespace sogen
 
       public:
         const std::filesystem::path emulation_root{};
-        const fake_environment_config fake_env{};
+        fake_environment_config fake_env{};
         emulator_callbacks callbacks{};
         logger log{};
         file_system file_sys;
@@ -336,6 +344,18 @@ namespace sogen
         windows_emulator& operator=(const windows_emulator&) = delete;
 
         ~windows_emulator();
+
+        // Applies a guest-visible environment before process setup. TTD replay
+        // uses this to restore the values embedded in the recording.
+        void set_fake_environment(fake_environment_config environment);
+
+        std::span<const system_process> system_process_inventory() const
+        {
+            return this->system_process_inventory_;
+        }
+
+        const system_process* find_system_process(uint64_t id) const;
+        const system_process* find_system_process(handle process_handle) const;
 
         const device_registry& device_factories() const
         {

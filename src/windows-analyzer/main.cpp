@@ -175,6 +175,13 @@ namespace sogen
             filesystem_mode root_mode{default_root_mode};
             std::vector<mount_spec> mounts{};
             utils::unordered_insensitive_u16string_map<std::u16string> environment{};
+            std::optional<uint32_t> guest_processors{};
+            std::optional<uint32_t> guest_memory_mib{};
+            std::optional<uint64_t> guest_volume_total_bytes{};
+            std::optional<uint64_t> guest_volume_free_bytes{};
+            std::optional<uint32_t> guest_volume_sector_bytes{};
+            std::optional<uint32_t> guest_volume_cluster_bytes{};
+            std::optional<uint32_t> guest_process_count{};
             // The text after the application on the analyzer's own command line, quotes and escapes as typed, which the
             // guest's command line ends with (see raw_application_arguments).
             std::optional<std::u16string> raw_application_arguments{};
@@ -950,6 +957,60 @@ namespace sogen
         constexpr bool keeps_kernel_lock = true;
 #endif
 
+        fake_environment_config create_fake_environment(const analysis_options& options)
+        {
+            fake_environment_config environment{};
+            if (options.guest_processors)
+            {
+                environment.number_of_processors = *options.guest_processors;
+            }
+            if (options.guest_memory_mib)
+            {
+                constexpr uint64_t pages_per_mib = (1024 * 1024) / 0x1000;
+                const auto pages = uint64_t{*options.guest_memory_mib} * pages_per_mib;
+                if (!pages || pages > std::numeric_limits<uint32_t>::max())
+                {
+                    throw std::invalid_argument("--guest-memory-mib is outside the supported range");
+                }
+                environment.physical_page_count = static_cast<uint32_t>(pages);
+            }
+
+            const auto sector_bytes = options.guest_volume_sector_bytes.value_or(environment.volume_bytes_per_sector);
+            const auto default_cluster_bytes =
+                uint64_t{environment.volume_bytes_per_sector} * environment.volume_sectors_per_allocation_unit;
+            const auto cluster_bytes = options.guest_volume_cluster_bytes.value_or(default_cluster_bytes);
+            if (!sector_bytes || !cluster_bytes || cluster_bytes % sector_bytes ||
+                cluster_bytes / sector_bytes > std::numeric_limits<uint32_t>::max())
+            {
+                throw std::invalid_argument("--guest-volume-cluster-bytes must be a whole number of sectors");
+            }
+            environment.volume_bytes_per_sector = sector_bytes;
+            environment.volume_sectors_per_allocation_unit = static_cast<uint32_t>(cluster_bytes / sector_bytes);
+
+            const auto allocation_units = [&](const uint64_t bytes, const std::string_view option) {
+                if (!bytes || bytes % cluster_bytes)
+                {
+                    throw std::invalid_argument(std::string(option) + " must be a non-zero multiple of the cluster size");
+                }
+                return bytes / cluster_bytes;
+            };
+            if (options.guest_volume_total_bytes)
+            {
+                environment.volume_total_allocation_units =
+                    allocation_units(*options.guest_volume_total_bytes, "--guest-volume-total-bytes");
+            }
+            if (options.guest_volume_free_bytes)
+            {
+                environment.volume_available_allocation_units =
+                    allocation_units(*options.guest_volume_free_bytes, "--guest-volume-free-bytes");
+            }
+            if (options.guest_process_count)
+            {
+                environment.minimum_process_count = *options.guest_process_count;
+            }
+            return environment;
+        }
+
         emulator_settings create_emulator_settings(const analysis_options& options,
                                                    const std::optional<PEMachineType> machine = std::nullopt)
         {
@@ -972,6 +1033,7 @@ namespace sogen
                 .load_registry = ttd::needs_hive_files(options.ttd),
                 .root_mode = options.root_mode,
                 .mounts = options.mounts,
+                .fake_env = create_fake_environment(options),
                 .network = options.network,
                 .steam_app_tickets = options.steam_app_tickets,
                 .spoof_gpu_features = options.spoof_gpu_features,
@@ -1602,6 +1664,14 @@ namespace sogen
 
             app.add_option("--vcpus", options.vcpu_count, "Number of virtual CPUs (requires a backend with multi-vCPU support)")
                 ->capture_default_str();
+            app.add_option("--guest-processors", options.guest_processors, "Logical processors exposed to the guest");
+            app.add_option("--guest-memory-mib", options.guest_memory_mib, "Physical memory exposed to the guest, in MiB");
+            app.add_option("--guest-volume-total-bytes", options.guest_volume_total_bytes, "Total bytes on the guest system volume");
+            app.add_option("--guest-volume-free-bytes", options.guest_volume_free_bytes, "Free bytes on the guest system volume");
+            app.add_option("--guest-volume-sector-bytes", options.guest_volume_sector_bytes, "Bytes per guest volume sector");
+            app.add_option("--guest-volume-cluster-bytes", options.guest_volume_cluster_bytes, "Bytes per guest volume allocation unit");
+            app.add_option("--guest-process-count", options.guest_process_count,
+                           "Minimum processes reported to the guest, including the analyzed process");
 
             std::string network_name{network::to_string(network::network_mode::offline)};
             app.add_option("--network", network_name, "Guest network access: offline (no host network) or live")

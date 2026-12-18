@@ -1022,6 +1022,8 @@ namespace sogen
             throw std::invalid_argument("At least one vCPU is required");
         }
 
+        this->set_fake_environment(this->fake_env);
+
         if (!this->emu_->supports_timestamp_counter_interception() && (this->intercept_rdtsc_ || !this->use_native_timestamp_counter_))
         {
             throw std::invalid_argument("The selected backend requires native timestamp counter reads");
@@ -1085,6 +1087,69 @@ namespace sogen
         }
 
         this->setup_hooks();
+    }
+
+    void windows_emulator::set_fake_environment(fake_environment_config environment)
+    {
+        environment.number_of_processors = std::max(environment.number_of_processors, this->vcpu_count_);
+        if (this->setup_completed_)
+        {
+            if (environment == this->fake_env)
+            {
+                return;
+            }
+            throw std::logic_error("The fake environment cannot change after process setup");
+        }
+
+        if (!environment.number_of_processors || !environment.physical_page_count ||
+            environment.physical_page_count > std::numeric_limits<uint32_t>::max() - 0x000abea7 ||
+            !environment.volume_bytes_per_sector || !environment.volume_sectors_per_allocation_unit ||
+            !environment.volume_total_allocation_units ||
+            environment.volume_available_allocation_units > environment.volume_total_allocation_units ||
+            environment.minimum_process_count > 65536)
+        {
+            throw std::invalid_argument("The fake environment has invalid system geometry");
+        }
+
+        this->fake_env = environment;
+        this->system_process_inventory_.assign(system_processes.begin(), system_processes.end());
+        const auto minimum_system_processes =
+            environment.minimum_process_count > 0 ? environment.minimum_process_count - 1 : 0;
+        const auto extra_processes =
+            minimum_system_processes > this->system_process_inventory_.size()
+                ? minimum_system_processes - this->system_process_inventory_.size()
+                : 0;
+        const auto explorer =
+            std::ranges::find(this->system_process_inventory_, u"explorer.exe", &system_process::image_name);
+        auto insertion_offset = static_cast<size_t>(explorer - this->system_process_inventory_.begin());
+        for (size_t index = 0; index < extra_processes; ++index)
+        {
+            this->system_process_inventory_.insert(this->system_process_inventory_.begin() + insertion_offset++, {
+                .id = 0x10000u + static_cast<uint32_t>(index) * 4u,
+                .parent_id = 0x354,
+                .session_id = 0,
+                .base_priority = 8,
+                .thread_count = 1,
+                .image_name = u"svchost.exe",
+                .image_path = u"C:\\Windows\\System32\\svchost.exe",
+            });
+        }
+    }
+
+    const system_process* windows_emulator::find_system_process(const uint64_t id) const
+    {
+        const auto entry = std::ranges::find(this->system_process_inventory_, id, &system_process::id);
+        return entry == this->system_process_inventory_.end() ? nullptr : &*entry;
+    }
+
+    const system_process* windows_emulator::find_system_process(const handle process_handle) const
+    {
+        if (!process_handle.value.is_pseudo || process_handle.value.type != handle_types::process ||
+            process_handle.value.id == 0)
+        {
+            return nullptr;
+        }
+        return this->find_system_process(uint64_t{process_handle.value.id});
     }
 
     windows_emulator::~windows_emulator()
