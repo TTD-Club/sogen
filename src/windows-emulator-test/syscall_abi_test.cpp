@@ -101,6 +101,23 @@ namespace sogen::test
         EXPECT_FALSE(find_syscalls(exports, image).contains(0x005A));
     }
 
+    TEST(SyscallAbiTest, DoesNotInferX64FastPathForArm64)
+    {
+        std::vector<std::byte> image{};
+        const auto before = append_arm64_stub(image, 0x0059);
+        const auto fast_path = image.size();
+        image.resize(image.size() + 16, std::byte{0x90});
+        const auto after = append_arm64_stub(image, 0x005B);
+
+        const exported_symbols exports{
+            make_symbol("NtAccessCheckByTypeAndAuditAlarm", before),
+            make_symbol("NtQuerySystemTime", fast_path),
+            make_symbol("NtWaitForMultipleObjects", after),
+        };
+
+        EXPECT_FALSE(find_syscalls(exports, image, arm64_syscall_abi_instance()).contains(0x005A));
+    }
+
     TEST(SyscallAbiTest, Arm64DecodesItsOwnStub)
     {
         std::vector<std::byte> image{};

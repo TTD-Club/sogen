@@ -304,8 +304,13 @@ namespace sogen
     // number remains between NtAccessCheckByTypeAndAuditAlarm and NtWaitForMultipleObjects across supported x64 Windows
     // releases, but its export reads KUSER_SHARED_DATA directly. Recover the guest-specific number from those adjacent
     // services rather than hard-coding one Windows build's SSDT.
-    inline void add_fast_path_syscalls(const exported_symbols& exports, std::map<uint64_t, std::string>& syscalls)
+    inline void add_fast_path_syscalls(const exported_symbols& exports, std::map<uint64_t, std::string>& syscalls,
+                                       const arch_syscall_abi& abi)
     {
+        if (std::string_view{abi.name()} != "x86_64")
+        {
+            return;
+        }
         const auto has_query_system_time = std::ranges::any_of(
             exports, [](const exported_symbol& symbol) { return symbol.name == "NtQuerySystemTime"; });
         if (!has_query_system_time)
@@ -348,7 +353,7 @@ namespace sogen
             }
         }
 
-        add_fast_path_syscalls(exports, syscalls);
+        add_fast_path_syscalls(exports, syscalls, abi);
 
         return syscalls;
     }
