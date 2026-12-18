@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -150,6 +152,57 @@ namespace sogen::ttd
                    std::to_string(version.get_windows_build_number()) + "." + std::to_string(version.get_windows_update_build_revision());
         }
 
+        void append_fake_environment(manifest_entries& manifest, const fake_environment_config& environment)
+        {
+            manifest.emplace_back("environment_processors", std::to_string(environment.number_of_processors));
+            manifest.emplace_back("environment_product_type", std::to_string(environment.nt_product_type));
+            manifest.emplace_back("environment_physical_pages", std::to_string(environment.physical_page_count));
+            manifest.emplace_back("environment_volume_sector_bytes", std::to_string(environment.volume_bytes_per_sector));
+            manifest.emplace_back("environment_volume_sectors_per_unit",
+                                  std::to_string(environment.volume_sectors_per_allocation_unit));
+            manifest.emplace_back("environment_volume_total_units", std::to_string(environment.volume_total_allocation_units));
+            manifest.emplace_back("environment_volume_free_units", std::to_string(environment.volume_available_allocation_units));
+            manifest.emplace_back("environment_process_count", std::to_string(environment.minimum_process_count));
+        }
+
+        template <typename T>
+        void read_manifest_integer(const trace& recorded, const std::string_view key, T& value)
+        {
+            const auto text = recorded.manifest_value(key);
+            if (!text)
+            {
+                return;
+            }
+            T parsed{};
+            const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), parsed);
+            if (error != std::errc{} || end != text->data() + text->size())
+            {
+                throw std::runtime_error("TTD trace has invalid " + std::string(key));
+            }
+            value = parsed;
+        }
+
+        void use_recorded_fake_environment(windows_emulator& win_emu, const trace& recorded)
+        {
+            auto environment = win_emu.fake_env;
+            read_manifest_integer(recorded, "environment_processors", environment.number_of_processors);
+            auto product_type = uint32_t{environment.nt_product_type};
+            read_manifest_integer(recorded, "environment_product_type", product_type);
+            if (product_type > std::numeric_limits<uint8_t>::max())
+            {
+                throw std::runtime_error("TTD trace has invalid environment_product_type");
+            }
+            environment.nt_product_type = static_cast<uint8_t>(product_type);
+            read_manifest_integer(recorded, "environment_physical_pages", environment.physical_page_count);
+            read_manifest_integer(recorded, "environment_volume_sector_bytes", environment.volume_bytes_per_sector);
+            read_manifest_integer(recorded, "environment_volume_sectors_per_unit",
+                                  environment.volume_sectors_per_allocation_unit);
+            read_manifest_integer(recorded, "environment_volume_total_units", environment.volume_total_allocation_units);
+            read_manifest_integer(recorded, "environment_volume_free_units", environment.volume_available_allocation_units);
+            read_manifest_integer(recorded, "environment_process_count", environment.minimum_process_count);
+            win_emu.set_fake_environment(environment);
+        }
+
         manifest_entries recording_manifest(windows_emulator& win_emu, const record_settings& settings)
         {
             win_emu.setup_process_if_necessary();
@@ -167,26 +220,9 @@ namespace sogen::ttd
                 {"command_line", command_line(win_emu)},
                 {"checkpoint_interval", std::to_string(settings.checkpoint_interval)},
             };
+            append_fake_environment(manifest, win_emu.fake_env);
             manifest.insert(manifest.end(), settings.manifest.begin(), settings.manifest.end());
             return manifest;
-        }
-
-        // Refuses traces the emulator cannot replay and serves the registry from the trace's hives if it has them; before
-        // the emulator restores a checkpoint or sets up the process.
-        void prepare_emulator(windows_emulator& win_emu, const trace& recorded)
-        {
-            const auto backend = win_emu.emu().get_name();
-            if (const auto recorded_backend = recorded.manifest_value("backend"); recorded_backend && *recorded_backend != backend)
-            {
-                throw std::runtime_error("TTD trace was recorded with the " + std::string(*recorded_backend) + " backend, not " + backend);
-            }
-            if (const auto cpuid = recorded.manifest_value("cpuid"); cpuid && *cpuid != cpuid_scheme)
-            {
-                throw std::runtime_error("TTD trace was recorded with CPUID results " + std::string(*cpuid) + "; this build reports " +
-                                         std::string(cpuid_scheme));
-            }
-            use_recorded_registry(win_emu, recorded);
-            use_recorded_network(win_emu, recorded);
         }
 
         std::string difference_suffix(const std::vector<std::string>& differences)
@@ -198,6 +234,23 @@ namespace sogen::ttd
             }
             return suffix;
         }
+    }
+
+    void prepare_emulator(windows_emulator& win_emu, const trace& recorded)
+    {
+        const auto backend = win_emu.emu().get_name();
+        if (const auto recorded_backend = recorded.manifest_value("backend"); recorded_backend && *recorded_backend != backend)
+        {
+            throw std::runtime_error("TTD trace was recorded with the " + std::string(*recorded_backend) + " backend, not " + backend);
+        }
+        if (const auto cpuid = recorded.manifest_value("cpuid"); cpuid && *cpuid != cpuid_scheme)
+        {
+            throw std::runtime_error("TTD trace was recorded with CPUID results " + std::string(*cpuid) + "; this build reports " +
+                                     std::string(cpuid_scheme));
+        }
+        use_recorded_fake_environment(win_emu, recorded);
+        use_recorded_registry(win_emu, recorded);
+        use_recorded_network(win_emu, recorded);
     }
 
     std::string registry_fingerprint(const std::filesystem::path& hive_directory)

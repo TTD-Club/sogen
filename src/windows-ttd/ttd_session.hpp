@@ -48,9 +48,9 @@ namespace sogen::ttd
         uint64_t checkpoint_interval{500000};
         // Instructions to record from the current position; zero runs until the process exits.
         uint64_t max_instructions{};
-        // Front-end entries, stored after the ones record() adds: build, backend, cpuid, emulation_root, registry
-        // and system_dlls (fingerprints of the hives and of ntdll/kernel32/kernelbase), windows_version, executable,
-        // command_line, checkpoint_interval.
+        // Front-end entries, stored after the ones record() adds: build, backend, cpuid, emulation_root, registry,
+        // system DLL fingerprints, Windows version, executable, command line, checkpoint interval, and the complete
+        // guest-visible fake environment.
         manifest_entries manifest{};
     };
 
@@ -67,6 +67,11 @@ namespace sogen::ttd
     // this emulator, one description each; a replay reads them again, so any of them can explain a divergence. Use
     // it on an emulator that holds a restored checkpoint: the system root comes from the emulator state.
     std::vector<std::string> manifest_differences(const windows_emulator& win_emu, const trace& recorded);
+
+    // Applies the backend, CPUID, guest-visible system geometry, registry, and
+    // network contract recorded in a trace. Call before process setup or
+    // restoring a checkpoint; repeated calls with the same contract are safe.
+    void prepare_emulator(windows_emulator& win_emu, const trace& recorded);
 
     // For a trace that carries its registry hives (trace::has_registry_hives, recordings since 2026-10-21): serves the
     // emulator's registry from what the recording read of them, so hive files are not needed
