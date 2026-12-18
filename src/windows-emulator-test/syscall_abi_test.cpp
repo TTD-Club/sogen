@@ -65,6 +65,42 @@ namespace sogen::test
         EXPECT_EQ(*id, 0x0055u);
     }
 
+    TEST(SyscallAbiTest, InfersFastPathQuerySystemTimeFromAdjacentServices)
+    {
+        std::vector<std::byte> image{};
+        const auto before = append_x64_stub(image, 0x0059);
+        const auto fast_path = image.size();
+        image.resize(image.size() + 16, std::byte{0x90});
+        const auto after = append_x64_stub(image, 0x005B);
+
+        const exported_symbols exports{
+            make_symbol("NtAccessCheckByTypeAndAuditAlarm", before),
+            make_symbol("NtQuerySystemTime", fast_path),
+            make_symbol("NtWaitForMultipleObjects", after),
+        };
+        const auto syscalls = find_syscalls(exports, image);
+
+        ASSERT_TRUE(syscalls.contains(0x005A));
+        EXPECT_EQ(syscalls.at(0x005A), "NtQuerySystemTime");
+    }
+
+    TEST(SyscallAbiTest, DoesNotGuessFastPathQuerySystemTimeWithoutAdjacentServices)
+    {
+        std::vector<std::byte> image{};
+        const auto before = append_x64_stub(image, 0x0059);
+        const auto fast_path = image.size();
+        image.resize(image.size() + 16, std::byte{0x90});
+        const auto after = append_x64_stub(image, 0x005C);
+
+        const exported_symbols exports{
+            make_symbol("NtAccessCheckByTypeAndAuditAlarm", before),
+            make_symbol("NtQuerySystemTime", fast_path),
+            make_symbol("NtWaitForMultipleObjects", after),
+        };
+
+        EXPECT_FALSE(find_syscalls(exports, image).contains(0x005A));
+    }
+
     TEST(SyscallAbiTest, Arm64DecodesItsOwnStub)
     {
         std::vector<std::byte> image{};

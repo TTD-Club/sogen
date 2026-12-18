@@ -1127,6 +1127,22 @@ namespace sogen
             info.TimeZoneId = 0x00000002;
         }
 
+        NTSTATUS handle_NtQuerySystemTime(const syscall_context& c, const emulator_object<LARGE_INTEGER> system_time)
+        {
+            try
+            {
+                const auto now = utils::convert_to_ksystem_time(c.win_emu.clock().system_now());
+                LARGE_INTEGER value{};
+                value.QuadPart = (static_cast<int64_t>(now.High1Time) << 32) | now.LowPart;
+                system_time.write(value);
+                return STATUS_SUCCESS;
+            }
+            catch (...)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+        }
+
         NTSTATUS handle_system_pagefile_information(const syscall_context& c, const uint64_t system_information,
                                                     const uint32_t system_information_length, const emulator_object<uint32_t> return_length)
         {

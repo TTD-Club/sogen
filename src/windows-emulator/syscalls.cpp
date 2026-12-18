@@ -445,6 +445,7 @@ namespace sogen
         NTSTATUS handle_NtQuerySystemInformationEx(const syscall_context& c, uint32_t info_class, uint64_t input_buffer,
                                                    uint32_t input_buffer_length, uint64_t system_information,
                                                    uint32_t system_information_length, emulator_object<uint32_t> return_length);
+        NTSTATUS handle_NtQuerySystemTime(const syscall_context& c, emulator_object<LARGE_INTEGER> system_time);
         NTSTATUS handle_NtSetSystemInformation();
         NTSTATUS handle_NtPowerInformation(const syscall_context& c, uint32_t information_level, uint64_t input_buffer,
                                            uint32_t input_buffer_length, uint64_t output_buffer, uint32_t output_buffer_length);
@@ -1879,6 +1880,7 @@ namespace sogen
         add_handler(NtImpersonateAnonymousToken);
         add_handler(NtOpenThreadTokenEx);
         add_handler(NtQueryPerformanceCounter);
+        add_handler(NtQuerySystemTime);
         add_handler(NtQuerySystemInformation);
         add_handler(NtPowerInformation);
         add_handler(NtCreateEvent);
