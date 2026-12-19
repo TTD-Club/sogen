@@ -103,6 +103,7 @@ namespace sogen
         std::function<void(std::string_view data)> on_stdout{};
         std::function<void(std::string_view data)> on_stderr{};
         std::function<instruction_hook_continuation(uint64_t syscall_id, std::string_view syscall_name)> on_syscall{};
+        std::function<void(uint64_t syscall_id, std::string_view syscall_name)> on_syscall_return{};
         utils::callback_list<void(int signum, uint64_t fault_addr, int si_code)> on_signal{};
         utils::callback_list<void(linux_mapped_module&)> on_module_load{};
         utils::callback_list<void(linux_thread&)> on_thread_create{};

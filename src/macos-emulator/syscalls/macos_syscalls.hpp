@@ -15,11 +15,13 @@ namespace sogen
     void sys_exit(const macos_syscall_context& c);
     void sys_fork(const macos_syscall_context& c);
     void sys_execve(const macos_syscall_context& c);
+    void sys_posix_spawn(const macos_syscall_context& c);
     void sys_wait4(const macos_syscall_context& c);
     void sys_getpid(const macos_syscall_context& c);
     void sys_getppid(const macos_syscall_context& c);
     void sys_getpgrp(const macos_syscall_context& c);
     void sys_setpgid(const macos_syscall_context& c);
+    void sys_setsid(const macos_syscall_context& c);
     void sys_getgroups(const macos_syscall_context& c);
     void sys_getrlimit(const macos_syscall_context& c);
     void sys_getuid(const macos_syscall_context& c);
@@ -27,7 +29,13 @@ namespace sogen
     void sys_getgid(const macos_syscall_context& c);
     void sys_getegid(const macos_syscall_context& c);
     void sys_thread_selfid(const macos_syscall_context& c);
+    void sys_gettid(const macos_syscall_context& c);
+    void sys_disable_threadsignal(const macos_syscall_context& c);
+    void sys_bsdthread_create(const macos_syscall_context& c);
+    void sys_bsdthread_terminate(const macos_syscall_context& c);
     void sys_bsdthread_register(const macos_syscall_context& c);
+    void sys_workq_open(const macos_syscall_context& c);
+    void sys_workq_kernreturn(const macos_syscall_context& c);
     void sys_mac_syscall(const macos_syscall_context& c);
     void sys_csrctl(const macos_syscall_context& c);
     void sys_csops(const macos_syscall_context& c);
@@ -37,7 +45,12 @@ namespace sogen
     void sys_proc_info(const macos_syscall_context& c);
     void sys_abort_with_payload(const macos_syscall_context& c);
     void sys_read(const macos_syscall_context& c);
+    void sys_openat(const macos_syscall_context& c);
     void sys_lseek(const macos_syscall_context& c);
+    void sys_setsockopt(const macos_syscall_context& c);
+    void sys_kqueue(const macos_syscall_context& c);
+    void sys_kevent(const macos_syscall_context& c);
+    void sys_kevent_qos(const macos_syscall_context& c);
     void sys_write(const macos_syscall_context& c);
     void sys_open(const macos_syscall_context& c);
     void sys_close(const macos_syscall_context& c);
@@ -59,6 +72,8 @@ namespace sogen
     void sys_fstatat64(const macos_syscall_context& c);
     void sys_chdir(const macos_syscall_context& c);
     void sys_fchdir(const macos_syscall_context& c);
+    void sys_readlink(const macos_syscall_context& c);
+    void sys_unlink(const macos_syscall_context& c);
     void sys_getattrlistbulk(const macos_syscall_context& c);
     void sys_getdirentries64(const macos_syscall_context& c);
     void sys_access(const macos_syscall_context& c);
@@ -77,6 +92,7 @@ namespace sogen
     void sys_map_with_linking_np(const macos_syscall_context& c);
     void sys_mprotect(const macos_syscall_context& c);
     void sys_sysctl(const macos_syscall_context& c);
+    void sys_sysctlbyname(const macos_syscall_context& c);
     void sys_shared_region_check_np(const macos_syscall_context& c);
 
     // The standard streams are presented as pipes, so only files and directories are backed by a vnode.
@@ -104,8 +120,12 @@ namespace sogen
     void mach_host_create_mach_voucher_trap(const macos_syscall_context& c);
     void mach_thread_get_special_reply_port(const macos_syscall_context& c);
     void mach_thread_self_trap(const macos_syscall_context& c);
+    void mach_port_destruct_trap(const macos_syscall_context& c);
+    void mach_generate_activity_id_trap(const macos_syscall_context& c);
     void mach_task_self_trap(const macos_syscall_context& c);
     void mach_host_self_trap(const macos_syscall_context& c);
+    void mach_timebase_info_trap(const macos_syscall_context& c);
+    void mach_msg_trap(const macos_syscall_context& c);
     void mach_msg2_trap(const macos_syscall_context& c);
 
     void machdep_thread_fast_set_cthread_self(const macos_syscall_context& c);

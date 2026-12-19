@@ -4,12 +4,15 @@
 //   ttd-inspect TRACE exceptions                     exceptions dispatched to user mode
 //   ttd-inspect TRACE calls-to ADDRESS|module!name   entries into a function, with call sites and returns
 //   ttd-inspect TRACE branches ADDRESS SIZE [jumps]  indirect call (and jump) targets in a range
+//   ttd-inspect TRACE memory POSITION ADDRESS SIZE       memory bytes (`??` where the history has no evidence)
 
+#include <algorithm>
 #include <ttd_trace.hpp>
 
 #include <cstdio>
 #include <exception>
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -58,6 +61,103 @@ namespace
         std::printf("threads       %zu\n", recorded.threads().names.size());
         std::printf("syscalls      %zu\n", recorded.syscalls().size());
         std::printf("snapshots     %zu\n", recorded.register_snapshots().size());
+        if (const auto platform = recorded.manifest_value("platform"))
+        {
+            std::printf("platform      %.*s\n", static_cast<int>(platform->size()), platform->data());
+        }
+        if (const auto replay = recorded.manifest_value("replay"))
+        {
+            std::printf("replay        %.*s\n", static_cast<int>(replay->size()), replay->data());
+        }
+    }
+
+    void manifest(const trace& recorded)
+    {
+        for (const auto& [key, value] : recorded.manifest())
+        {
+            std::printf("%s=%s\n", key.c_str(), value.c_str());
+        }
+    }
+
+    void modules(const trace& recorded)
+    {
+        std::printf("%-18s %-12s %-12s %s\n", "base", "size", "load", "path");
+        for (const auto& module : recorded.modules())
+        {
+            std::printf("0x%016llx 0x%-10llx %-12llu %s\n", static_cast<unsigned long long>(module.base),
+                        static_cast<unsigned long long>(module.size), static_cast<unsigned long long>(module.load_step),
+                        module.path.c_str());
+        }
+    }
+
+    void syscalls(const trace& recorded)
+    {
+        const auto registers = recorded.syscall_registers();
+        std::printf("%-12s %-8s %-18s %-18s %-18s %-18s %-18s %s\n", "position", "id", "result", "arg0", "arg1", "arg2",
+                    "arg3", "name");
+        for (size_t i = 0; i < recorded.syscalls().size(); ++i)
+        {
+            const auto& syscall = recorded.syscalls()[i];
+            const auto name = recorded.syscall_name(syscall.id).value_or(std::string_view{});
+            const sogen::ttd::syscall_register_entry empty{};
+            const auto& entry = i < registers.size() ? registers[i] : empty;
+            std::printf("%-12llu %-8u 0x%016llx 0x%016llx 0x%016llx 0x%016llx 0x%016llx %.*s\n",
+                        static_cast<unsigned long long>(syscall.step), syscall.id, static_cast<unsigned long long>(syscall.result),
+                        static_cast<unsigned long long>(entry.arguments[0]), static_cast<unsigned long long>(entry.arguments[1]),
+                        static_cast<unsigned long long>(entry.arguments[2]), static_cast<unsigned long long>(entry.arguments[3]),
+                        static_cast<int>(name.size()), name.data());
+        }
+    }
+
+    void threads(const trace& recorded)
+    {
+        std::printf("%-12s %-8s %s\n", "position", "thread", "name");
+        for (const auto& entry : recorded.threads().switches)
+        {
+            const auto found = recorded.threads().names.find(entry.thread_id);
+            const auto name = found == recorded.threads().names.end() ? std::string_view{} : std::string_view{found->second};
+            std::printf("%-12llu %-8u %.*s\n", static_cast<unsigned long long>(entry.step), entry.thread_id,
+                        static_cast<int>(name.size()), name.data());
+        }
+    }
+
+    void events(trace& recorded, const uint64_t first, const uint64_t count)
+    {
+        const auto event_count = recorded.metadata().event_count;
+        if (first > event_count || count > event_count - first)
+        {
+            throw std::out_of_range("event range exceeds the trace");
+        }
+        std::printf("%-12s %-12s %-12s %-18s %-18s %-8s %s\n", "number", "position", "kind", "ip", "address", "size", "data");
+        for (uint64_t number = first; number < first + count; ++number)
+        {
+            const auto event = recorded.event_at(number);
+            std::printf("%-12llu %-12llu %-12s 0x%016llx 0x%016llx %-8llu ",
+                        static_cast<unsigned long long>(number), static_cast<unsigned long long>(event.step),
+                        sogen::ttd::access_kind_name(event.kind), static_cast<unsigned long long>(event.ip),
+                        static_cast<unsigned long long>(event.address), static_cast<unsigned long long>(event.size));
+            for (size_t index = 0; index < std::min<size_t>(event.size, event.payload.size()); ++index)
+            {
+                std::printf("%02x", event.payload[index]);
+            }
+            std::putchar('\n');
+        }
+    }
+
+    void memory(trace& recorded, const uint64_t position, const uint64_t address, const uint64_t size)
+    {
+        for (const auto value : recorded.memory_at(position, address, size))
+        {
+            if (value)
+            {
+                std::printf("%02x", *value);
+            }
+            else
+            {
+                std::fputs("??", stdout);
+            }
+        }
+        std::putchar('\n');
     }
 
     void calls_to(trace& recorded, const uint64_t address)
@@ -125,8 +225,10 @@ int main(const int argc, char** argv)
         const std::vector<std::string> args(argv + 1, argv + argc);
         if (args.empty())
         {
-            std::fprintf(stderr, "Usage: ttd-inspect TRACE [exceptions | stacks | regions POSITION | calls-to ADDRESS | "
-                                 "branches ADDRESS SIZE [jumps]]\n");
+            std::fprintf(stderr,
+                         "Usage: ttd-inspect TRACE [manifest | modules | syscalls | threads | events FIRST [COUNT] | "
+                         "memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | calls-to ADDRESS | "
+                         "branches ADDRESS SIZE [jumps]]\n");
             return 1;
         }
         if (!is_trace_file(args[0]))
@@ -138,6 +240,30 @@ int main(const int argc, char** argv)
         if (args.size() == 1)
         {
             summary(recorded);
+        }
+        else if (args[1] == "manifest" && args.size() == 2)
+        {
+            manifest(recorded);
+        }
+        else if (args[1] == "modules" && args.size() == 2)
+        {
+            modules(recorded);
+        }
+        else if (args[1] == "syscalls" && args.size() == 2)
+        {
+            syscalls(recorded);
+        }
+        else if (args[1] == "threads" && args.size() == 2)
+        {
+            threads(recorded);
+        }
+        else if (args[1] == "events" && (args.size() == 3 || args.size() == 4))
+        {
+            events(recorded, parse_number(args[2]), args.size() == 4 ? parse_number(args[3]) : 1);
+        }
+        else if (args[1] == "memory" && args.size() == 5)
+        {
+            memory(recorded, parse_number(args[2]), parse_number(args[3]), parse_number(args[4]));
         }
         else if (args[1] == "exceptions" && args.size() == 2)
         {

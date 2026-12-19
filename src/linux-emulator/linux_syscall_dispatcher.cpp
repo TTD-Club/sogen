@@ -175,6 +175,12 @@ namespace sogen
         const auto* entry = this->get_entry(syscall_id);
         const auto syscall_name = (entry != nullptr && !entry->name.empty()) ? std::string_view{entry->name.data(), entry->name.size()}
                                                                              : std::string_view{"<unknown>"};
+        const auto returned = [&] {
+            if (emu_ref.on_syscall_return)
+            {
+                emu_ref.on_syscall_return(syscall_id, syscall_name);
+            }
+        };
 
         if (emu_ref.on_syscall)
         {
@@ -182,6 +188,7 @@ namespace sogen
             if (res == instruction_hook_continuation::skip_instruction ||
                 res == instruction_hook_continuation::finalized_instruction_pointer)
             {
+                returned();
                 return res;
             }
         }
@@ -190,6 +197,7 @@ namespace sogen
         {
             emu_ref.log.warn("Unimplemented syscall: %" PRIu64 "\n", syscall_id);
             e.reg(x86_register::rax, static_cast<uint64_t>(-LINUX_ENOSYS));
+            returned();
             return instruction_hook_continuation::skip_instruction;
         }
 
@@ -198,11 +206,13 @@ namespace sogen
             emu_ref.log.warn("Unimplemented syscall: %" PRIu64 " (%s)\n", syscall_id,
                              entry->name.empty() ? "unknown" : entry->name.c_str());
             e.reg(x86_register::rax, static_cast<uint64_t>(-LINUX_ENOSYS));
+            returned();
             return instruction_hook_continuation::skip_instruction;
         }
 
         linux_syscall_context ctx{.emu_ref = emu_ref, .emu = e, .proc = emu_ref.process};
         entry->handler(ctx);
+        returned();
         return ctx.continuation;
     }
 

@@ -7,15 +7,18 @@
 #include "function_wrapper.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -326,6 +329,25 @@ namespace sogen::unicorn
         };
     }
 
+        inline uint32_t unicorn_tcg_buffer_size()
+        {
+            constexpr uint32_t default_size = sizeof(void*) >= 8 ? (2u << 30) : (256u << 20);
+            const auto* setting = std::getenv("EMULATOR_UNICORN_TCG_BUFFER_MB");
+            if (setting == nullptr)
+            {
+                return default_size;
+            }
+
+            uint32_t megabytes{};
+            const auto length = std::strlen(setting);
+            const auto [end, error] = std::from_chars(setting, setting + length, megabytes);
+            if (error != std::errc{} || end != setting + length || megabytes == 0 || megabytes > 4095)
+            {
+                throw std::invalid_argument("EMULATOR_UNICORN_TCG_BUFFER_MB must be an integer from 1 through 4095");
+            }
+            return megabytes << 20;
+        }
+
     // Memory, hooks, context and lifecycle shared by every Unicorn guest architecture. Instruction
     // hooks, segmentation and system-register behavior belong to the architecture adapters.
     template <typename Base>
@@ -347,10 +369,9 @@ namespace sogen::unicorn
                 uce(uc_ctl_set_cpu_model(this->uc_, *cpu_model));
             }
 
-            // 2 GB of translated code on 64-bit hosts. A 32-bit host has 2 GB of address space in all, and two
-            // emulators (a restored copy next to its source) must fit in it.
-            constexpr auto is_64_bit = sizeof(void*) >= 8;
-            uce(uc_ctl_set_tcg_buffer_size(this->uc_, is_64_bit ? (2u << 30) : (256u << 20)));
+            // The large default favors a single long-running emulator. Process-tree emulation can configure a smaller
+            // per-process cache to avoid exhausting the host address-space limit while parent backends remain suspended.
+            uce(uc_ctl_set_tcg_buffer_size(this->uc_, unicorn_tcg_buffer_size()));
 
             uint32_t page_size{};
             uce(uc_ctl_get_page_size(this->uc_, &page_size));

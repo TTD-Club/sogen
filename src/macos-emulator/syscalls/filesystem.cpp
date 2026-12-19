@@ -71,6 +71,81 @@ namespace sogen
         }
     }
 
+    void sys_readlink(const macos_syscall_context& c)
+    {
+        const auto path = read_guest_path_argument(c, 0);
+        if (const auto* error = std::get_if<posix_errno>(&path))
+        {
+            write_macos_syscall_error(c, macos_errno_of(*error));
+            return;
+        }
+
+        const auto host_path = c.emu_ref.file_system.translate(std::get<std::string>(path));
+        std::error_code error{};
+        const auto status = std::filesystem::symlink_status(host_path, error);
+        if (error || status.type() == std::filesystem::file_type::not_found)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+            return;
+        }
+        if (!std::filesystem::is_symlink(status))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+
+        const auto target = std::filesystem::read_symlink(host_path, error).string();
+        if (error)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EIO);
+            return;
+        }
+        const auto size = std::min<size_t>(target.size(), get_macos_syscall_argument(c.emu, 2));
+        if (!c.emu.try_write_memory(get_macos_syscall_argument(c.emu, 1), target.data(), size))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        write_macos_syscall_success(c, size);
+    }
+
+    void sys_unlink(const macos_syscall_context& c)
+    {
+        const auto path = read_guest_path_argument(c, 0);
+        if (const auto* error = std::get_if<posix_errno>(&path))
+        {
+            write_macos_syscall_error(c, macos_errno_of(*error));
+            return;
+        }
+
+        const auto& guest_path = std::get<std::string>(path);
+        if (c.emu_ref.file_system.is_read_only_guest_path(guest_path))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EROFS);
+            return;
+        }
+
+        const auto host_path = c.emu_ref.file_system.translate(guest_path);
+        std::error_code error{};
+        const auto status = std::filesystem::symlink_status(host_path, error);
+        if (error || status.type() == std::filesystem::file_type::not_found)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+            return;
+        }
+        if (std::filesystem::is_directory(status))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EPERM);
+            return;
+        }
+        if (!std::filesystem::remove(host_path, error) || error)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EACCES);
+            return;
+        }
+        write_macos_syscall_success(c, 0);
+    }
+
     namespace
     {
         // The full path comes back as an attrreference (offset from the reference, length including the NUL) after

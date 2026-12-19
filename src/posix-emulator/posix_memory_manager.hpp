@@ -134,6 +134,7 @@ namespace sogen
 
         // Replaces this address space with a copy of another one, as fork does.
         void copy_address_space(const posix_memory_manager& source);
+        void serialize_memory_layout(utils::buffer_serializer& buffer) const;
 
         void serialize_memory_state(utils::buffer_serializer& buffer) const;
         void deserialize_memory_state(utils::buffer_deserializer& buffer);

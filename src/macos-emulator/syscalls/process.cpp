@@ -89,6 +89,130 @@ namespace sogen
         }
     }
 
+    void sys_posix_spawn(const macos_syscall_context& c)
+    {
+        struct spawn_args_descriptor
+        {
+            uint64_t attr_size;
+            uint64_t attr;
+            uint64_t file_actions_size;
+            uint64_t file_actions;
+        };
+        struct spawn_attributes
+        {
+            uint16_t flags;
+            uint16_t padding;
+            uint32_t signal_default;
+            uint32_t signal_mask;
+            int32_t process_group;
+        };
+        constexpr uint16_t supported_flags = 0x000C; // POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+
+        const auto pid_address = get_macos_syscall_argument(c.emu, 0);
+        const auto path = read_guest_string(c.emu, get_macos_syscall_argument(c.emu, 1), MACOS_MAXPATHLEN);
+        spawn_args_descriptor descriptor{};
+        if (!path || !c.emu.try_read_memory(get_macos_syscall_argument(c.emu, 2), &descriptor, sizeof(descriptor)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        if (path->empty())
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+            return;
+        }
+        if (descriptor.file_actions_size != 0 || descriptor.file_actions != 0)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+
+        spawn_attributes attributes{};
+        if (descriptor.attr_size != 0)
+        {
+            if (descriptor.attr == 0 || descriptor.attr_size < sizeof(attributes) ||
+                !c.emu.try_read_memory(descriptor.attr, &attributes, sizeof(attributes)))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+            if ((attributes.flags & ~supported_flags) != 0)
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+        }
+
+        std::vector<std::string> argv{};
+        std::vector<std::string> envp{};
+        size_t remaining_size = MACOS_ARG_MAX;
+        for (const auto& [array, strings] :
+             {std::pair{get_macos_syscall_argument(c.emu, 3), &argv}, std::pair{get_macos_syscall_argument(c.emu, 4), &envp}})
+        {
+            if (const auto error = read_exec_strings(c.emu, array, remaining_size, *strings))
+            {
+                write_macos_syscall_error(c, error);
+                return;
+            }
+        }
+
+        const auto host_path = c.emu_ref.file_system.translate(c.emu_ref.resolve_guest_path(*path));
+        if (const auto error = check_executable_file(host_path))
+        {
+            write_macos_syscall_error(c, error);
+            return;
+        }
+
+        std::vector<std::byte> image{};
+        if (!utils::io::read_file(host_path, &image))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EIO);
+            return;
+        }
+        if (!is_macos_executable(image))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOEXEC);
+            return;
+        }
+
+        std::optional<macos_process_image> process_image{};
+        try
+        {
+            process_image = c.emu_ref.prepare_process_image(std::move(image));
+        }
+        catch (const std::runtime_error&)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EBADMACHO);
+            return;
+        }
+
+        auto& emu = c.emu_ref;
+        const auto child_id = emu.fork_process([&](macos_emulator& child) {
+            child.exec_image(*process_image, *path, argv, envp);
+            if ((attributes.flags & 0x0004) != 0)
+            {
+                for (size_t signal = 1; signal < child.signals.actions.size(); ++signal)
+                {
+                    if ((attributes.signal_default & (uint32_t{1} << (signal - 1))) != 0)
+                    {
+                        child.signals.actions[signal] = {};
+                    }
+                }
+            }
+            if ((attributes.flags & 0x0008) != 0)
+            {
+                child.signals.mask = attributes.signal_mask;
+            }
+        });
+
+        if (pid_address != 0 && !c.emu.try_write_memory(pid_address, &child_id, sizeof(child_id)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        write_macos_syscall_success(c, 0);
+    }
+
     void sys_exit(const macos_syscall_context& c)
     {
         c.emu_ref.exit_status = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
@@ -209,7 +333,13 @@ namespace sogen
 
     void sys_thread_selfid(const macos_syscall_context& c)
     {
-        write_macos_syscall_success(c, MAIN_THREAD_ID);
+        write_macos_syscall_success(c, c.emu_ref.current_thread_id());
+    }
+
+    void sys_gettid(const macos_syscall_context& c)
+    {
+        // No thread has a temporary override credential. XNU reports ESRCH without writing either output pointer.
+        write_macos_syscall_error(c, macos_errno::MACOS_ESRCH);
     }
 
     void sys_getpid(const macos_syscall_context& c)
@@ -274,6 +404,20 @@ namespace sogen
         }
 
         write_macos_syscall_success(c, 0);
+    }
+
+    void sys_setsid(const macos_syscall_context& c)
+    {
+        auto& identity = c.emu_ref.identity;
+        if (identity.process_group_id == identity.process_id)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EPERM);
+            return;
+        }
+
+        identity.process_group_id = identity.process_id;
+        identity.session_id = identity.process_id;
+        write_macos_syscall_success(c, identity.process_id);
     }
 
     void sys_getppid(const macos_syscall_context& c)
@@ -392,6 +536,7 @@ namespace sogen
         constexpr uint64_t proc_info_call_pidinfo = 2;
         constexpr uint64_t proc_info_call_set_dyld_images = 15;
         constexpr uint64_t proc_pidt_shortbsdinfo = 13;
+        constexpr uint64_t proc_pidpathinfo = 11;
         constexpr uint64_t proc_pid_uniqidentifierinfo = 17;
 
         const auto call = get_macos_syscall_argument(c.emu, 0);
@@ -401,6 +546,34 @@ namespace sogen
         const auto buffer_size = get_macos_syscall_argument(c.emu, 5);
 
         const auto& identity = c.emu_ref.identity;
+
+        if (call == proc_info_call_pidinfo && flavor == proc_pidpathinfo && pid == identity.process_id)
+        {
+            constexpr uint64_t max_path_info_size = 4096;
+            if (buffer_size == 0 || buffer_size > max_path_info_size || c.emu_ref.loaded_modules.empty())
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+
+            const auto& path = c.emu_ref.loaded_modules.front().path;
+            if (path.size() + 1 > buffer_size)
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_ENOMEM);
+                return;
+            }
+
+            std::vector<char> path_info(static_cast<size_t>(buffer_size));
+            std::copy(path.begin(), path.end(), path_info.begin());
+            if (!c.emu.try_write_memory(buffer, path_info.data(), path_info.size()))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+
+            write_macos_syscall_success(c, 0);
+            return;
+        }
 
         if (call == proc_info_call_pidinfo && flavor == proc_pidt_shortbsdinfo && pid == identity.process_id)
         {
@@ -493,8 +666,8 @@ namespace sogen
         c.emu_ref.stop();
     }
 
-    // Values observed from the kernel for a process launched from a shell: the supported pthread features, the
-    // main thread's QoS, the default mutex policy, and Intel macOS' area for secondary thread stacks.
+    // XNU returns feature data through the registration block and retains the workqueue entry point plus the pthread
+    // layout needed to construct secondary-thread stacks.
     void sys_bsdthread_register(const macos_syscall_context& c)
     {
         constexpr uint64_t supported_features = 0x400011DF;
@@ -502,26 +675,158 @@ namespace sogen
         constexpr uint64_t thread_stack_hint = 0x700000000000;
         constexpr uint32_t mutex_default_policy = 0;
 
-        constexpr uint64_t main_qos_offset = 16;
-        constexpr uint64_t stack_addr_hint_offset = 36;
-        constexpr uint64_t mutex_default_policy_offset = 44;
+        const auto pthread_entry = get_macos_syscall_argument(c.emu, 0);
+        const auto workqueue_entry = get_macos_syscall_argument(c.emu, 1);
+        const auto pthread_size = get_macos_syscall_argument(c.emu, 2);
+        const auto registration_address = get_macos_syscall_argument(c.emu, 3);
+        const auto registration_size =
+            static_cast<size_t>(std::min<uint64_t>(get_macos_syscall_argument(c.emu, 4), sizeof(macos_pthread_registration_data)));
 
-        const auto registration_data = get_macos_syscall_argument(c.emu, 3);
-        const auto registration_data_size = get_macos_syscall_argument(c.emu, 4);
-
-        if (registration_data != 0 && registration_data_size >= mutex_default_policy_offset + sizeof(mutex_default_policy))
+        macos_pthread_registration_data registration{};
+        if (registration_address != 0)
         {
-            if (!c.emu.try_write_memory(registration_data + main_qos_offset, &main_thread_qos, sizeof(main_thread_qos)) ||
-                !c.emu.try_write_memory(registration_data + stack_addr_hint_offset, &thread_stack_hint, sizeof(thread_stack_hint)) ||
-                !c.emu.try_write_memory(registration_data + mutex_default_policy_offset, &mutex_default_policy,
-                                        sizeof(mutex_default_policy)))
+            if (registration_size < offsetof(macos_pthread_registration_data, stack_addr_hint) + sizeof(registration.stack_addr_hint) ||
+                !c.emu.try_read_memory(registration_address, &registration, registration_size))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+            if (registration.version < registration_size ||
+                !c.emu_ref.register_pthreads(pthread_entry, workqueue_entry, pthread_size, registration.tsd_offset,
+                                             registration.mach_thread_self_offset, thread_stack_hint))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+
+            registration.version = registration_size;
+            registration.main_qos = main_thread_qos;
+            registration.stack_addr_hint = thread_stack_hint;
+            registration.mutex_default_policy = mutex_default_policy;
+            if (!c.emu.try_write_memory(registration_address, &registration, registration_size))
             {
                 write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
                 return;
             }
         }
+        else if (workqueue_entry != 0)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
 
         write_macos_syscall_success(c, supported_features);
+    }
+    void sys_disable_threadsignal(const macos_syscall_context& c)
+    {
+        // XNU marks the current uthread as unable to receive signals or cancellation; this scheduler never delivers
+        // either to secondary threads, so no additional state is required.
+        write_macos_syscall_success(c, 0);
+    }
+
+
+    void sys_bsdthread_create(const macos_syscall_context& c)
+    {
+        const auto thread = c.emu_ref.create_pthread(
+            get_macos_syscall_argument(c.emu, 0), get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2),
+            get_macos_syscall_argument(c.emu, 3), static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 4)));
+        if (!thread)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+        write_macos_syscall_success(c, *thread);
+    }
+
+    void sys_bsdthread_terminate(const macos_syscall_context& c)
+    {
+        if (!c.emu_ref.terminate_pthread())
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+        write_macos_syscall_success(c, 0);
+    }
+
+    void sys_workq_open(const macos_syscall_context& c)
+    {
+        c.emu_ref.open_workqueue();
+        write_macos_syscall_success(c, 0);
+    }
+
+    void sys_workq_kernreturn(const macos_syscall_context& c)
+    {
+        constexpr uint64_t thread_return = 0x004;
+        constexpr uint64_t queue_newspi_support = 0x010;
+        constexpr uint64_t queue_request_threads = 0x020;
+        constexpr uint64_t queue_request_cooperative_threads = 0x030;
+        constexpr uint64_t thread_kevent_return = 0x040;
+        constexpr uint64_t set_event_manager_priority = 0x080;
+        constexpr uint64_t thread_workloop_return = 0x100;
+        constexpr uint64_t should_narrow = 0x200;
+        constexpr uint64_t setup_dispatch = 0x400;
+        struct workq_dispatch_config
+        {
+            uint32_t version;
+            uint32_t flags;
+            uint64_t queue_serial_number_offset;
+            uint64_t queue_label_offset;
+        };
+
+        const auto operation = get_macos_syscall_argument(c.emu, 0);
+        if (operation == thread_return || operation == thread_kevent_return || operation == thread_workloop_return)
+        {
+            if (!c.emu_ref.return_workqueue_thread())
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+            write_macos_syscall_success(c, 0);
+            return;
+        }
+        if (operation == queue_request_threads || operation == queue_request_cooperative_threads)
+        {
+            const auto count = static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 2));
+            const auto priority = static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 3));
+            if (!c.emu_ref.queue_workqueue_threads(count, priority, operation == queue_request_cooperative_threads))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+            write_macos_syscall_success(c, 0);
+            return;
+        }
+        if (operation == queue_newspi_support || operation == set_event_manager_priority)
+        {
+            write_macos_syscall_success(c, 0);
+            return;
+        }
+        if (operation == should_narrow)
+        {
+            write_macos_syscall_success(c, 0);
+            return;
+        }
+        if (operation != setup_dispatch)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+
+        const auto config_size =
+            static_cast<size_t>(std::min<uint64_t>(get_macos_syscall_argument(c.emu, 2), sizeof(workq_dispatch_config)));
+        workq_dispatch_config config{};
+        if (config_size < 2 * sizeof(uint32_t) ||
+            !c.emu.try_read_memory(get_macos_syscall_argument(c.emu, 1), &config, config_size))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        if (config.version < 1 || config.flags != 0)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOTSUP);
+            return;
+        }
+        write_macos_syscall_success(c, 0);
     }
 
     namespace

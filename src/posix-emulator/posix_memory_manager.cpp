@@ -51,12 +51,16 @@ namespace sogen
         }
     }
 
-    void posix_memory_manager::serialize_memory_state(utils::buffer_serializer& buffer) const
+    void posix_memory_manager::serialize_memory_layout(utils::buffer_serializer& buffer) const
     {
         buffer.write(this->mmap_base_);
         buffer.write_map(this->mapped_regions_);
         buffer.write_map(this->reserved_ranges_);
+    }
 
+    void posix_memory_manager::serialize_memory_state(utils::buffer_serializer& buffer) const
+    {
+        this->serialize_memory_layout(buffer);
         std::vector<uint8_t> data{};
 
         for (const auto& region : this->mapped_regions_)

@@ -7,11 +7,13 @@
 #include <posix_fd_table.hpp>
 #include <posix_file_system.hpp>
 #include <posix_memory_manager.hpp>
+#include <utils/function.hpp>
 
 #include "macho.hpp"
 #include "macos_file_ids.hpp"
 #include "macos_mach_ports.hpp"
 #include "macos_shared_region.hpp"
+#include "macos_workqueue.hpp"
 #include "macos_signals.hpp"
 #include "macos_syscall_context.hpp"
 #include "macos_syscall_dispatcher.hpp"
@@ -61,8 +63,17 @@ namespace sogen
         uint32_t process_id{MACOS_PROCESS_ID};
         uint32_t parent_process_id{1};
         uint32_t process_group_id{MACOS_PROCESS_ID};
+        uint32_t session_id{MACOS_PROCESS_ID};
         uint64_t unique_id{MACOS_PROCESS_UNIQUE_ID};
         uint64_t parent_unique_id{1};
+    };
+
+    struct macos_loaded_module
+    {
+        uint64_t base{};
+        uint64_t size{};
+        std::string name{};
+        std::string path{};
     };
 
     // What the processes of one emulation share, as they would share a kernel.
@@ -71,6 +82,7 @@ namespace sogen
         x86_64_emulator_factory create_backend{};
         uint32_t last_process_id{MACOS_PROCESS_ID};
         uint64_t last_unique_id{MACOS_PROCESS_UNIQUE_ID};
+        uint64_t last_activity_id{};
         uint64_t entropy_state{0x5EED5EED5EED5EED};
     };
 
@@ -82,6 +94,8 @@ namespace sogen
 
         std::shared_ptr<macos_system> system_{};
         std::unique_ptr<x86_64_emulator> emu_{};
+        uint64_t executed_instructions_{};
+        macos_workqueue_state workqueue_{};
 
       public:
         logger log{};
@@ -100,7 +114,27 @@ namespace sogen
         std::string process_name{};
         std::string working_directory{"/"};
 
+        std::vector<macos_loaded_module> loaded_modules{};
+        std::function<instruction_hook_continuation(uint64_t syscall_id, std::string_view syscall_name)> on_syscall{};
+        std::function<void(uint64_t syscall_id, std::string_view syscall_name)> on_syscall_return{};
+        utils::callback_list<void(const macos_loaded_module&)> on_module_load{};
+        utils::callback_list<void(const macos_loaded_module&)> on_module_unload{};
+        std::function<void(macos_emulator& child)> on_fork{};
+
+        bool register_pthreads(uint64_t thread_entry_point, uint64_t workqueue_entry_point, uint64_t pthread_size,
+                               uint32_t tsd_offset, uint32_t mach_thread_self_offset, uint64_t stack_hint);
+        void open_workqueue();
+        bool queue_workqueue_threads(uint32_t count, uint32_t priority, bool cooperative);
+        bool queue_workloop(uint64_t workloop_id, const macos_kevent_qos& event);
+        bool return_workqueue_thread();
+        std::optional<uint64_t> create_pthread(uint64_t function, uint64_t argument, uint64_t stack, uint64_t pthread_self,
+                                               uint32_t flags);
+        bool terminate_pthread();
+        uint64_t current_thread_id() const;
+        uint32_t current_thread_port() const;
+        std::string current_thread_name() const;
         uint64_t next_entropy();
+        uint64_t next_activity_id();
 
         std::string resolve_guest_path(const std::string_view guest_path) const
         {
@@ -127,8 +161,13 @@ namespace sogen
             return *this->emu_;
         }
 
-        void start();
+        void start(size_t count = 0);
         void stop();
+
+        uint64_t get_executed_instructions() const
+        {
+            return this->executed_instructions_;
+        }
 
         // Runs once the CPU has left the current syscall, for work that replaces or copies the running image.
         void after_syscall(std::function<void()> operation);
@@ -143,6 +182,12 @@ namespace sogen
       private:
         bool should_stop_{false};
         std::function<void()> after_syscall_{};
+        void schedule_workqueue_switch();
+        void create_workqueue_thread();
+        void configure_workqueue_thread(const macos_workqueue_request& request);
+        void configure_pthread(uint64_t function, uint64_t argument, uint64_t stack, uint64_t pthread_self, uint32_t flags);
+        void start_next_workqueue_request();
+        void reset_workqueue();
 
         macos_emulator(forked_tag, macos_emulator& parent);
 
