@@ -803,7 +803,7 @@ namespace sogen
         }
     }
 
-    TEST(LinuxSocketSyscallTest, SocketpairIsExplicitlyUnsupported)
+    TEST(LinuxSocketSyscallTest, SocketpairTransfersData)
     {
         temp_tree temp{};
         auto backend = create_x86_64_emulator();
@@ -812,15 +812,24 @@ namespace sogen
         ASSERT_TRUE(emu.memory.allocate_memory(guest_memory_base, guest_memory_size, memory_permission::read_write));
 
         std::array<int32_t, 2> descriptors{-1, -1};
-        emu.memory.write_memory(guest_memory_base, descriptors.data(), sizeof(int32_t) * descriptors.size());
+        emu.memory.write_memory(guest_memory_base, descriptors.data(), sizeof(descriptors));
 
+#if defined(_WIN32)
         EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_socketpair, linux_af_unix, linux_sock_stream, 0, guest_memory_base),
                   -linux_eopnotsupp);
+#else
+        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_socketpair, linux_af_unix, linux_sock_stream, 0, guest_memory_base), 0);
+        emu.memory.read_memory(guest_memory_base, descriptors.data(), sizeof(descriptors));
+        ASSERT_GE(descriptors.at(0), 0);
+        ASSERT_GE(descriptors.at(1), 0);
 
-        descriptors = {};
-        emu.memory.read_memory(guest_memory_base, descriptors.data(), sizeof(int32_t) * descriptors.size());
-        EXPECT_EQ(descriptors.at(0), -1);
-        EXPECT_EQ(descriptors.at(1), -1);
+        constexpr std::string_view message{"ping"};
+        write_guest_string(emu, guest_memory_base + 0x100, message);
+        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(descriptors.at(0)),
+                                 guest_memory_base + 0x100, message.size()),
+                  message.size());
+        EXPECT_EQ(read_guest_file(emu, descriptors.at(1), message.size()), message);
+#endif
     }
 
     TEST(LinuxSocketSyscallTest, NonLoopbackConnectReturnsNetworkUnreachable)

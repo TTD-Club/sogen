@@ -32,6 +32,7 @@ namespace sogen
         eventfd,
         directory,
         epoll,
+        kqueue,
     };
 
     // The type holds a DT_* value, which Linux and the BSDs number alike.

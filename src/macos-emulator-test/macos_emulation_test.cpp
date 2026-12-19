@@ -228,6 +228,205 @@ namespace sogen::macos_test
             0x0F, 0x05,                                                 // syscall
         });
 
+        constexpr auto LEGACY_MACH_MSG_FROM_UNMAPPED_BUFFER_CODE = std::to_array<uint8_t>({
+            0xB8, 0x1F, 0x00, 0x00, 0x01,                   // mov eax, 0x100001F (mach_msg)
+            0xBF, 0x00, 0x10, 0x00, 0x00,                   // mov edi, 0x1000 (unmapped)
+            0xBE, 0x01, 0x00, 0x00, 0x00,                   // mov esi, 1 (MACH_SEND_MSG)
+            0xBA, 0x18, 0x00, 0x00, 0x00,                   // mov edx, 24 (send size)
+            0x0F, 0x05,                                     // syscall
+            0x31, 0xFF,                                     // xor edi, edi
+            0x3D, 0x02, 0x00, 0x00, 0x10,                   // cmp eax, 0x10000002 (MACH_SEND_INVALID_DATA)
+            0x40, 0x0F, 0x94, 0xC7,                         // sete dil
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+        });
+
+        constexpr auto MACH_TIMEBASE_INFO_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x08,             // sub rsp, 8
+            0x48, 0x89, 0xE7,                   // mov rdi, rsp
+            0xB8, 0x59, 0x00, 0x00, 0x01,       // mov eax, 0x1000059 (mach_timebase_info)
+            0x0F, 0x05,                         // syscall
+            0x8B, 0x3C, 0x24,                   // mov edi, [rsp]
+            0x03, 0x7C, 0x24, 0x04,             // add edi, [rsp + 4]
+            0xB8, 0x01, 0x00, 0x00, 0x02,       // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                         // syscall
+        });
+
+        constexpr auto SYSCTLBYNAME_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x40,                                     // sub rsp, 0x40
+            0x48, 0xB8, 0x6B, 0x65, 0x72, 0x6E, 0x2E, 0x6F, 0x73, 0x76, // mov rax, "kern.osv"
+            0x48, 0x89, 0x44, 0x24, 0x20,                               // mov [rsp + 0x20], rax
+            0x48, 0xB8, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x00, 0x00, // mov rax, "ersion"
+            0x48, 0x89, 0x44, 0x24, 0x28,                               // mov [rsp + 0x28], rax
+            0x48, 0xC7, 0x04, 0x24, 0x10, 0x00, 0x00, 0x00,             // mov qword [rsp], 16
+            0x48, 0x8D, 0x7C, 0x24, 0x20,                               // lea rdi, [rsp + 0x20]
+            0xBE, 0x0E, 0x00, 0x00, 0x00,                               // mov esi, 14
+            0x48, 0x8D, 0x54, 0x24, 0x08,                               // lea rdx, [rsp + 8]
+            0x49, 0x89, 0xE2,                                           // mov r10, rsp
+            0x45, 0x31, 0xC0,                                           // xor r8d, r8d
+            0x45, 0x31, 0xC9,                                           // xor r9d, r9d
+            0xB8, 0x12, 0x01, 0x00, 0x02,                               // mov eax, 0x2000112 (sysctlbyname)
+            0x0F, 0x05,                                                 // syscall
+            0x0F, 0xB6, 0x7C, 0x24, 0x08,                               // movzx edi, byte [rsp + 8]
+            0xB8, 0x01, 0x00, 0x00, 0x02,                               // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                                 // syscall
+        });
+
+        constexpr auto KERN_PROC_PID_SIZE_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x20,                         // sub rsp, 0x20
+            0xC7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00,       // mov dword [rsp], 1 (CTL_KERN)
+            0xC7, 0x44, 0x24, 0x04, 0x0E, 0x00, 0x00, 0x00, // mov dword [rsp + 4], 14 (KERN_PROC)
+            0xC7, 0x44, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, // mov dword [rsp + 8], 1 (KERN_PROC_PID)
+            0xC7, 0x44, 0x24, 0x0C, 0x64, 0x00, 0x00, 0x00, // mov dword [rsp + 12], 100
+            0x48, 0x89, 0xE7,                               // mov rdi, rsp
+            0xBE, 0x04, 0x00, 0x00, 0x00,                   // mov esi, 4
+            0x31, 0xD2,                                     // xor edx, edx
+            0x4C, 0x8D, 0x54, 0x24, 0x10,                   // lea r10, [rsp + 0x10]
+            0x45, 0x31, 0xC0,                               // xor r8d, r8d
+            0x45, 0x31, 0xC9,                               // xor r9d, r9d
+            0xB8, 0xCA, 0x00, 0x00, 0x02,                   // mov eax, 0x20000CA (sysctl)
+            0x0F, 0x05,                                     // syscall
+            0x8B, 0x7C, 0x24, 0x10,                         // mov edi, [rsp + 0x10]
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+        });
+
+        constexpr auto GETTID_WITHOUT_OVERRIDE_CODE = std::to_array<uint8_t>({
+            0x31, 0xFF,                         // xor edi, edi
+            0x31, 0xF6,                         // xor esi, esi
+            0xB8, 0x1E, 0x01, 0x00, 0x02,       // mov eax, 0x200011E (gettid)
+            0x0F, 0x05,                         // syscall
+            0x89, 0xC7,                         // mov edi, eax
+            0x11, 0xFF,                         // adc edi, edi
+            0xB8, 0x01, 0x00, 0x00, 0x02,       // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                         // syscall
+        });
+
+        constexpr auto SETSID_AS_GROUP_LEADER_CODE = std::to_array<uint8_t>({
+            0xB8, 0x93, 0x00, 0x00, 0x02, // mov eax, 0x2000093 (setsid)
+            0x0F, 0x05,                   // syscall
+            0x89, 0xC7,                   // mov edi, eax
+            0x11, 0xFF,                   // adc edi, edi
+            0xB8, 0x01, 0x00, 0x00, 0x02, // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                   // syscall
+        });
+
+        constexpr auto BOUNDED_MACH_RECEIVE_CODE = std::to_array<uint8_t>({
+            0xB8, 0x1A, 0x00, 0x00, 0x01, // mov eax, 0x100001A (mach_reply_port)
+            0x0F, 0x05,                   // syscall
+            0x41, 0x89, 0xC0,             // mov r8d, eax (valid empty receive right)
+            0xB8, 0x1F, 0x00, 0x00, 0x01, // mov eax, 0x100001F (mach_msg)
+            0x31, 0xFF,                   // xor edi, edi
+            0xBE, 0x02, 0x01, 0x00, 0x00, // mov esi, MACH_RCV_MSG | MACH_RCV_TIMEOUT
+            0x31, 0xD2,                   // xor edx, edx
+            0x45, 0x31, 0xD2,             // xor r10d, r10d
+            0x45, 0x31, 0xC9,             // xor r9d, r9d
+            0x0F, 0x05,                   // syscall
+            0x31, 0xFF,                   // xor edi, edi
+            0x3D, 0x03, 0x40, 0x00, 0x10, // cmp eax, MACH_RCV_TIMED_OUT
+            0x40, 0x0F, 0x94, 0xC7,       // sete dil
+            0xB8, 0x01, 0x00, 0x00, 0x02, // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                   // syscall
+        });
+
+        constexpr auto KEVENT_STACK_ARGUMENT_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x20,                         // sub rsp, 0x20
+            0x48, 0x8D, 0x44, 0x24, 0x18,                   // lea rax, [rsp + 0x18]
+            0x48, 0x89, 0x44, 0x24, 0x08,                   // mov [rsp + 8], rax (seventh argument)
+            0x48, 0xC7, 0x44, 0x24, 0x18, 0x2A, 0x00, 0x00, 0x00, // mov qword [rsp + 0x18], 42
+            0xBF, 0xFF, 0xFF, 0xFF, 0xFF,                   // mov edi, -1
+            0x31, 0xF6,                                     // xor esi, esi
+            0x31, 0xD2,                                     // xor edx, edx
+            0x45, 0x31, 0xD2,                               // xor r10d, r10d
+            0x45, 0x31, 0xC0,                               // xor r8d, r8d
+            0x45, 0x31, 0xC9,                               // xor r9d, r9d
+            0xB8, 0x76, 0x01, 0x00, 0x02,                   // mov eax, 0x2000176 (kevent_qos)
+            0x0F, 0x05,                                     // syscall
+            0x8B, 0x7C, 0x24, 0x18,                         // mov edi, [rsp + 0x18]
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+        });
+
+        constexpr auto WORKQ_SETUP_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x20,                         // sub rsp, 0x20
+            0xC7, 0x04, 0x24, 0x02, 0x00, 0x00, 0x00,       // mov dword [rsp], 2 (config version)
+            0xC7, 0x44, 0x24, 0x04, 0x00, 0x00, 0x00, 0x00, // mov dword [rsp + 4], 0 (flags)
+            0xBF, 0x00, 0x04, 0x00, 0x00,                   // mov edi, WQOPS_SETUP_DISPATCH
+            0x48, 0x89, 0xE6,                               // mov rsi, rsp
+            0xBA, 0x18, 0x00, 0x00, 0x00,                   // mov edx, 24
+            0x45, 0x31, 0xD2,                               // xor r10d, r10d
+            0xB8, 0x70, 0x01, 0x00, 0x02,                   // mov eax, 0x2000170 (workq_kernreturn)
+            0x0F, 0x05,                                     // syscall
+            0x89, 0xC7,                                     // mov edi, eax
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+        });
+
+        constexpr auto POSIX_SPAWN_CODE = std::to_array<uint8_t>({
+            0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,       // sub rsp, 0x80
+            0x48, 0x8D, 0x05, 0x4E, 0x00, 0x00, 0x00,       // lea rax, [rip + path]
+            0x48, 0x89, 0x44, 0x24, 0x70,                   // mov [rsp + 0x70], rax
+            0x48, 0xC7, 0x44, 0x24, 0x78, 0x00, 0x00, 0x00, 0x00, // mov qword [rsp + 0x78], 0
+            0x31, 0xC0,                                     // xor eax, eax
+            0x48, 0x89, 0x44, 0x24, 0x20,                   // mov [rsp + 0x20], rax
+            0x48, 0x89, 0x44, 0x24, 0x28,                   // mov [rsp + 0x28], rax
+            0x48, 0x89, 0x44, 0x24, 0x30,                   // mov [rsp + 0x30], rax
+            0x48, 0x89, 0x44, 0x24, 0x38,                   // mov [rsp + 0x38], rax
+            0x48, 0x8D, 0x3C, 0x24,                         // lea rdi, [rsp]
+            0x48, 0x8D, 0x35, 0x1F, 0x00, 0x00, 0x00,       // lea rsi, [rip + path]
+            0x48, 0x8D, 0x54, 0x24, 0x20,                   // lea rdx, [rsp + 0x20]
+            0x4C, 0x8D, 0x54, 0x24, 0x70,                   // lea r10, [rsp + 0x70]
+            0x45, 0x31, 0xC0,                               // xor r8d, r8d
+            0xB8, 0xF4, 0x00, 0x00, 0x02,                   // mov eax, 0x20000F4 (posix_spawn)
+            0x0F, 0x05,                                     // syscall
+            0x89, 0xC7,                                     // mov edi, eax
+            0x11, 0xFF,                                     // adc edi, edi
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+            '/',  'c',  'h',  'i',  'l',  'd', 0x00,        // path
+        });
+
+        constexpr auto OPENAT_CODE = std::to_array<uint8_t>({
+            0x48, 0x8D, 0x35, 0x1A, 0x00, 0x00, 0x00, // lea rsi, [rip + path]
+            0xBF, 0xFE, 0xFF, 0xFF, 0xFF,             // mov edi, AT_FDCWD
+            0x31, 0xD2,                               // xor edx, edx
+            0x45, 0x31, 0xD2,                         // xor r10d, r10d
+            0xB8, 0xCF, 0x01, 0x00, 0x02,             // mov eax, 0x20001CF (openat)
+            0x0F, 0x05,                               // syscall
+            0x89, 0xC7,                               // mov edi, eax
+            0xB8, 0x01, 0x00, 0x00, 0x02,             // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                               // syscall
+            '/',  'f',  'i',  'l',  'e', 0x00,        // path
+        });
+
+        constexpr auto READLINK_CODE = std::to_array<uint8_t>({
+            0x48, 0x83, 0xEC, 0x20,                   // sub rsp, 0x20
+            0x48, 0x8D, 0x3D, 0x1A, 0x00, 0x00, 0x00, // lea rdi, [rip + path]
+            0x48, 0x89, 0xE6,                         // mov rsi, rsp
+            0xBA, 0x20, 0x00, 0x00, 0x00,             // mov edx, 0x20
+            0xB8, 0x3A, 0x00, 0x00, 0x02,             // mov eax, 0x200003A (readlink)
+            0x0F, 0x05,                               // syscall
+            0x0F, 0xB6, 0x3C, 0x24,                   // movzx edi, byte [rsp]
+            0xB8, 0x01, 0x00, 0x00, 0x02,             // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                               // syscall
+            '/',  'l',  'i',  'n',  'k', 0x00,        // path
+        });
+
+        constexpr auto PROC_PIDPATHINFO_CODE = std::to_array<uint8_t>({
+            0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,       // sub rsp, 0x80
+            0xBF, 0x02, 0x00, 0x00, 0x00,                   // mov edi, 2 (PROC_INFO_CALL_PIDINFO)
+            0xBE, 0x64, 0x00, 0x00, 0x00,                   // mov esi, 100
+            0xBA, 0x0B, 0x00, 0x00, 0x00,                   // mov edx, 11 (PROC_PIDPATHINFO)
+            0x45, 0x31, 0xD2,                               // xor r10d, r10d
+            0x4C, 0x8D, 0x44, 0x24, 0x20,                   // lea r8, [rsp + 0x20]
+            0x41, 0xB9, 0x40, 0x00, 0x00, 0x00,             // mov r9d, 64
+            0xB8, 0x50, 0x01, 0x00, 0x02,                   // mov eax, 0x2000150 (proc_info)
+            0x0F, 0x05,                                     // syscall
+            0x0F, 0xB6, 0x7C, 0x24, 0x20,                   // movzx edi, byte [rsp + 0x20]
+            0xB8, 0x01, 0x00, 0x00, 0x02,                   // mov eax, 0x2000001 (exit)
+            0x0F, 0x05,                                     // syscall
+        });
+
         constexpr auto TRUNCATED_TASK_INFO_CODE = std::to_array<uint8_t>({
             0x48, 0x83, 0xEC, 0x40,                                     // sub rsp, 0x40
             0xC7, 0x04, 0x24, 0x13, 0x00, 0x00, 0x00,                   // mov dword [rsp], 0x13 (copy send)
@@ -353,7 +552,8 @@ namespace sogen::macos_test
 
         // A one-file cache: a text mapping holding the header and a data mapping whose two pointers form a
         // slide info v2 chain (delta in bits 40-55, scaled by 4).
-        std::vector<std::byte> make_synthetic_shared_cache()
+        std::vector<std::byte> make_synthetic_shared_cache(const bool legacy_subcache = false,
+                                                           const bool legacy_header = false)
         {
             constexpr uint64_t page_size = 0x1000;
             constexpr uint64_t delta_mask = 0x00FFFF0000000000;
@@ -362,12 +562,21 @@ namespace sogen::macos_test
 
             std::vector<std::byte> data(slide_info_offset + sizeof(dyld_cache::slide_info_v2) + sizeof(uint16_t));
             std::memcpy(data.data(), "dyld_v1  x86_64", 16);
+            write_at<uint32_t>(data, dyld_cache::MAPPING_OFFSET_OFFSET, legacy_header ? 0x1C8 : header_size);
             write_at<uint64_t>(data, 0xE0, SHARED_REGION_BASE);
             write_at<uint64_t>(data, 0xE8, 0x10000);
             write_at<uint32_t>(data, 0x138, header_size);
             write_at<uint32_t>(data, 0x13C, 2);
-            write_at<uint64_t>(data, 0x1F0, 0x8000);
-            write_at<uint64_t>(data, 0x1F8, 0x4000);
+            write_at<uint64_t>(data, dyld_cache::DYNAMIC_DATA_OFFSET_OFFSET, legacy_header ? page_size : 0x8000);
+            write_at<uint64_t>(data, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET, legacy_header ? page_size : 0x4000);
+            if (legacy_subcache)
+            {
+                constexpr uint32_t subcache_offset = 0x300;
+                write_at<uint32_t>(data, dyld_cache::SUBCACHE_ARRAY_OFFSET_OFFSET, subcache_offset);
+                write_at<uint32_t>(data, dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET, 1);
+                write_at(data, subcache_offset,
+                         dyld_cache::legacy_subcache_entry{.uuid = {}, .cache_vm_offset = 0x100000000});
+            }
 
             write_at(data, header_size,
                      dyld_cache::mapping_and_slide_info{.address = SHARED_REGION_BASE,
@@ -402,6 +611,13 @@ namespace sogen::macos_test
                                                .value_add = SHARED_REGION_BASE});
             write_at<uint16_t>(data, slide_info_offset + sizeof(dyld_cache::slide_info_v2), 0);
 
+            return data;
+        }
+
+        std::vector<std::byte> make_synthetic_empty_subcache()
+        {
+            std::vector<std::byte> data(dyld_cache::HEADER_SIZE);
+            std::memcpy(data.data(), "dyld_v1  x86_64", 16);
             return data;
         }
 
@@ -482,6 +698,126 @@ namespace sogen::macos_test
             image.thread_state.rip = options.base + code_offset;
 
             return image;
+        }
+
+        test_image make_workqueue_test_image(const bool worker_returns)
+        {
+            std::vector<uint8_t> code{};
+            const auto append = [&code](const std::initializer_list<uint8_t> bytes) { code.insert(code.end(), bytes); };
+            const auto append_u64 = [&code](const uint64_t value) {
+                const auto old_size = code.size();
+                code.resize(old_size + sizeof(value));
+                std::memcpy(code.data() + old_size, &value, sizeof(value));
+            };
+
+            append({0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00});             // sub rsp, 0x100
+            append({0x48, 0xC7, 0x04, 0x24, 0x38, 0x00, 0x00, 0x00});       // mov qword [rsp], 56
+            append({0xC7, 0x44, 0x24, 0x18, 0xE0, 0x00, 0x00, 0x00});       // mov dword [rsp + 24], 0xe0
+            append({0x31, 0xFF, 0x48, 0xBE});                               // xor edi, edi; movabs rsi, worker
+            const auto worker_pointer = code.size();
+            append_u64(0);
+            append({0xBA, 0x00, 0x20, 0x00, 0x00});                         // mov edx, 0x2000
+            append({0x49, 0x89, 0xE2});                                     // mov r10, rsp
+            append({0x41, 0xB8, 0x38, 0x00, 0x00, 0x00});                   // mov r8d, 56
+            append({0x45, 0x31, 0xC9});                                     // xor r9d, r9d
+            append({0xB8, 0x6E, 0x01, 0x00, 0x02, 0x0F, 0x05});             // bsdthread_register
+            append({0xB8, 0x6F, 0x01, 0x00, 0x02, 0x0F, 0x05});             // workq_open
+            append({0x48, 0xC7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00}); // seventh argument: NULL
+            append({0xBF, 0x34, 0x12, 0x00, 0x00, 0x48, 0xBE});             // mov edi, 0x1234; movabs rsi, event
+            const auto event_pointer = code.size();
+            append_u64(0);
+            append({0xBA, 0x01, 0x00, 0x00, 0x00});                         // mov edx, 1
+            append({0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9}); // clear r10d, r8d, r9d
+            append({0xB8, 0x77, 0x01, 0x00, 0x02, 0x0F, 0x05});             // kevent_id
+            append({0xBF, 0x07, 0x00, 0x00, 0x00});                         // mov edi, 7
+            append({0xB8, 0x01, 0x00, 0x00, 0x02, 0x0F, 0x05});             // exit
+
+            const auto worker_offset = code.size();
+            if (worker_returns)
+            {
+                append({0xBF, 0x00, 0x01, 0x00, 0x00});                     // mov edi, WQOPS_THREAD_WORKLOOP_RETURN
+                append({0x31, 0xF6, 0x31, 0xD2, 0x45, 0x31, 0xD2});         // clear rsi, rdx, r10d
+                append({0xB8, 0x70, 0x01, 0x00, 0x02, 0x0F, 0x05});         // workq_kernreturn
+                append({0x0F, 0x0B});                                       // ud2: the syscall must not return
+            }
+            else
+            {
+                append({0xBF, 0x2A, 0x00, 0x00, 0x00});                     // mov edi, 42
+                append({0xB8, 0x01, 0x00, 0x00, 0x02, 0x0F, 0x05});         // exit
+            }
+
+            const auto event_offset = code.size();
+            const macos_kevent_qos event{
+                .ident = 0x1234,
+                .filter = -17,
+                .flags = 0x0005,
+                .qos = 0x000008FF,
+                .udata = 0x1234,
+                .fflags = 0x00000111,
+            };
+            const auto* event_bytes = reinterpret_cast<const uint8_t*>(&event);
+            code.insert(code.end(), event_bytes, event_bytes + sizeof(event));
+
+            const auto code_address =
+                IMAGE_BASE + sizeof(macho::mach_header_64) + sizeof(macho::segment_command_64) +
+                sizeof(macho::thread_command) + sizeof(macho::x86_thread_state64);
+            const auto worker_address = code_address + worker_offset;
+            const auto event_address = code_address + event_offset;
+            std::memcpy(code.data() + worker_pointer, &worker_address, sizeof(worker_address));
+            std::memcpy(code.data() + event_pointer, &event_address, sizeof(event_address));
+            return make_test_image(code);
+        }
+
+        test_image make_pthread_test_image()
+        {
+            std::vector<uint8_t> code{};
+            const auto append = [&code](const std::initializer_list<uint8_t> bytes) { code.insert(code.end(), bytes); };
+            const auto append_u64 = [&code](const uint64_t value) {
+                const auto old_size = code.size();
+                code.resize(old_size + sizeof(value));
+                std::memcpy(code.data() + old_size, &value, sizeof(value));
+            };
+
+            append({0x48, 0x81, 0xEC, 0x00, 0x40, 0x00, 0x00});             // sub rsp, 0x4000
+            append({0x48, 0xC7, 0x04, 0x24, 0x38, 0x00, 0x00, 0x00});       // registration version = 56
+            append({0xC7, 0x44, 0x24, 0x18, 0xE0, 0x00, 0x00, 0x00});       // tsd offset = 0xe0
+            append({0xC7, 0x44, 0x24, 0x20, 0x08, 0x00, 0x00, 0x00});       // mach-thread-self TSD offset = 8
+            append({0x48, 0xBF});
+            const auto entry_pointer = code.size();
+            append_u64(0);
+            append({0x48, 0xBE});
+            const auto workqueue_pointer = code.size();
+            append_u64(0);
+            append({0xBA, 0x00, 0x20, 0x00, 0x00, 0x49, 0x89, 0xE2});       // pthread size; r10 = registration
+            append({0x41, 0xB8, 0x38, 0x00, 0x00, 0x00, 0x45, 0x31, 0xC9});
+            append({0xB8, 0x6E, 0x01, 0x00, 0x02, 0x0F, 0x05});             // bsdthread_register
+            append({0x66, 0x0F, 0x74, 0xC0});                               // seed main-thread xmm0 with nonzero bytes
+            append({0x48, 0xBF});
+            const auto function_pointer = code.size();
+            append_u64(0);
+            append({0x48, 0x31, 0xF6});                                     // argument = NULL
+            append({0x48, 0x8D, 0x94, 0x24, 0x00, 0x20, 0x00, 0x00});       // stack = rsp + 0x2000
+            append({0x4C, 0x8D, 0x94, 0x24, 0x00, 0x30, 0x00, 0x00});       // pthread = rsp + 0x3000
+            append({0x41, 0xB8, 0x00, 0x00, 0x00, 0x01});                   // PTHREAD_START_CUSTOM
+            append({0xB8, 0x68, 0x01, 0x00, 0x02, 0x0F, 0x05});             // bsdthread_create
+            append({0xBF, 0x07, 0x00, 0x00, 0x00});                         // resumed main exits 7
+            append({0xB8, 0x01, 0x00, 0x00, 0x02, 0x0F, 0x05});
+
+            const auto entry_offset = code.size();
+            append({0xFF, 0xE2});                                           // thread entry jumps to user function in rdx
+            const auto function_offset = code.size();
+            append({0xB8, 0x69, 0x01, 0x00, 0x02, 0x0F, 0x05});             // bsdthread_terminate
+            append({0x0F, 0x0B});                                           // termination must not return
+
+            const auto code_address =
+                IMAGE_BASE + sizeof(macho::mach_header_64) + sizeof(macho::segment_command_64) +
+                sizeof(macho::thread_command) + sizeof(macho::x86_thread_state64);
+            const auto entry_address = code_address + entry_offset;
+            const auto function_address = code_address + function_offset;
+            std::memcpy(code.data() + entry_pointer, &entry_address, sizeof(entry_address));
+            std::memcpy(code.data() + workqueue_pointer, &entry_address, sizeof(entry_address));
+            std::memcpy(code.data() + function_pointer, &function_address, sizeof(function_address));
+            return make_test_image(code);
         }
 
         std::vector<std::byte> make_dylinker_command(const std::string_view path)
@@ -637,6 +973,31 @@ namespace sogen::macos_test
         EXPECT_EQ(result.exit_status, 7);
     }
 
+    TEST(MacosEmulationTest, BoundsExecutionAndReportsSyscallReturns)
+    {
+        const auto image = make_test_image(HELLO_CODE).serialize();
+        macos_emulator emu{create_backend, {}, image, "/test", {"test"}, {}};
+        emu.log.disable_output(true);
+        std::vector<uint64_t> entered{};
+        std::vector<uint64_t> returned{};
+        emu.on_syscall = [&entered](const uint64_t id, std::string_view) {
+            entered.push_back(id);
+            return instruction_hook_continuation::run_instruction;
+        };
+        emu.on_syscall_return = [&returned](const uint64_t id, std::string_view) { returned.push_back(id); };
+
+        emu.start(2);
+        EXPECT_EQ(emu.get_executed_instructions(), 2);
+        EXPECT_FALSE(emu.exit_status);
+        emu.start();
+
+        EXPECT_EQ(emu.exit_status, 7);
+        EXPECT_EQ(entered, returned);
+        EXPECT_EQ(entered, std::vector<uint64_t>({0x2000004, 0x2000001}));
+        ASSERT_EQ(emu.loaded_modules.size(), 1);
+        EXPECT_EQ(emu.loaded_modules.front().path, "/test");
+    }
+
     TEST(MacosEmulationTest, ReportsSyscallErrorsThroughCarryFlag)
     {
         const auto result = run_image(make_test_image(BAD_FD_WRITE_CODE));
@@ -726,6 +1087,48 @@ namespace sogen::macos_test
         EXPECT_EQ(result.exit_status, 1);
     }
 
+    TEST(MacosEmulationTest, FailsLegacyMachMessageFromUnmappedBuffer)
+    {
+        const auto result = run_image(make_test_image(LEGACY_MACH_MSG_FROM_UNMAPPED_BUFFER_CODE));
+
+        EXPECT_EQ(result.exit_status, 1);
+    }
+
+    TEST(MacosEmulationTest, ReportsIntelMachTimebase)
+    {
+        const auto result = run_image(make_test_image(MACH_TIMEBASE_INFO_CODE));
+
+        EXPECT_EQ(result.exit_status, 2);
+    }
+
+    TEST(MacosEmulationTest, ReadsNamedSysctlDirectly)
+    {
+        const auto result = run_image(make_test_image(SYSCTLBYNAME_CODE));
+
+        EXPECT_EQ(result.exit_status, '2');
+    }
+
+    TEST(MacosEmulationTest, ReportsKernProcPidSize)
+    {
+        const auto result = run_image(make_test_image(KERN_PROC_PID_SIZE_CODE));
+
+        EXPECT_EQ(result.exit_status, 648);
+    }
+
+    TEST(MacosEmulationTest, ReportsNoPerThreadOverrideIdentity)
+    {
+        const auto result = run_image(make_test_image(GETTID_WITHOUT_OVERRIDE_CODE));
+
+        EXPECT_EQ(result.exit_status, (macos_errno::MACOS_ESRCH * 2) + 1);
+    }
+
+    TEST(MacosEmulationTest, ReportsExecutablePath)
+    {
+        const auto result = run_image(make_test_image(PROC_PIDPATHINFO_CODE));
+
+        EXPECT_EQ(result.exit_status, '/');
+    }
+
     TEST(MacosEmulationTest, AnswersTruncatedMigRequestWithoutStopping)
     {
         const auto result = run_image(make_test_image(TRUNCATED_TASK_INFO_CODE));
@@ -738,6 +1141,155 @@ namespace sogen::macos_test
         const auto result = run_image(make_test_image(FORK_AND_WAIT_CODE));
 
         EXPECT_EQ(result.exit_status, 7);
+    }
+
+    TEST(MacosEmulationTest, NotifiesForkObserver)
+    {
+        const auto binary = make_test_image(FORK_AND_WAIT_CODE).serialize();
+        macos_emulator emu{create_backend, {}, binary, "/test", {"test"}, {}};
+        bool observed = false;
+        emu.on_fork = [&](macos_emulator& child) {
+            observed = true;
+            EXPECT_EQ(child.identity.parent_process_id, emu.identity.process_id);
+            child.start();
+        };
+
+        emu.start();
+
+        EXPECT_TRUE(observed);
+        EXPECT_EQ(emu.exit_status, 7);
+    }
+
+    TEST(MacosEmulationTest, RejectsSetsidForProcessGroupLeader)
+    {
+        const auto result = run_image(make_test_image(SETSID_AS_GROUP_LEADER_CODE));
+
+        EXPECT_EQ(result.exit_status, (macos_errno::MACOS_EPERM * 2) + 1);
+    }
+
+    TEST(MacosEmulationTest, TimesOutBoundedEmptyMachReceive)
+    {
+        const auto result = run_image(make_test_image(BOUNDED_MACH_RECEIVE_CODE));
+
+        EXPECT_EQ(result.exit_status, 1);
+    }
+
+    TEST(MacosEmulationTest, ReadsSeventhSyscallArgumentFromStack)
+    {
+        const auto result = run_image(make_test_image(KEVENT_STACK_ARGUMENT_CODE));
+
+        EXPECT_EQ(result.exit_status, 0);
+    }
+
+    TEST(MacosEmulationTest, AcceptsDispatchWorkqueueConfiguration)
+    {
+        const auto result = run_image(make_test_image(WORKQ_SETUP_CODE));
+
+        EXPECT_EQ(result.exit_status, 0);
+    }
+
+    TEST(MacosEmulationTest, RunsRequestedWorkloopThread)
+    {
+        const auto result = run_image(make_workqueue_test_image(false));
+
+        EXPECT_EQ(result.exit_status, 42);
+    }
+
+    TEST(MacosEmulationTest, ParksWorkloopThreadAndResumesSubmitter)
+    {
+        const auto binary = make_workqueue_test_image(true).serialize();
+        macos_emulator emu{create_backend, {}, binary, "/test", {"test"}, {}};
+        bool observed_worker_return = false;
+        emu.on_syscall = [&emu, &observed_worker_return](uint64_t, const std::string_view name) {
+            if (name == "workq_kernreturn" && emu.current_thread_id() != macos_workqueue_state::main_thread_id)
+            {
+                observed_worker_return = true;
+            }
+            return instruction_hook_continuation::run_instruction;
+        };
+
+        emu.start();
+
+        EXPECT_TRUE(observed_worker_return);
+        EXPECT_EQ(emu.exit_status, 7);
+    }
+
+    TEST(MacosEmulationTest, RunsCreatedPthreadWithFreshFloatingPointState)
+    {
+        const auto binary = make_pthread_test_image().serialize();
+        macos_emulator emu{create_backend, {}, binary, "/test", {"test"}, {}};
+        bool observed_termination = false;
+        emu.on_syscall = [&emu, &observed_termination](uint64_t, const std::string_view name) {
+            if (name == "bsdthread_terminate")
+            {
+                x86_64_cpu::floating_point_state state{};
+                emu.emu().read_floating_point_state(state);
+                EXPECT_EQ(state.control_word, 0x037F);
+                EXPECT_EQ(state.mxcsr, 0x1F80U);
+                EXPECT_EQ(state.xmm[0], (std::array<std::byte, 16>{}));
+                observed_termination = true;
+            }
+            return instruction_hook_continuation::run_instruction;
+        };
+
+        emu.start();
+
+        EXPECT_TRUE(observed_termination);
+        EXPECT_EQ(emu.exit_status, 7);
+    }
+
+    TEST(MacosEmulationTest, RejectsUnresumableSuspendedPthread)
+    {
+        const auto binary = make_test_image(EXIT_WITH_ARGC_CODE).serialize();
+        macos_emulator emu{create_backend, {}, binary, "/test", {"test"}, {}};
+        ASSERT_TRUE(emu.register_pthreads(1, 1, 0x2000, 0xE0, 8, 0));
+
+        EXPECT_FALSE(emu.create_pthread(1, 0, 1, 1, 0x21000000));
+    }
+
+    TEST(MacosEmulationTest, DestructsOnlyMachReceiveRights)
+    {
+        macos_mach_ports ports{};
+        EXPECT_FALSE(ports.destroy(macos_mach_ports::TASK_PORT_NAME));
+        EXPECT_NE(ports.find(macos_mach_ports::TASK_PORT_NAME), nullptr);
+
+        const auto receive = ports.allocate_receive_right();
+        EXPECT_TRUE(ports.destroy(receive));
+        EXPECT_EQ(ports.find(receive), nullptr);
+    }
+
+    TEST(MacosEmulationTest, SpawnsExecutableAndReportsChildOutput)
+    {
+        const temporary_root root{};
+        root.add_file("/child", make_test_image(HELLO_CODE).serialize());
+        std::filesystem::permissions(root.path() / "child", std::filesystem::perms::owner_exec,
+                                     std::filesystem::perm_options::add);
+
+        const auto result = run_image(make_test_image(POSIX_SPAWN_CODE), {"test"}, root.path());
+
+        EXPECT_EQ(result.exit_status, 0);
+        EXPECT_EQ(result.stdout_data, "hello\n");
+    }
+
+    TEST(MacosEmulationTest, OpensPathAtWorkingDirectory)
+    {
+        const temporary_root root{};
+        constexpr std::array data{std::byte{0x78}};
+        root.add_file("/file", data);
+
+        const auto result = run_image(make_test_image(OPENAT_CODE), {"test"}, root.path());
+
+        EXPECT_EQ(result.exit_status, 3);
+    }
+
+    TEST(MacosEmulationTest, ReadsSymbolicLink)
+    {
+        const temporary_root root{};
+        std::filesystem::create_symlink("target", root.path() / "link");
+
+        const auto result = run_image(make_test_image(READLINK_CODE), {"test"}, root.path());
+
+        EXPECT_EQ(result.exit_status, 't');
     }
 
     TEST(MacosEmulationTest, FailsExecveOfSegmentExceedingFileBackToCaller)
@@ -795,6 +1347,33 @@ namespace sogen::macos_test
         root.add_file("/usr/lib/dyld",
                       make_test_image(CHECK_REBASED_CACHE_POINTERS_CODE, {.base = 0, .file_type = macho::MH_DYLINKER}).serialize());
         root.add_file("/System/Library/dyld/dyld_shared_cache_x86_64", make_synthetic_shared_cache());
+
+        const auto executable = make_test_image(HELLO_CODE, {.extra_commands = {make_dylinker_command("/usr/lib/dyld")}});
+        const auto result = run_image(executable, {"test"}, root.path());
+
+        EXPECT_EQ(result.exit_status, 3);
+    }
+
+    TEST(MacosEmulationTest, LoadsLegacyNumberedSharedSubcaches)
+    {
+        const temporary_root root{};
+        root.add_file("/usr/lib/dyld",
+                      make_test_image(CHECK_REBASED_CACHE_POINTERS_CODE, {.base = 0, .file_type = macho::MH_DYLINKER}).serialize());
+        root.add_file("/System/Library/dyld/dyld_shared_cache_x86_64", make_synthetic_shared_cache(true));
+        root.add_file("/System/Library/dyld/dyld_shared_cache_x86_64.1", make_synthetic_empty_subcache());
+
+        const auto executable = make_test_image(HELLO_CODE, {.extra_commands = {make_dylinker_command("/usr/lib/dyld")}});
+        const auto result = run_image(executable, {"test"}, root.path());
+
+        EXPECT_EQ(result.exit_status, 3);
+    }
+
+    TEST(MacosEmulationTest, IgnoresUnavailableDynamicRegionFieldsInLegacyHeader)
+    {
+        const temporary_root root{};
+        root.add_file("/usr/lib/dyld",
+                      make_test_image(CHECK_REBASED_CACHE_POINTERS_CODE, {.base = 0, .file_type = macho::MH_DYLINKER}).serialize());
+        root.add_file("/System/Library/dyld/dyld_shared_cache_x86_64", make_synthetic_shared_cache(false, true));
 
         const auto executable = make_test_image(HELLO_CODE, {.extra_commands = {make_dylinker_command("/usr/lib/dyld")}});
         const auto result = run_image(executable, {"test"}, root.path());

@@ -102,6 +102,43 @@ namespace sogen
         }
     }
 
+    namespace
+    {
+        void open_guest_path(const macos_syscall_context& c, std::string guest_path, const int flags, const uint32_t mode)
+        {
+            const auto access = posix_access_mode_from_flags(flags);
+            if (!access)
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+            if (guest_path.empty())
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+                return;
+            }
+
+            const posix_open_request request{
+                .guest_path = std::move(guest_path),
+                .access = *access,
+                .create = (flags & MACOS_O_CREAT) != 0,
+                .exclusive = (flags & MACOS_O_EXCL) != 0,
+                .truncate = (flags & MACOS_O_TRUNC) != 0,
+                .append = (flags & MACOS_O_APPEND) != 0,
+                .directory = (flags & MACOS_O_DIRECTORY) != 0,
+                .close_on_exec = (flags & MACOS_O_CLOEXEC) != 0,
+                .creation_mode = mode,
+                .guest_flags = flags & MACOS_DESCRIPTOR_STATUS_FLAGS,
+            };
+
+            const auto result = posix_open(c.emu_ref.fds, c.emu_ref.file_system, request);
+            const auto* fd = std::get_if<uint64_t>(&result);
+            c.emu_ref.log.log("open(%s, 0x%x) -> %lld\n", request.guest_path.c_str(), static_cast<unsigned>(flags),
+                              fd != nullptr ? static_cast<long long>(*fd) : -1LL);
+            write_macos_syscall_result(c, result);
+        }
+    }
+
     void sys_write(const macos_syscall_context& c)
     {
         const auto fd = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
@@ -129,46 +166,27 @@ namespace sogen
     void sys_open(const macos_syscall_context& c)
     {
         const auto requested_path = read_guest_string(c.emu, get_macos_syscall_argument(c.emu, 0));
-        const auto flags = static_cast<int>(get_macos_syscall_argument(c.emu, 1));
-        const auto mode = static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 2));
-
         if (!requested_path)
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
         }
+        open_guest_path(c, c.emu_ref.resolve_guest_path(*requested_path),
+                        static_cast<int>(get_macos_syscall_argument(c.emu, 1)),
+                        static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 2)));
+    }
 
-        const auto access = posix_access_mode_from_flags(flags);
-        if (!access)
+    void sys_openat(const macos_syscall_context& c)
+    {
+        const auto directory = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
+        const auto path = read_guest_path_argument(c, 1, directory);
+        if (const auto* error = std::get_if<posix_errno>(&path))
         {
-            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            write_macos_syscall_error(c, macos_errno_of(*error));
             return;
         }
-
-        if (requested_path->empty())
-        {
-            write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
-            return;
-        }
-
-        const posix_open_request request{
-            .guest_path = c.emu_ref.resolve_guest_path(*requested_path),
-            .access = *access,
-            .create = (flags & MACOS_O_CREAT) != 0,
-            .exclusive = (flags & MACOS_O_EXCL) != 0,
-            .truncate = (flags & MACOS_O_TRUNC) != 0,
-            .append = (flags & MACOS_O_APPEND) != 0,
-            .directory = (flags & MACOS_O_DIRECTORY) != 0,
-            .close_on_exec = (flags & MACOS_O_CLOEXEC) != 0,
-            .creation_mode = mode,
-            .guest_flags = flags & MACOS_DESCRIPTOR_STATUS_FLAGS,
-        };
-
-        const auto result = posix_open(c.emu_ref.fds, c.emu_ref.file_system, request);
-        const auto* fd = std::get_if<uint64_t>(&result);
-        c.emu_ref.log.log("open(%s, 0x%x) -> %lld\n", request.guest_path.c_str(), static_cast<unsigned>(flags),
-                          fd != nullptr ? static_cast<long long>(*fd) : -1LL);
-        write_macos_syscall_result(c, result);
+        open_guest_path(c, std::get<std::string>(path), static_cast<int>(get_macos_syscall_argument(c.emu, 2)),
+                        static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 3)));
     }
 
     void sys_dup(const macos_syscall_context& c)
@@ -373,6 +391,37 @@ namespace sogen
         write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
     }
 
+    void sys_setsockopt(const macos_syscall_context& c)
+    {
+        constexpr uint64_t sol_socket = 0xFFFF;
+        constexpr uint64_t so_nosigpipe = 0x1022;
+        const auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
+        if (file == nullptr || file->type != fd_type::socket)
+        {
+            write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
+            return;
+        }
+
+        const auto level = get_macos_syscall_argument(c.emu, 1);
+        const auto option = get_macos_syscall_argument(c.emu, 2);
+        const auto value_address = get_macos_syscall_argument(c.emu, 3);
+        const auto value_size = get_macos_syscall_argument(c.emu, 4);
+        int value{};
+        if (level != sol_socket || option != so_nosigpipe || value_size != sizeof(value))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOPROTOOPT);
+            return;
+        }
+        if (!c.emu.try_read_memory(value_address, &value, sizeof(value)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+
+        // The emulated socket path never raises SIGPIPE; retain the ABI-visible success for this matching option.
+        write_macos_syscall_success(c, 0);
+    }
+
     void sys_sendto(const macos_syscall_context& c)
     {
         const auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
@@ -408,4 +457,140 @@ namespace sogen
 
         write_macos_syscall_error(c, macos_errno::MACOS_ENOTCONN);
     }
+    namespace
+    {
+#pragma pack(push, 1)
+        struct macos_kevent
+        {
+            uint64_t ident{};
+            int16_t filter{};
+            uint16_t flags{};
+            uint32_t fflags{};
+            int64_t data{};
+            uint64_t udata{};
+        };
+#pragma pack(pop)
+        static_assert(sizeof(macos_kevent) == 32);
+        constexpr int16_t evfilt_user = -10;
+        constexpr uint16_t ev_add = 0x0001;
+        constexpr uint16_t ev_clear = 0x0020;
+        constexpr uint16_t supported_user_flags = ev_add | ev_clear;
+    }
+
+    void sys_kqueue(const macos_syscall_context& c)
+    {
+        posix_fd queue{};
+        queue.type = fd_type::kqueue;
+        write_macos_syscall_success(c, c.emu_ref.fds.allocate(std::move(queue), true));
+    }
+
+    void sys_kevent(const macos_syscall_context& c)
+    {
+        const auto queue_number = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
+        const auto* queue = c.emu_ref.fds.get(queue_number);
+        const auto changes_address = get_macos_syscall_argument(c.emu, 1);
+        const auto change_count = get_macos_syscall_argument(c.emu, 2);
+        const auto event_count = get_macos_syscall_argument(c.emu, 4);
+        if (queue == nullptr || queue->type != fd_type::kqueue)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EBADF);
+            return;
+        }
+        if (change_count > 1024 || event_count > 1024)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+
+        std::vector<macos_kevent> changes(static_cast<size_t>(change_count));
+        if (change_count != 0 && !c.emu.try_read_memory(changes_address, changes.data(), changes.size() * sizeof(macos_kevent)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        for (const auto& change : changes)
+        {
+            if (change.filter != evfilt_user || (change.flags & ev_add) == 0 ||
+                (change.flags & ~supported_user_flags) != 0 || change.fflags != 0)
+            {
+                c.emu_ref.log.error("Unhandled kevent change (filter %d, flags 0x%x, fflags 0x%x)\n", change.filter,
+                                    change.flags, change.fflags);
+                c.emu_ref.stop();
+                return;
+            }
+        }
+        if (event_count == 0)
+        {
+            write_macos_syscall_success(c, 0);
+            return;
+        }
+
+        c.emu_ref.log.error("Unhandled blocking kevent wait (%llu changes, %llu result slots)\n",
+                            static_cast<unsigned long long>(change_count), static_cast<unsigned long long>(event_count));
+        c.emu_ref.stop();
+    }
+
+
+
+    namespace
+    {
+        constexpr int16_t evfilt_workloop = -17;
+        constexpr uint32_t note_workloop_thread_request = 0x00000001;
+
+        bool clear_kevent_data_available(const macos_syscall_context& c)
+        {
+            const auto data_available = try_get_macos_syscall_argument(c.emu, 6);
+            if (!data_available)
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return false;
+            }
+            if (*data_available != 0)
+            {
+                const uint64_t no_data = 0;
+                if (!c.emu.try_write_memory(*data_available, &no_data, sizeof(no_data)))
+                {
+                    write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    void sys_kevent_qos(const macos_syscall_context& c)
+    {
+        const auto change_list = get_macos_syscall_argument(c.emu, 1);
+        const auto change_count = get_macos_syscall_argument(c.emu, 2);
+        if (change_count > 1024)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+            return;
+        }
+
+        std::vector<macos_kevent_qos> changes(static_cast<size_t>(change_count));
+        if (change_count != 0 &&
+            !c.emu.try_read_memory(change_list, changes.data(), changes.size() * sizeof(macos_kevent_qos)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        if (!clear_kevent_data_available(c))
+        {
+            return;
+        }
+
+        const auto workloop_id = get_macos_syscall_argument(c.emu, 0);
+        for (const auto& change : changes)
+        {
+            if (change.filter == evfilt_workloop && (change.fflags & note_workloop_thread_request) != 0 &&
+                !c.emu_ref.queue_workloop(workloop_id, change))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
+                return;
+            }
+        }
+        write_macos_syscall_success(c, 0);
+    }
+
 }

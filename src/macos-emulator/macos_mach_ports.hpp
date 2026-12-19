@@ -85,6 +85,17 @@ namespace sogen
             return it == this->ports_.end() ? nullptr : &it->second;
         }
 
+        bool destroy(const uint32_t name)
+        {
+            const auto port = this->ports_.find(name);
+            if (port == this->ports_.end() || !port->second.has_receive_right)
+            {
+                return false;
+            }
+            this->ports_.erase(port);
+            return true;
+        }
+
         bool register_ports(const std::span<const uint32_t, REGISTERED_PORT_COUNT> names)
         {
             std::array<std::optional<registered_port>, REGISTERED_PORT_COUNT> registered{};

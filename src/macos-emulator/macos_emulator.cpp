@@ -490,12 +490,15 @@ namespace sogen
               .process_id = ++this->system_->last_process_id,
               .parent_process_id = parent.identity.process_id,
               .process_group_id = parent.identity.process_group_id,
+              .session_id = parent.identity.session_id,
               .unique_id = ++this->system_->last_unique_id,
               .parent_unique_id = parent.identity.unique_id,
           },
           executable_uuid(parent.executable_uuid),
           process_name(parent.process_name),
           working_directory(parent.working_directory),
+          loaded_modules(parent.loaded_modules),
+          on_fork(parent.on_fork),
           on_stdout(parent.on_stdout),
           on_stderr(parent.on_stderr)
     {
@@ -542,23 +545,42 @@ namespace sogen
     void macos_emulator::load_image(const macos_process_image& process_image, const std::string& executable_path,
                                     const std::vector<std::string>& argv, const std::vector<std::string>& envp)
     {
+        for (const auto& module : this->loaded_modules)
+        {
+            this->on_module_unload(module);
+        }
+        this->loaded_modules.clear();
+
         const auto& executable = process_image.executable;
 
         map_image(this->memory, executable);
         this->executable_uuid = executable.uuid;
         this->process_name = std::filesystem::path{executable_path}.filename().string();
+        this->loaded_modules.push_back({.base = executable.header_address,
+                                        .size = executable.end_address - executable.header_address,
+                                        .name = this->process_name,
+                                        .path = executable_path});
 
         std::optional<uint64_t> main_header{};
         if (process_image.dylinker)
         {
             map_image(this->memory, *process_image.dylinker);
             main_header = executable.header_address;
+            const auto& dylinker = *process_image.dylinker;
+            this->loaded_modules.push_back({.base = dylinker.header_address,
+                                            .size = dylinker.end_address - dylinker.header_address,
+                                            .name = std::filesystem::path{*executable.dylinker_path}.filename().string(),
+                                            .path = *executable.dylinker_path});
         }
 
         this->shared_region = process_image.shared_region;
         if (this->shared_region)
         {
             this->shared_region->map(this->memory);
+            this->loaded_modules.push_back({.base = this->shared_region->base_address(),
+                                            .size = this->shared_region->size(),
+                                            .name = std::filesystem::path{SHARED_CACHE_PATH}.filename().string(),
+                                            .path = std::string{SHARED_CACHE_PATH}});
         }
 
         map_macos_commpage(this->memory);
@@ -568,6 +590,11 @@ namespace sogen
         this->emu().reg(x86_register::rip, process_image.entry_point);
         this->emu().reg(x86_register::rsp, stack_pointer);
         this->emu().reg(x86_register::rflags, INITIAL_RFLAGS);
+
+        for (const auto& module : this->loaded_modules)
+        {
+            this->on_module_load(module);
+        }
     }
 
     // The process keeps its identity, working directory, signal mask and the descriptors not marked close-on-exec;
@@ -579,6 +606,7 @@ namespace sogen
         this->mach_ports = this->mach_ports.for_new_task();
         this->signals.reset_on_exec();
         this->fds.close_descriptors_on_exec();
+        this->reset_workqueue();
         reset_thread_state(this->emu());
 
         this->load_image(process_image, executable_path, argv, envp);
@@ -590,8 +618,14 @@ namespace sogen
     {
         macos_emulator child{forked_tag{}, *this};
         prepare_child(child);
-        child.start();
-
+        if (this->on_fork)
+        {
+            this->on_fork(child);
+        }
+        else
+        {
+            child.start();
+        }
         this->children.add_terminated({
             .process_id = child.identity.process_id,
             .process_group_id = child.identity.process_group_id,
@@ -607,15 +641,28 @@ namespace sogen
         return this->exit_status ? posix_exited_wait_status(*this->exit_status) : posix_signaled_wait_status(MACOS_SIGKILL);
     }
 
-    void macos_emulator::start()
+    void macos_emulator::start(const size_t count)
     {
         this->should_stop_ = false;
+        const auto use_count = count > 0;
+        const auto target = this->executed_instructions_ + count;
 
         while (!this->should_stop_)
         {
             try
             {
-                this->emu().start();
+                if (use_count)
+                {
+                    if (this->executed_instructions_ >= target)
+                    {
+                        break;
+                    }
+                    this->emu().start(static_cast<size_t>(target - this->executed_instructions_));
+                }
+                else
+                {
+                    this->emu().start();
+                }
             }
             catch (const std::exception& e)
             {
@@ -662,10 +709,18 @@ namespace sogen
         return value ^ (value >> 31);
     }
 
+    uint64_t macos_emulator::next_activity_id()
+    {
+        return ++this->system_->last_activity_id;
+    }
+
     void macos_emulator::setup_hooks()
     {
         this->emu().hook_instruction(x86_hookable_instructions::syscall,
                                      [this](cpu_interface&, uint64_t) { return this->dispatcher.dispatch(*this); });
+
+        this->emu().hook_memory_execution(
+            [this](cpu_interface&, uint64_t) { ++this->executed_instructions_; });
 
         this->emu().hook_memory_violation(
             [this](cpu_interface&, const uint64_t address, const size_t size, memory_operation, const memory_violation_type type) {

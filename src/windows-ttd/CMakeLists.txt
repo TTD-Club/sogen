@@ -5,6 +5,10 @@
 add_subdirectory(reader)
 add_subdirectory(view)
 
+# Shared access/event recording infrastructure. It is built here after the reader target exists, then reused by the
+# Windows, Linux, and macOS analyzers.
+add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../ttd-recorder" "${CMAKE_CURRENT_BINARY_DIR}/ttd-recorder")
+
 file(GLOB SRC_FILES CONFIGURE_DEPENDS
   *.cpp
   *.hpp
@@ -20,6 +24,7 @@ target_link_libraries(windows-ttd PUBLIC
   windows-ttd-reader
   windows-ttd-view
   windows-emulator
+  ttd-recorder
 )
 
 target_link_libraries(windows-ttd PRIVATE

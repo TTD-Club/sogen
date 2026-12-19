@@ -23,23 +23,28 @@ if [[ ! -f "${CACHE_DIR}/dyld_shared_cache_x86_64" ]]; then
 	exit 1
 fi
 
-for binary in /usr/lib/dyld /bin/bash /bin/echo /bin/ls /bin/pwd; do
+for binary in /usr/lib/dyld /usr/bin/curl /bin/bash /bin/sh /bin/echo /bin/ls /bin/pwd; do
 	if ! lipo -archs "${binary}" | grep -qw x86_64; then
 		echo "Error: ${binary} has no x86-64 slice." >&2
 		exit 1
 	fi
 done
 
-mkdir -p "${ROOT}/bin" "${ROOT}/usr/lib" "${ROOT}/System/Library/dyld"
+mkdir -p "${ROOT}/bin" "${ROOT}/usr/bin" "${ROOT}/usr/lib" "${ROOT}/System/Library/dyld"
 
 # System files carry the SIP "restricted" flag, which only the system may set; ditto tries to copy it and
 # fails, while cp leaves file flags behind.
 cp -X /usr/lib/dyld "${ROOT}/usr/lib/dyld"
+cp -X /usr/bin/curl "${ROOT}/usr/bin/curl"
 cp -X /bin/bash "${ROOT}/bin/bash"
+cp -XL /bin/sh "${ROOT}/bin/sh"
 cp -X /bin/echo "${ROOT}/bin/echo"
 cp -X /bin/ls "${ROOT}/bin/ls"
 cp -X /bin/pwd "${ROOT}/bin/pwd"
 
-for cache in "${CACHE_DIR}"/dyld_shared_cache_x86_64 "${CACHE_DIR}"/dyld_shared_cache_x86_64.[0-9][0-9]; do
-	cp -X "${cache}" "${ROOT}/System/Library/dyld/$(basename "${cache}")"
+for cache in "${CACHE_DIR}"/dyld_shared_cache_x86_64*; do
+	suffix="${cache##*dyld_shared_cache_x86_64}"
+	if [[ -z "${suffix}" || "${suffix}" =~ ^\.[0-9]+$ ]]; then
+		cp -X "${cache}" "${ROOT}/System/Library/dyld/$(basename "${cache}")"
+	fi
 done

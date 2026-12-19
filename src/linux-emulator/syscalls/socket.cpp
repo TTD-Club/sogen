@@ -861,14 +861,56 @@ namespace sogen
     void sys_socketpair(const linux_syscall_context& c)
     {
         const auto domain = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
+        const auto type_raw = static_cast<int>(get_linux_syscall_argument(c.emu, 1));
+        const auto protocol = static_cast<int>(get_linux_syscall_argument(c.emu, 2));
+        const auto descriptors_address = get_linux_syscall_argument(c.emu, 3);
+        const auto type = type_raw & LINUX_SOCK_TYPE_MASK;
+        const bool close_on_exec = (type_raw & LINUX_SOCK_CLOEXEC) != 0;
 
         if (domain != LINUX_AF_UNIX)
         {
             write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
             return;
         }
+        if (type != LINUX_SOCK_STREAM && type != LINUX_SOCK_DGRAM)
+        {
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
+        }
 
+#if defined(_WIN32)
+        (void)protocol;
+        (void)descriptors_address;
+        (void)close_on_exec;
         write_linux_syscall_result(c, -LINUX_EOPNOTSUPP);
+#else
+        const auto host_type = type == LINUX_SOCK_STREAM ? SOCK_STREAM : SOCK_DGRAM;
+        std::array<int, 2> host_descriptors{-1, -1};
+        if (::socketpair(AF_UNIX, host_type, protocol, host_descriptors.data()) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
+
+        std::array<int32_t, 2> guest_descriptors{};
+        for (size_t index = 0; index < host_descriptors.size(); ++index)
+        {
+            posix_fd fd{};
+            fd.type = fd_type::socket;
+            fd.flags = type_raw & ~LINUX_SOCK_TYPE_MASK;
+            fd.socket_state = std::make_shared<posix_socket_state>();
+            fd.socket_state->domain = domain;
+            fd.socket_state->type = type;
+            fd.socket_state->protocol = protocol;
+            fd.socket_state->connected = true;
+            fd.socket_state->host_socket = host_descriptors[index];
+            guest_descriptors[index] = c.proc.fds.allocate(std::move(fd), close_on_exec);
+            linux_socket_apply_fd_flags(guest_descriptors[index], *c.proc.fds.get(guest_descriptors[index]));
+        }
+
+        c.emu.write_memory(descriptors_address, guest_descriptors.data(), sizeof(guest_descriptors));
+        write_linux_syscall_result(c, 0);
+#endif
     }
 
     void sys_getsockname(const linux_syscall_context& c)

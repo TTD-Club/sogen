@@ -174,6 +174,7 @@ namespace sogen
             case fd_type::eventfd:
             case fd_type::directory:
             case fd_type::epoll:
+            case fd_type::kqueue:
                 break;
             default:
                 throw std::runtime_error("fd snapshot found an invalid descriptor type for fd " + std::to_string(fd_number));
