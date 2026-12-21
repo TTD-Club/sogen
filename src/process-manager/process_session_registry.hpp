@@ -29,7 +29,7 @@ namespace sogen
         std::mutex mutex{};
         std::unordered_map<uint32_t, registry_record> processes{};
         std::unordered_map<uint32_t, uint32_t> allocated_ids{};
-        uint64_t next_id{4};
+        uint64_t next_id{default_guest_process_id};
         guest_id_result allocate_id(uint32_t owner, uint32_t requested = {}, uint32_t excluded = {});
         void expire_reservations();
     };

@@ -667,7 +667,14 @@ namespace sogen::ttd
                         .access_mask = recorded_kinds(options),
                         .checkpoint_interval = options.no_checkpoints ? 0 : options.checkpoint_interval,
                         .max_instructions = options.max_instructions,
-                        .manifest = {{"tool", "analyzer"}},
+                        .manifest = {{"tool", "analyzer"},
+                                     {"platform", "windows"},
+                                     {"architecture", "x86_64"},
+                                     {"trace_scope", "process"},
+                                     {"process_id", std::to_string(win_emu.process.process_id)},
+                                     {"parent_process_id", std::to_string(win_emu.process.parent_process_id)},
+                                     {"executable", win_emu.mod_manager.executable ? win_emu.mod_manager.executable->name : std::string{}},
+                                     {"process_creation", "managed-process-sidecars"}},
                     },
                     interrupted);
         win_emu.log.log("TTD recorded %llu instructions\n", static_cast<unsigned long long>(win_emu.get_executed_instructions()));

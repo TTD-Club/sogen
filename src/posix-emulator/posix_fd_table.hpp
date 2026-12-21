@@ -62,6 +62,7 @@ namespace sogen
         int fd{};
         uint32_t events{};
         uint64_t data{};
+        uint64_t last_ready_events{};
     };
 
     struct posix_memory_fd
@@ -117,6 +118,7 @@ namespace sogen
         uint64_t directory_position{};
         std::optional<std::vector<posix_directory_entry>> directory_listing{};
         std::vector<posix_epoll_entry> epoll_entries{};
+        uint64_t eventfd_counter{};
         bool read_only_mapping{};
 
         std::shared_ptr<posix_socket_state> socket_state{};
@@ -149,6 +151,7 @@ namespace sogen
               directory_position(other.directory_position),
               directory_listing(std::move(other.directory_listing)),
               epoll_entries(std::move(other.epoll_entries)),
+              eventfd_counter(other.eventfd_counter),
               read_only_mapping(other.read_only_mapping),
               socket_state(std::move(other.socket_state))
         {
@@ -168,6 +171,7 @@ namespace sogen
                 directory_position = other.directory_position;
                 directory_listing = std::move(other.directory_listing);
                 epoll_entries = std::move(other.epoll_entries);
+                eventfd_counter = other.eventfd_counter;
                 read_only_mapping = other.read_only_mapping;
                 socket_state = std::move(other.socket_state);
             }

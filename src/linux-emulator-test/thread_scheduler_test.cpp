@@ -61,13 +61,16 @@ namespace sogen
             ASSERT_NE(exit_entry, nullptr);
             ASSERT_NE(exit_entry->handler, nullptr);
             linux_emu.emu().reg(x86_register::rdi, 7);
-            exit_entry->handler({.emu_ref = linux_emu, .emu = linux_emu.emu(), .proc = linux_emu.process});
+            linux_syscall_context child_exit_context{
+                .emu_ref = linux_emu, .emu = linux_emu.emu(), .proc = linux_emu.process};
+            exit_entry->handler(child_exit_context);
 
             ASSERT_EQ(terminated_threads, std::vector<uint32_t>{child_tid});
             EXPECT_FALSE(linux_emu.process.exit_status.has_value());
             EXPECT_TRUE(linux_emu.process.threads.at(child_tid).terminated);
             EXPECT_FALSE(linux_emu.activate_thread(child_tid));
             ASSERT_EQ(linux_emu.current_thread_id(), parent_tid);
+            EXPECT_EQ(child_exit_context.continuation, instruction_hook_continuation::finalized_instruction_pointer);
             ASSERT_EQ(thread_switches.size(), 2U);
             EXPECT_EQ(thread_switches.at(1), std::make_pair(child_tid, parent_tid));
 

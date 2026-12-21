@@ -189,4 +189,15 @@ namespace sogen::test
             EXPECT_EQ(bytes(std::to_array<uint8_t>({0x00, 0x00, 0x00, 0x00, 0xcc})), this->output(5));
         }
     }
+
+    TEST_F(AfdAddressListTest, UnsupportedEndpointFamilyFailsIoctlWithoutAbortingEmulation)
+    {
+        endpoint_creation_data creation{};
+        creation.address_family = 1;
+        this->emu->memory.write_memory(this->storage + creation_offset, &creation, sizeof(creation));
+        this->endpoint = this->emu->process.devices.store(io_device_container{
+            u"Afd\\Endpoint", *this->emu, {.buffer = this->storage + creation_offset, .length = sizeof(creation)}});
+
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->query(win_af_inet, 0x400));
+    }
 }

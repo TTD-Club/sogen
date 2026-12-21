@@ -15,6 +15,7 @@ namespace sogen
     namespace
     {
         constexpr uint64_t LINUX_CLONE_THREAD = 0x00010000;
+        constexpr uint64_t LINUX_CLONE_PIDFD = 0x00001000;
         constexpr uint64_t LINUX_CLONE_SETTLS = 0x00080000;
         constexpr uint64_t LINUX_CLONE_PARENT_SETTID = 0x00100000;
         constexpr uint64_t LINUX_CLONE_CHILD_CLEARTID = 0x00200000;
@@ -31,90 +32,161 @@ namespace sogen
         constexpr uint32_t LINUX_FUTEX_BITSET_MATCH_ANY = 0xFFFFFFFF;
     }
 
+    namespace
+    {
+        void clone_thread(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack,
+                          const uint64_t parent_tid_addr, const uint64_t child_tid_addr, const uint64_t tls)
+        {
+            if (child_stack == 0)
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+
+            const auto new_tid = c.proc.next_tid++;
+            linux_thread new_thread{};
+            new_thread.tid = new_tid;
+            new_thread.stack_base = child_stack;
+            new_thread.stack_size = 0;
+            if (c.proc.active_thread)
+            {
+                new_thread.signal_mask = c.proc.active_thread->signal_mask;
+            }
+            new_thread.save(c.emu);
+            if (c.return_instruction_pointer != 0)
+            {
+                new_thread.saved_regs.rip = c.return_instruction_pointer;
+            }
+            new_thread.saved_regs.rax = 0;
+            new_thread.saved_regs.rsp = child_stack;
+            if (flags & LINUX_CLONE_SETTLS)
+            {
+                new_thread.fs_base = tls;
+                new_thread.saved_regs.fs_base = tls;
+            }
+            if (flags & LINUX_CLONE_CHILD_CLEARTID)
+            {
+                new_thread.clear_child_tid = child_tid_addr;
+            }
+            if (flags & LINUX_CLONE_CHILD_SETTID)
+            {
+                const auto tid32 = static_cast<int32_t>(new_tid);
+                c.emu.write_memory(child_tid_addr, &tid32, sizeof(tid32));
+            }
+            if (flags & LINUX_CLONE_PARENT_SETTID)
+            {
+                const auto tid32 = static_cast<int32_t>(new_tid);
+                c.emu.write_memory(parent_tid_addr, &tid32, sizeof(tid32));
+            }
+
+            auto [thread_it, inserted] = c.proc.threads.emplace(new_tid, new_thread);
+            (void)inserted;
+            c.emu_ref.on_thread_create(thread_it->second);
+            write_linux_syscall_result(c, static_cast<int64_t>(new_tid));
+        }
+
+        void clone_process(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack,
+                           const uint64_t parent_tid_addr, const uint64_t child_tid_addr, const uint64_t tls)
+        {
+            const auto child_pid = c.emu_ref.fork_process([&](linux_emulator& child) {
+                auto* thread = child.process.active_thread;
+                if (child_stack != 0)
+                {
+                    thread->saved_regs.rsp = child_stack;
+                }
+                if (flags & LINUX_CLONE_SETTLS)
+                {
+                    thread->fs_base = tls;
+                    thread->saved_regs.fs_base = tls;
+                }
+                if (flags & LINUX_CLONE_CHILD_CLEARTID)
+                {
+                    thread->clear_child_tid = child_tid_addr;
+                }
+                if (flags & LINUX_CLONE_CHILD_SETTID)
+                {
+                    const auto tid32 = static_cast<int32_t>(child.process.pid);
+                    child.emu().write_memory(child_tid_addr, &tid32, sizeof(tid32));
+                }
+                if (flags & LINUX_CLONE_PARENT_SETTID)
+                {
+                    const auto tid32 = static_cast<int32_t>(child.process.pid);
+                    c.emu.write_memory(parent_tid_addr, &tid32, sizeof(tid32));
+                }
+                thread->restore(child.emu());
+            });
+            write_linux_syscall_result(c, static_cast<int64_t>(child_pid));
+        }
+    }
+
     void sys_clone(const linux_syscall_context& c)
     {
-        // clone(unsigned long flags, void *child_stack, int *parent_tid, int *child_tid, unsigned long tls)
         const auto flags = get_linux_syscall_argument(c.emu, 0);
         const auto child_stack = get_linux_syscall_argument(c.emu, 1);
         const auto parent_tid_addr = get_linux_syscall_argument(c.emu, 2);
         const auto child_tid_addr = get_linux_syscall_argument(c.emu, 3);
         const auto tls = get_linux_syscall_argument(c.emu, 4);
-
-        // We only support CLONE_THREAD (pthread_create style) for now
-        if (!(flags & LINUX_CLONE_THREAD))
+        if (flags & LINUX_CLONE_THREAD)
         {
-            // fork()-style clone is not yet supported
-            c.emu_ref.log.warn("clone() without CLONE_THREAD not supported (flags=0x%" PRIx64 ")\n", flags);
-            write_linux_syscall_result(c, -LINUX_ENOSYS);
+            clone_thread(c, flags, child_stack, parent_tid_addr, child_tid_addr, tls);
             return;
         }
+        clone_process(c, flags, child_stack, parent_tid_addr, child_tid_addr, tls);
+    }
 
-        if (child_stack == 0)
+    void sys_fork(const linux_syscall_context& c)
+    {
+        write_linux_syscall_result(c, static_cast<int64_t>(c.emu_ref.fork_process()));
+    }
+
+    void sys_vfork(const linux_syscall_context& c)
+    {
+        write_linux_syscall_result(c, static_cast<int64_t>(c.emu_ref.fork_process()));
+    }
+
+    void sys_clone3(const linux_syscall_context& c)
+    {
+        struct clone_args
+        {
+            uint64_t flags;
+            uint64_t pidfd;
+            uint64_t child_tid;
+            uint64_t parent_tid;
+            uint64_t exit_signal;
+            uint64_t stack;
+            uint64_t stack_size;
+            uint64_t tls;
+            uint64_t set_tid;
+            uint64_t set_tid_size;
+            uint64_t cgroup;
+        };
+
+        const auto args_address = get_linux_syscall_argument(c.emu, 0);
+        const auto args_size = get_linux_syscall_argument(c.emu, 1);
+        if (args_size < offsetof(clone_args, tls) + sizeof(uint64_t))
+        {
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
+        }
+        clone_args args{};
+        if (!c.emu.try_read_memory(args_address, &args, std::min<size_t>(args_size, sizeof(args))))
+        {
+            write_linux_syscall_result(c, -LINUX_EFAULT);
+            return;
+        }
+        if (args.set_tid_size != 0 || args.cgroup != 0 || (args.flags & LINUX_CLONE_PIDFD) != 0)
         {
             write_linux_syscall_result(c, -LINUX_EINVAL);
             return;
         }
 
-        // Create the new thread
-        const auto new_tid = c.proc.next_tid++;
-
-        linux_thread new_thread{};
-        new_thread.tid = new_tid;
-        new_thread.stack_base = child_stack; // child_stack points to top of stack
-        new_thread.stack_size = 0;           // unknown
-
-        if (c.proc.active_thread)
+        const auto child_stack = args.stack == 0 ? 0 : args.stack + args.stack_size;
+        if (args.flags & LINUX_CLONE_THREAD)
         {
-            new_thread.signal_mask = c.proc.active_thread->signal_mask;
+            clone_thread(c, args.flags, child_stack, args.parent_tid, args.child_tid, args.tls);
+            return;
         }
-
-        // Save the parent's current register state into the child's saved_regs
-        // The child thread will start by returning 0 from clone()
-        new_thread.save(c.emu);
-
-        // The child returns 0 from the syscall
-        new_thread.saved_regs.rax = 0;
-
-        // The child uses the provided stack
-        new_thread.saved_regs.rsp = child_stack;
-
-        // Advance the child's RIP past the syscall instruction (already done by the hook)
-        // The saved RIP should already be the return address
-
-        // Set TLS if requested
-        if (flags & LINUX_CLONE_SETTLS)
-        {
-            new_thread.fs_base = tls;
-            new_thread.saved_regs.fs_base = tls;
-        }
-
-        // Handle tid addresses
-        if (flags & LINUX_CLONE_CHILD_CLEARTID)
-        {
-            new_thread.clear_child_tid = child_tid_addr;
-        }
-
-        if (flags & LINUX_CLONE_CHILD_SETTID)
-        {
-            // Write the child's tid to the address in the child's address space
-            const auto tid32 = static_cast<int32_t>(new_tid);
-            c.emu.write_memory(child_tid_addr, &tid32, sizeof(tid32));
-        }
-
-        if (flags & LINUX_CLONE_PARENT_SETTID)
-        {
-            // Write the child's tid to parent_tid in the parent's address space
-            const auto tid32 = static_cast<int32_t>(new_tid);
-            c.emu.write_memory(parent_tid_addr, &tid32, sizeof(tid32));
-        }
-
-        // Insert the thread and notify observers after native state is visible.
-        auto [thread_it, inserted] = c.proc.threads.emplace(new_tid, new_thread);
-        (void)inserted;
-        c.emu_ref.on_thread_create(thread_it->second);
-
-        // Parent returns the child's tid
-        write_linux_syscall_result(c, static_cast<int64_t>(new_tid));
+        clone_process(c, args.flags, child_stack, args.parent_tid, args.child_tid, args.tls);
     }
 
     void sys_futex(const linux_syscall_context& c)
@@ -172,6 +244,8 @@ namespace sogen
             // The result will be set when the thread is woken (0) or on timeout (-ETIMEDOUT)
             // For now, pre-set the result to 0 (success) — it will be woken by FUTEX_WAKE
             write_linux_syscall_result(c, 0);
+            auto& emulator = c.emu_ref;
+            emulator.after_syscall([&emulator] { (void)emulator.perform_thread_switch(); });
             break;
         }
 

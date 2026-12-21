@@ -168,6 +168,11 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+        bool stop_requested() const
+        {
+            return this->should_stop_;
+        }
+
 
         // Runs once the CPU has left the current syscall, for work that replaces or copies the running image.
         void after_syscall(std::function<void()> operation);

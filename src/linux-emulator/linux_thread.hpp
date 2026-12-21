@@ -153,7 +153,7 @@ namespace sogen
             this->saved_regs.r13 = emu.reg(x86_register::r13);
             this->saved_regs.r14 = emu.reg(x86_register::r14);
             this->saved_regs.r15 = emu.reg(x86_register::r15);
-            this->saved_regs.rip = emu.reg(x86_register::rip);
+            this->saved_regs.rip = emu.read_instruction_pointer();
             this->saved_regs.rflags = emu.reg(x86_register::rflags);
             this->saved_regs.fs_base = emu.get_segment_base(x86_register::fs);
             this->saved_regs.gs_base = emu.get_segment_base(x86_register::gs);
