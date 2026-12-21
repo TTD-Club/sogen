@@ -196,6 +196,9 @@ EMULATOR_LINUX=1 analyzer --root linux-root --ttd-record linux.sogttd \
 EMULATOR_MACOS=1 EMULATOR_UNICORN_TCG_BUFFER_MB=256 analyzer --root macos-root \
   --writable-path /tmp ./macos-run-tmp --ttd-record macos.sogttd \
   --ttd-checkpoint-interval 500000 ./sample
+EMULATOR_LINUX=1 analyzer --root linux-root --ttd-replay linux.sogttd ./sample
+EMULATOR_MACOS=1 EMULATOR_UNICORN_TCG_BUFFER_MB=256 analyzer --root macos-root \
+  --writable-path /tmp ./macos-run-tmp --ttd-replay macos.sogttd ./sample
 ttd-inspect linux.sogttd
 ttd-inspect linux.sogttd manifest
 ttd-inspect linux.sogttd modules
@@ -204,12 +207,17 @@ ttd-inspect linux.sogttd threads
 ttd-inspect linux.sogttd events 0 10
 ttd-inspect linux.sogttd memory 1000 0x401000 32
 
+```
+
 These POSIX traces record exact execute/read/write/host-write events, register snapshots, memory-map changes, and the
-semantic observations supplied by each emulator. Their compact checkpoints contain registers and memory layout rather
-than copying every mapped byte: `memory` reconstructs bytes evidenced by the event history and prints `??` for untouched
-initial bytes. Their manifest sets `replay=history-only`: the shared reader and indexed historical queries work without
-an emulator, but the Windows replay engine cannot restore their opaque Linux or macOS checkpoints. This is explicit
-rather than interpreting POSIX state as Windows objects.
+semantic observations supplied by each emulator. Checkpoints contain complete CPU, emulator-control, and mapped-memory
+state. An ordered native-input transcript records every syscall boundary, hardware timestamp input, and macOS lazy
+shared-cache fault, including ordered guest-memory/mapping effects and the resulting control state. `--ttd-replay`
+restores the first checkpoint, executes guest instructions between those
+boundaries without repeating host I/O, applies the recorded effects, and compares complete state at every checkpoint.
+The manifest advertises `replay=deterministic-v1`, `nondeterministic_inputs=native-inputs-v1`, and a platform-specific
+`checkpoint_state`. The shared indexed reader remains platform-neutral; Linux and macOS analyzers alone interpret
+their opaque platform state.
 
 macOS `fork` and `posix_spawn` descendants are recorded as process-scoped sidecars beside the requested trace:
 `NAME.pid-PID.sogttd`. Every sidecar identifies its process and parent in its manifest; `process_trace_naming` and

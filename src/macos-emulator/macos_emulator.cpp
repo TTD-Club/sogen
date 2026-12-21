@@ -22,6 +22,8 @@ namespace sogen
 {
     namespace
     {
+        constexpr std::string_view MACOS_TTD_CHECKPOINT_VERSION = "macos-ttd-checkpoint-v1";
+        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION = "macos-ttd-replay-state-v1";
         // MACH_VM_MAX_ADDRESS for x86-64; the commpage starts right above it.
         constexpr memory_layout MACOS_MEMORY_LAYOUT{
             .allocation_granularity = 0x1000,
@@ -656,6 +658,119 @@ namespace sogen
         return this->exit_status ? posix_exited_wait_status(*this->exit_status) : posix_signaled_wait_status(MACOS_SIGKILL);
     }
 
+    void macos_emulator::serialize_ttd_replay_state(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{MACOS_TTD_REPLAY_STATE_VERSION});
+        buffer.write(this->emu().save_registers());
+        buffer.write(this->executed_instructions_);
+        this->workqueue_.serialize(buffer);
+        this->fds.serialize(buffer);
+        this->file_ids.serialize(buffer);
+        this->mach_ports.serialize(buffer);
+        buffer.write_optional(this->exit_status);
+        this->signals.serialize(buffer);
+        buffer.write(this->identity.process_id);
+        buffer.write(this->identity.parent_process_id);
+        buffer.write(this->identity.process_group_id);
+        buffer.write(this->identity.session_id);
+        buffer.write(this->identity.unique_id);
+        buffer.write(this->identity.parent_unique_id);
+        this->children.serialize(buffer);
+        buffer.write(this->executable_uuid);
+        buffer.write(this->process_name);
+        buffer.write(this->working_directory);
+        buffer.write(this->executable_path);
+        buffer.write(this->argv);
+        buffer.write(this->envp);
+        buffer.write<uint64_t>(this->loaded_modules.size());
+        for (const auto& module : this->loaded_modules)
+        {
+            buffer.write(module.base);
+            buffer.write(module.size);
+            buffer.write(module.name);
+            buffer.write(module.path);
+        }
+        buffer.write(this->system_->last_process_id);
+        buffer.write(this->system_->last_unique_id);
+        buffer.write(this->system_->last_activity_id);
+        buffer.write(this->system_->entropy_state);
+        buffer.write(this->should_stop_);
+    }
+
+    void macos_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != MACOS_TTD_REPLAY_STATE_VERSION)
+        {
+            throw std::runtime_error("Unsupported macOS TTD replay state version: " + version);
+        }
+        this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
+        buffer.read(this->executed_instructions_);
+        this->workqueue_.deserialize(buffer);
+        this->fds.deserialize(buffer, false);
+        this->file_ids.deserialize(buffer);
+        this->mach_ports.deserialize(buffer);
+        buffer.read_optional(this->exit_status);
+        this->signals.deserialize(buffer);
+        buffer.read(this->identity.process_id);
+        buffer.read(this->identity.parent_process_id);
+        buffer.read(this->identity.process_group_id);
+        buffer.read(this->identity.session_id);
+        buffer.read(this->identity.unique_id);
+        buffer.read(this->identity.parent_unique_id);
+        this->children.deserialize(buffer);
+        buffer.read(this->executable_uuid);
+        buffer.read(this->process_name);
+        buffer.read(this->working_directory);
+        buffer.read(this->executable_path);
+        buffer.read(this->argv);
+        buffer.read(this->envp);
+        this->loaded_modules.clear();
+        const auto module_count = buffer.read<uint64_t>();
+        this->loaded_modules.reserve(static_cast<size_t>(module_count));
+        for (uint64_t i = 0; i < module_count; ++i)
+        {
+            auto& module = this->loaded_modules.emplace_back();
+            buffer.read(module.base);
+            buffer.read(module.size);
+            buffer.read(module.name);
+            buffer.read(module.path);
+        }
+        buffer.read(this->system_->last_process_id);
+        buffer.read(this->system_->last_unique_id);
+        buffer.read(this->system_->last_activity_id);
+        buffer.read(this->system_->entropy_state);
+        buffer.read(this->should_stop_);
+        this->after_syscall_ = {};
+    }
+
+    void macos_emulator::serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{MACOS_TTD_CHECKPOINT_VERSION});
+        this->emu().serialize_state(buffer, false);
+        this->memory.serialize_memory_state(buffer);
+        utils::buffer_serializer control{};
+        this->serialize_ttd_replay_state(control);
+        buffer.write(control.move_buffer());
+    }
+
+    void macos_emulator::deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != MACOS_TTD_CHECKPOINT_VERSION)
+        {
+            throw std::runtime_error("Unsupported macOS TTD checkpoint version: " + version);
+        }
+        this->emu().deserialize_state(buffer, false);
+        this->memory.deserialize_memory_state(buffer);
+        const auto control = buffer.read<std::vector<std::byte>>();
+        utils::buffer_deserializer control_state{control};
+        this->deserialize_ttd_replay_state(control_state);
+        if (control_state.get_remaining_size() != 0 || buffer.get_remaining_size() != 0)
+        {
+            throw std::runtime_error("macOS TTD checkpoint has trailing data");
+        }
+    }
     void macos_emulator::start(const size_t count)
     {
         this->should_stop_ = false;
@@ -692,6 +807,10 @@ namespace sogen
             if (this->after_syscall_)
             {
                 std::exchange(this->after_syscall_, {})();
+                if (this->on_after_syscall)
+                {
+                    this->on_after_syscall();
+                }
                 continue;
             }
 
@@ -742,7 +861,10 @@ namespace sogen
                 // Backends disagree on how they report a fetch from a page that is not mapped yet (Icicle reports a
                 // protection fault), so any fault inside the shared region is offered to it; it declines pages that are
                 // already mapped.
-                if (this->shared_region && this->shared_region->handle_fault(this->memory, address, size))
+                const auto handled = this->on_shared_memory_fault
+                                         ? this->on_shared_memory_fault(address, size)
+                                         : this->shared_region && this->shared_region->handle_fault(this->memory, address, size);
+                if (handled)
                 {
                     return memory_violation_continuation::restart;
                 }

@@ -10,6 +10,8 @@ namespace sogen
     namespace
     {
         constexpr std::string_view LINUX_EMULATOR_STATE_VERSION = "linux-emulator-state-v5";
+        constexpr std::string_view LINUX_TTD_CHECKPOINT_VERSION = "linux-ttd-checkpoint-v1";
+        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION = "linux-ttd-replay-state-v1";
 
         // GDT constants — same as Windows emulator
         constexpr uint64_t GDT_ADDR = 0x35000;
@@ -607,6 +609,78 @@ namespace sogen
         }
     }
 
+    void linux_emulator::serialize_ttd_replay_state(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{LINUX_TTD_REPLAY_STATE_VERSION});
+        buffer.write(this->emu().save_registers());
+        buffer.write(this->executed_instructions_);
+        buffer.write(this->current_instruction_address_);
+        buffer.write(this->last_stop_reason_);
+        buffer.write(this->last_stop_detail_);
+        buffer.write(this->should_stop.load());
+        this->process.serialize(buffer);
+        this->mod_manager.serialize(buffer);
+        this->signals.serialize(buffer);
+        this->vdso.serialize(buffer);
+        this->children.serialize(buffer);
+        buffer.write(this->system_ ? this->system_->last_process_id : this->process.pid);
+    }
+
+    void linux_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != LINUX_TTD_REPLAY_STATE_VERSION)
+        {
+            throw std::runtime_error("Unsupported Linux TTD replay state version: " + version);
+        }
+        this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
+        buffer.read(this->executed_instructions_);
+        buffer.read(this->current_instruction_address_);
+        buffer.read(this->last_stop_reason_);
+        buffer.read(this->last_stop_detail_);
+        const auto should_stop = buffer.read<bool>();
+        this->process.deserialize(buffer, false);
+        this->mod_manager.deserialize(buffer);
+        this->signals.deserialize(buffer);
+        this->vdso.deserialize(buffer);
+        this->children.deserialize(buffer);
+        const auto last_process_id = buffer.read<uint32_t>();
+        if (this->system_)
+        {
+            this->system_->last_process_id = last_process_id;
+        }
+        this->should_stop = should_stop;
+        this->after_syscall_ = {};
+    }
+
+    void linux_emulator::serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{LINUX_TTD_CHECKPOINT_VERSION});
+        this->emu().serialize_state(buffer, false);
+        this->memory.serialize_memory_state(buffer);
+        utils::buffer_serializer control{};
+        this->serialize_ttd_replay_state(control);
+        buffer.write(control.move_buffer());
+    }
+
+    void linux_emulator::deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != LINUX_TTD_CHECKPOINT_VERSION)
+        {
+            throw std::runtime_error("Unsupported Linux TTD checkpoint version: " + version);
+        }
+        this->emu().deserialize_state(buffer, false);
+        this->memory.deserialize_memory_state(buffer);
+        const auto control = buffer.read<std::vector<std::byte>>();
+        utils::buffer_deserializer control_state{control};
+        this->deserialize_ttd_replay_state(control_state);
+        if (control_state.get_remaining_size() != 0 || buffer.get_remaining_size() != 0)
+        {
+            throw std::runtime_error("Linux TTD checkpoint has trailing data");
+        }
+    }
+
     uint64_t linux_emulator::add_memory_violation_observer(
         std::function<memory_violation_continuation(uint64_t, size_t, memory_operation, memory_violation_type)> observer)
     {
@@ -957,6 +1031,10 @@ namespace sogen
             if (this->after_syscall_)
             {
                 std::exchange(this->after_syscall_, {})();
+                if (this->on_after_syscall)
+                {
+                    this->on_after_syscall();
+                }
                 continue;
             }
 

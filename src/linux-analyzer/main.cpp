@@ -15,7 +15,9 @@
 #include <linux_emulator.hpp>
 #include <linux_x64_gdb_stub_handler.hpp>
 #include <native_memory_artifact.hpp>
+#include <native_ttd_input_hooks.hpp>
 #include <native_ttd_recorder.hpp>
+#include <native_ttd_replay.hpp>
 #include <network/address.hpp>
 #include <network/native_network.hpp>
 #include <network/native_pcap.hpp>
@@ -44,6 +46,7 @@ namespace sogen
             bool use_gdb{false};
             bool pause_before_start{false};
             std::filesystem::path ttd_record{};
+            std::filesystem::path ttd_replay{};
             uint64_t ttd_checkpoint_interval{500000};
             uint64_t ttd_max_instructions{};
             bool ttd_no_reads{false};
@@ -74,6 +77,45 @@ namespace sogen
         uint32_t protection(const memory_permission permission)
         {
             return static_cast<uint32_t>(static_cast<uint8_t>(permission));
+        }
+
+        uint64_t input_fingerprint(x86_64_emulator& cpu, const uint64_t call)
+        {
+            constexpr uint64_t offset = 1469598103934665603ULL;
+            constexpr uint64_t prime = 1099511628211ULL;
+            uint64_t hash = offset;
+            const std::array values{
+                call,
+                cpu.read_instruction_pointer(),
+                cpu.reg<uint64_t>(x86_register::rdi),
+                cpu.reg<uint64_t>(x86_register::rsi),
+                cpu.reg<uint64_t>(x86_register::rdx),
+                cpu.reg<uint64_t>(x86_register::r10),
+                cpu.reg<uint64_t>(x86_register::r8),
+                cpu.reg<uint64_t>(x86_register::r9),
+            };
+            for (const auto value : values)
+            {
+                for (size_t byte = 0; byte < sizeof(value); ++byte)
+                {
+                    hash = (hash ^ static_cast<uint8_t>(value >> (byte * 8U))) * prime;
+                }
+            }
+            return hash;
+        }
+
+        std::vector<std::byte> save_replay_state(const linux_emulator& emu)
+        {
+            utils::buffer_serializer state{};
+            emu.serialize_ttd_replay_state(state);
+            return state.move_buffer();
+        }
+
+        std::vector<std::byte> save_checkpoint(const linux_emulator& emu)
+        {
+            utils::buffer_serializer state{};
+            emu.serialize_ttd_checkpoint(state);
+            return state.move_buffer();
         }
 
         ttd::native_module_info module_info(const linux_mapped_module& module)
@@ -131,16 +173,10 @@ namespace sogen
                               {"user_id", std::to_string(emu.process.uid)},
                               {"group_id", std::to_string(emu.process.gid)},
                               {"network", std::string(network::to_string(options.network_mode))},
-                              {"replay", "history-only"}},
-                 .save_state =
-                     [&emu] {
-                         utils::buffer_serializer state{};
-                         state.write(std::string{"LINUX_NATIVE_TTD_STATE_V2"});
-                         state.write(emu.emu().save_registers());
-                         state.write(emu.get_executed_instructions());
-                         emu.memory.serialize_memory_layout(state);
-                         return state.move_buffer();
-                     },
+                              {"replay", "deterministic-v1"},
+                              {"nondeterministic_inputs", "native-inputs-v1"},
+                              {"checkpoint_state", "linux-complete-v1"}},
+                 .save_state = [&emu] { return save_checkpoint(emu); },
                  .current_thread =
                      [&emu]() -> std::optional<ttd::native_thread_info> {
                          const auto* thread = emu.current_thread();
@@ -237,17 +273,28 @@ namespace sogen
             const auto protect_callback = emu.memory.add_memory_protect_callback(
                 [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
                                                        const memory_permission permissions) {
-                    recorder.memory_changed(
-                        {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    recorder.memory_changed({.address = address,
+                                             .size = size,
+                                             .protection = protection(permissions),
+                                             .mapped = true,
+                                             .change = ttd::native_replay_effect_kind::protect});
                     capture_executable_region(address, size, permissions, "executable_protection");
                 });
             const auto release_callback = emu.memory.add_memory_release_callback(
                 [&recorder](const uint64_t address, const size_t size) {
-                    recorder.memory_changed({.address = address, .size = size, .mapped = false});
+                    recorder.memory_changed({.address = address,
+                                             .size = size,
+                                             .mapped = false,
+                                             .change = ttd::native_replay_effect_kind::unmap});
                 });
 
+            std::optional<instruction_hook_continuation> deferred_input{};
+            const auto finish_input = [&emu, &recorder](const instruction_hook_continuation continuation) {
+                recorder.finish_input(static_cast<uint8_t>(continuation), save_replay_state(emu));
+            };
             emu.on_syscall = [&emu, &recorder](const uint64_t id, const std::string_view name) {
                 auto& cpu = emu.emu();
+                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(cpu, id));
                 recorder.enter_syscall(static_cast<uint32_t>(id), name,
                                        {cpu.reg<uint64_t>(x86_register::rdi), cpu.reg<uint64_t>(x86_register::rsi),
                                         cpu.reg<uint64_t>(x86_register::rdx), cpu.reg<uint64_t>(x86_register::r10)},
@@ -257,11 +304,39 @@ namespace sogen
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
             };
+            emu.on_syscall_complete = [&emu, &deferred_input, &finish_input](
+                                          uint64_t, std::string_view, const instruction_hook_continuation continuation) {
+                if (emu.has_deferred_syscall_operation())
+                {
+                    deferred_input = continuation;
+                }
+                else
+                {
+                    finish_input(continuation);
+                }
+            };
+            emu.on_after_syscall = [&deferred_input, &finish_input] {
+                if (!deferred_input)
+                {
+                    throw std::runtime_error("Linux deferred syscall completed without a native replay input");
+                }
+                finish_input(*deferred_input);
+                deferred_input.reset();
+            };
+            [[maybe_unused]] const auto timestamp_hooks =
+                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
+                    auto& cpu = emu.emu();
+                    const auto call = static_cast<uint64_t>(rdtscp);
+                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call, input_fingerprint(cpu, call));
+                    ttd::write_host_timestamp_counter(cpu, rdtscp);
+                    recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
+                                          save_replay_state(emu));
+                    return instruction_hook_continuation::skip_instruction;
+                });
             emu.on_fork = [&options, network_reporter, network_pcap](linux_emulator& child) {
                 run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid),
                               network_reporter, network_pcap);
             };
-
 
             if (!options.ttd_checkpoint_interval)
             {
@@ -295,6 +370,8 @@ namespace sogen
             emu.on_syscall = {};
             emu.network.on_event = {};
             emu.on_syscall_return = {};
+            emu.on_syscall_complete = {};
+            emu.on_after_syscall = {};
             emu.on_fork = {};
             emu.on_module_load.remove(module_callback);
             emu.on_module_unload.remove(unload_callback);
@@ -306,6 +383,103 @@ namespace sogen
             std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
                         recorder.event_count(), trace_path.string().c_str());
             std::printf("Process %u exit status: %d\n", emu.process.pid, emu.process.exit_status.value_or(-1));
+        }
+
+        void apply_replay_effect(linux_emulator& emu, const ttd::native_replay_effect& effect)
+        {
+            if (effect.size > SIZE_MAX)
+            {
+                throw std::runtime_error("Linux TTD replay effect exceeds host addressable size");
+            }
+            const auto size = static_cast<size_t>(effect.size);
+            const auto permissions = static_cast<memory_permission>(effect.protection);
+            bool applied = true;
+            switch (effect.kind)
+            {
+            case ttd::native_replay_effect_kind::host_write:
+                emu.memory.write_memory(effect.address, effect.data.data(), effect.data.size());
+                return;
+            case ttd::native_replay_effect_kind::map:
+                applied = emu.memory.allocate_memory(effect.address, size, permissions);
+                break;
+            case ttd::native_replay_effect_kind::protect:
+                applied = emu.memory.protect_memory(effect.address, size, permissions);
+                break;
+            case ttd::native_replay_effect_kind::unmap:
+                applied = emu.memory.release_memory(effect.address, size);
+                break;
+            }
+            if (!applied)
+            {
+                throw std::runtime_error("Linux TTD replay could not apply a recorded memory effect");
+            }
+        }
+
+        void run_replay(linux_emulator& emu, const std::filesystem::path& trace_path)
+        {
+            ttd::trace recorded(trace_path);
+            if (recorded.manifest_value("platform") != std::optional<std::string_view>{"linux"} ||
+                recorded.manifest_value("architecture") != std::optional<std::string_view>{"x86_64"} ||
+                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"})
+            {
+                throw std::runtime_error("TTD trace is not a deterministic Linux x86-64 recording");
+            }
+
+            const auto initial = recorded.checkpoint_for_step(recorded.start_position());
+            utils::buffer_deserializer initial_state{*initial.state};
+            emu.deserialize_ttd_checkpoint(initial_state);
+
+            ttd::native_replayer replayer(
+                recorded,
+                {.position = [&emu] { return emu.get_executed_instructions(); },
+                 .apply_effect = [&emu](const ttd::native_replay_effect& effect) { apply_replay_effect(emu, effect); },
+                 .restore_state =
+                     [&emu](const std::span<const std::byte> state) {
+                         utils::buffer_deserializer input_state{state};
+                         emu.deserialize_ttd_replay_state(input_state);
+                         if (input_state.get_remaining_size() != 0)
+                         {
+                             throw std::runtime_error("Linux TTD replay input has trailing state");
+                         }
+                     }});
+            emu.on_syscall = [&emu, &replayer](const uint64_t id, std::string_view) {
+                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu.emu(), id));
+            };
+            [[maybe_unused]] const auto timestamp_hooks =
+                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
+                    const auto call = static_cast<uint64_t>(rdtscp);
+                    return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
+                                            input_fingerprint(emu.emu(), call));
+                });
+            emu.on_fork = [](linux_emulator&) { throw std::runtime_error("Linux TTD replay executed an unrecorded fork"); };
+
+            for (const auto& checkpoint : recorded.checkpoints())
+            {
+                const auto before = emu.get_executed_instructions();
+                if (checkpoint.step < before)
+                {
+                    throw std::runtime_error("Linux TTD checkpoints are not monotonic");
+                }
+                emu.start(static_cast<size_t>(checkpoint.step - before));
+                if (emu.get_executed_instructions() != checkpoint.step)
+                {
+                    throw std::runtime_error("Linux TTD replay stopped before checkpoint " + std::to_string(checkpoint.step));
+                }
+                const auto expected = recorded.checkpoint_for_step(checkpoint.step);
+                if (save_checkpoint(emu) != *expected.state)
+                {
+                    throw std::runtime_error("Linux TTD replay state differs at checkpoint " + std::to_string(checkpoint.step));
+                }
+            }
+            replayer.finish();
+            if (emu.get_executed_instructions() != recorded.metadata().instruction_count)
+            {
+                throw std::runtime_error("Linux TTD replay instruction count differs from the recording");
+            }
+            emu.on_syscall = {};
+            emu.on_fork = {};
+            std::printf("TTD replay verified %" PRIu64 " instructions and %zu native inputs from %s\n",
+                        recorded.metadata().instruction_count, replayer.consumed(), trace_path.string().c_str());
         }
     }
 
@@ -328,6 +502,7 @@ namespace sogen
         app.add_flag("-d,--gdb", opts.use_gdb, "Wait for GDB connection on 127.0.0.1:28960");
         app.add_flag("--break-start", opts.pause_before_start, "Pause before executing the first instruction");
         app.add_option("--ttd-record", opts.ttd_record, "Record a native Sogen TTD trace");
+        app.add_option("--ttd-replay", opts.ttd_replay, "Deterministically replay a native Sogen TTD trace");
         app.add_option("--ttd-checkpoint-interval", opts.ttd_checkpoint_interval, "Instructions between TTD checkpoints");
         app.add_option("--ttd-max-instructions", opts.ttd_max_instructions, "Stop TTD recording after this many instructions");
         app.add_flag("--ttd-no-read-trace", opts.ttd_no_reads, "Do not record memory reads");
@@ -379,9 +554,14 @@ namespace sogen
             std::fprintf(stderr, "Error: Executable not found: %s\n", opts.executable.string().c_str());
             return 1;
         }
-        if (opts.use_gdb && !opts.ttd_record.empty())
+        if (opts.use_gdb && (!opts.ttd_record.empty() || !opts.ttd_replay.empty()))
         {
-            std::fprintf(stderr, "Error: --gdb and --ttd-record cannot be combined\n");
+            std::fprintf(stderr, "Error: --gdb cannot be combined with TTD recording or replay\n");
+            return 1;
+        }
+        if (!opts.ttd_record.empty() && !opts.ttd_replay.empty())
+        {
+            std::fprintf(stderr, "Error: --ttd-record and --ttd-replay cannot be combined\n");
             return 1;
         }
         if (!opts.ttd_record.empty() && !recorded_kinds(opts))
@@ -394,7 +574,8 @@ namespace sogen
         {
             auto create_backend = [] { return create_x86_64_emulator_from_environment(); };
             linux_emulator linux_emu(create_backend, opts.emulation_root);
-            linux_emu.network.configure({.mode = opts.network_mode, .dns_proxy = opts.dns_proxy});
+            linux_emu.network.configure({.mode = opts.ttd_replay.empty() ? opts.network_mode : network::native_network_mode::offline,
+                                         .dns_proxy = opts.ttd_replay.empty() ? opts.dns_proxy : std::nullopt});
             linux_emu.process.uid = opts.uid;
             linux_emu.process.euid = opts.uid;
             linux_emu.process.gid = opts.gid;
@@ -422,6 +603,10 @@ namespace sogen
                 std::printf("Waiting for GDB connection on %s...\n", address.to_string().c_str());
                 linux_x64_gdb_stub_handler handler{linux_emu};
                 gdb_stub::run_gdb_stub(address, handler);
+            }
+            else if (!opts.ttd_replay.empty())
+            {
+                run_replay(linux_emu, opts.ttd_replay);
             }
             else if (!opts.ttd_record.empty())
             {
@@ -469,7 +654,7 @@ namespace sogen
                              linux_emu.emu().reg<uint64_t>(x86_register::rip), linux_emu.current_thread_id().value_or(0),
                              static_cast<unsigned>(linux_emu.last_stop_reason()), linux_emu.last_stop_detail().c_str());
             }
-            return opts.ttd_record.empty() ? final_exit_status : (stopped_without_exit ? 1 : 0);
+            return !opts.ttd_replay.empty() ? 0 : (opts.ttd_record.empty() ? final_exit_status : (stopped_without_exit ? 1 : 0));
         }
         catch (const std::exception& e)
         {

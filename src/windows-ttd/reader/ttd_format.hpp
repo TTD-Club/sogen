@@ -133,6 +133,10 @@ namespace sogen::ttd
         // Process image transitions with exact executable, argv, and environment bytes; encoded as described at
         // encode_process_images. Native POSIX recorders use this instead of reconstructing execve from module loads.
         process_images = 23,
+        // Ordered guest-visible effects of POSIX syscalls and other host-input boundaries (see native_replay_inputs),
+        // encoded as described at encode_native_replay_inputs. A native replay consumes these instead of consulting
+        // host files, clocks, entropy, or networking.
+        native_replay_inputs = 24,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -180,6 +184,49 @@ namespace sogen::ttd
     {
         uint64_t first_position{};
         std::vector<network_input> inputs{};
+    };
+
+    enum class native_replay_input_kind : uint8_t
+    {
+        syscall = 1,
+        shared_memory_fault = 2,
+        timestamp_counter = 3,
+    };
+
+    enum class native_replay_effect_kind : uint8_t
+    {
+        host_write = 1,
+        map = 2,
+        protect = 3,
+        unmap = 4,
+    };
+
+    struct native_replay_effect
+    {
+        native_replay_effect_kind kind{};
+        uint64_t address{};
+        uint64_t size{};
+        uint32_t protection{};
+        std::vector<std::byte> data{};
+    };
+
+    // One host-input boundary. `argument` fingerprints the guest request; state is the platform adapter's complete
+    // post-boundary control state (CPU registers and kernel objects, excluding guest memory). Effects are ordered and
+    // contain every mapping change and host write made while servicing the boundary.
+    struct native_replay_input
+    {
+        uint64_t step{};
+        native_replay_input_kind kind{};
+        uint64_t call{};
+        uint64_t argument{};
+        uint8_t continuation{};
+        std::vector<native_replay_effect> effects{};
+        std::vector<std::byte> state{};
+    };
+
+    struct native_replay_inputs
+    {
+        std::vector<native_replay_input> inputs{};
     };
 
     // What a recording read of one registry hive file, from the emulator's start: every byte a replay of the recording

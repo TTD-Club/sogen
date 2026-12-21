@@ -2032,6 +2032,109 @@ namespace sogen::ttd
         return result;
     }
 
+    std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, inputs.inputs.size());
+        uint64_t previous_step = 0;
+        for (const auto& input : inputs.inputs)
+        {
+            if (input.step < previous_step)
+            {
+                throw std::runtime_error("Native replay inputs are not monotonic");
+            }
+            put_varint(raw, input.step - previous_step);
+            previous_step = input.step;
+            raw.push_back(static_cast<std::byte>(input.kind));
+            put_varint(raw, input.call);
+            put_varint(raw, input.argument);
+            raw.push_back(static_cast<std::byte>(input.continuation));
+            put_varint(raw, input.effects.size());
+            for (const auto& effect : input.effects)
+            {
+                raw.push_back(static_cast<std::byte>(effect.kind));
+                put_varint(raw, effect.address);
+                put_varint(raw, effect.size);
+                put_varint(raw, effect.protection);
+                put_varint(raw, effect.data.size());
+                raw.insert(raw.end(), effect.data.begin(), effect.data.end());
+            }
+            put_varint(raw, input.state.size());
+            raw.insert(raw.end(), input.state.begin(), input.state.end());
+        }
+        return compress_table(raw, "native replay inputs");
+    }
+
+    native_replay_inputs decode_native_replay_inputs(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        native_replay_inputs result{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD native replay inputs");
+        }
+        result.inputs.reserve(static_cast<size_t>(count));
+        uint64_t step = 0;
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            const auto delta = reader.varint();
+            if (delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD native replay input step");
+            }
+            step += delta;
+            native_replay_input input{.step = step};
+            input.kind = static_cast<native_replay_input_kind>(reader.bytes(1)[0]);
+            if (input.kind < native_replay_input_kind::syscall || input.kind > native_replay_input_kind::timestamp_counter)
+            {
+                throw std::runtime_error("Invalid TTD native replay input kind");
+            }
+            input.call = reader.varint();
+            input.argument = reader.varint();
+            input.continuation = static_cast<uint8_t>(reader.bytes(1)[0]);
+            const auto effect_count = reader.varint();
+            if (effect_count > raw.size())
+            {
+                throw std::runtime_error("Invalid TTD native replay effects");
+            }
+            input.effects.reserve(static_cast<size_t>(effect_count));
+            for (uint64_t effect_index = 0; effect_index < effect_count; ++effect_index)
+            {
+                native_replay_effect effect{};
+                effect.kind = static_cast<native_replay_effect_kind>(reader.bytes(1)[0]);
+                if (effect.kind < native_replay_effect_kind::host_write || effect.kind > native_replay_effect_kind::unmap)
+                {
+                    throw std::runtime_error("Invalid TTD native replay effect kind");
+                }
+                effect.address = reader.varint();
+                effect.size = reader.varint();
+                const auto protection = reader.varint();
+                if (protection > UINT32_MAX)
+                {
+                    throw std::runtime_error("Invalid TTD native replay protection");
+                }
+                effect.protection = static_cast<uint32_t>(protection);
+                const auto data = reader.bytes(reader.varint());
+                effect.data.assign(data.begin(), data.end());
+                if ((effect.kind == native_replay_effect_kind::host_write) != (effect.data.size() == effect.size))
+                {
+                    throw std::runtime_error("Invalid TTD native replay effect data");
+                }
+                input.effects.push_back(std::move(effect));
+            }
+            const auto state = reader.bytes(reader.varint());
+            input.state.assign(state.begin(), state.end());
+            result.inputs.push_back(std::move(input));
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD native replay inputs");
+        }
+        return result;
+    }
+
     std::vector<std::byte> encode_bulk_block(const std::span<const std::byte> data, const int level)
     {
         std::vector<std::byte> filtered(data.begin(), data.end());

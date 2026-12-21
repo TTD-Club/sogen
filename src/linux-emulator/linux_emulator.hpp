@@ -125,6 +125,9 @@ namespace sogen
         std::function<void(std::string_view data)> on_stderr{};
         std::function<instruction_hook_continuation(uint64_t syscall_id, std::string_view syscall_name)> on_syscall{};
         std::function<void(uint64_t syscall_id, std::string_view syscall_name)> on_syscall_return{};
+        std::function<void(uint64_t syscall_id, std::string_view syscall_name, instruction_hook_continuation continuation)>
+            on_syscall_complete{};
+        std::function<void()> on_after_syscall{};
         utils::callback_list<void(int signum, uint64_t fault_addr, int si_code)> on_signal{};
         utils::callback_list<void(linux_mapped_module&)> on_module_load{};
         utils::callback_list<void(linux_thread&)> on_thread_create{};
@@ -149,6 +152,10 @@ namespace sogen
 
         void serialize(utils::buffer_serializer& buffer, bool is_snapshot) const;
         void deserialize(utils::buffer_deserializer& buffer, bool is_snapshot);
+        void serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const;
+        void deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer);
+        void serialize_ttd_replay_state(utils::buffer_serializer& buffer) const;
+        void deserialize_ttd_replay_state(utils::buffer_deserializer& buffer);
 
         uint64_t get_executed_instructions() const
         {
@@ -182,6 +189,10 @@ namespace sogen
         uint32_t fork_process(const std::function<void(linux_emulator& child)>& prepare_child = {});
         int wait_status() const;
         void after_syscall(std::function<void()> operation);
+        bool has_deferred_syscall_operation() const
+        {
+            return static_cast<bool>(after_syscall_);
+        }
 
 
         uint64_t add_memory_violation_observer(

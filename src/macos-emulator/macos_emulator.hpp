@@ -122,6 +122,10 @@ namespace sogen
         std::vector<macos_loaded_module> loaded_modules{};
         std::function<instruction_hook_continuation(uint64_t syscall_id, std::string_view syscall_name)> on_syscall{};
         std::function<void(uint64_t syscall_id, std::string_view syscall_name)> on_syscall_return{};
+        std::function<void(uint64_t syscall_id, std::string_view syscall_name, instruction_hook_continuation continuation)>
+            on_syscall_complete{};
+        std::function<void()> on_after_syscall{};
+        std::function<bool(uint64_t address, size_t size)> on_shared_memory_fault{};
         utils::callback_list<void(const macos_loaded_module&)> on_module_load{};
         utils::callback_list<void(const macos_loaded_module&)> on_module_unload{};
         std::function<void(macos_emulator& child)> on_fork{};
@@ -170,7 +174,16 @@ namespace sogen
             return *this->emu_;
         }
 
+        const x86_64_emulator& emu() const
+        {
+            return *this->emu_;
+        }
+
         void start(size_t count = 0);
+        void serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const;
+        void deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer);
+        void serialize_ttd_replay_state(utils::buffer_serializer& buffer) const;
+        void deserialize_ttd_replay_state(utils::buffer_deserializer& buffer);
         void stop();
 
         uint64_t get_executed_instructions() const
@@ -185,6 +198,10 @@ namespace sogen
 
         // Runs once the CPU has left the current syscall, for work that replaces or copies the running image.
         void after_syscall(std::function<void()> operation);
+        bool has_deferred_syscall_operation() const
+        {
+            return static_cast<bool>(after_syscall_);
+        }
 
         macos_process_image prepare_process_image(std::vector<std::byte> image);
         void exec_image(const macos_process_image& process_image, const std::string& executable_path, const std::vector<std::string>& argv,
