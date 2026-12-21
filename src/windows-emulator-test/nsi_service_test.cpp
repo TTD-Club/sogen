@@ -192,12 +192,12 @@ namespace sogen::test
         const auto context = this->register_notification();
 
         // The registration's handle inside the descriptor, followed by bytes that are no context handle.
-        std::vector<uint8_t> request(context.begin(), context.end());
-        request.resize(request.size() + context_handle_size + 4, 0x22);
+        std::vector<uint8_t> request(context_handle_size * 2 + 4, 0x22);
+        std::ranges::copy(context, request.begin());
         EXPECT_NE(STATUS_SUCCESS, this->send_message(deregister_change_notification, request).status);
 
-        std::vector<uint8_t> shifted(4, 0);
-        shifted.insert(shifted.end(), context.begin(), context.end());
+        std::vector<uint8_t> shifted(4 + context.size(), 0);
+        std::ranges::copy(context, shifted.begin() + 4);
         EXPECT_NE(STATUS_SUCCESS, this->send_message(request_change_notification, shifted, false).status);
 
         EXPECT_EQ(STATUS_SUCCESS, this->deregister(context).status);

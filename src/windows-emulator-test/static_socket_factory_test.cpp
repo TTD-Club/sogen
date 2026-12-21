@@ -1,4 +1,7 @@
 #include "std_include.hpp"
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 namespace sogen::test
 {
