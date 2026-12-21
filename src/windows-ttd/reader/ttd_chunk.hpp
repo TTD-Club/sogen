@@ -197,6 +197,11 @@ namespace sogen::ttd
     std::vector<syscall_register_entry> decode_syscall_registers(std::span<const std::byte> compressed,
                                                                  std::span<const syscall_entry> entries);
 
+    // The process-images section is a zstd frame of varints and length-prefixed bytes: count, then per entry the
+    // position and event-number deltas, executable, argv count and strings, and environment count and strings.
+    std::vector<std::byte> encode_process_images(std::span<const process_image_entry> images);
+    std::vector<process_image_entry> decode_process_images(std::span<const std::byte> compressed);
+
     // A symbol a module's export directory lists; `name` is "#<ordinal>" for one exported by ordinal only.
     struct module_export
     {

@@ -130,6 +130,7 @@ namespace sogen
         utils::callback_list<void(uint32_t old_tid, uint32_t new_tid)> on_thread_switch{};
         utils::callback_list<void(linux_mapped_module&)> on_module_unload{};
         std::function<void(linux_emulator& child)> on_fork{};
+        utils::callback_list<void()> on_exec{};
 
 
         // Callback invoked periodically during emulation (every 0x20000 instructions).

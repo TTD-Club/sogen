@@ -1315,6 +1315,23 @@ namespace sogen::macos_test
         EXPECT_EQ(result.exit_status, 3);
     }
 
+    TEST(MacosEmulationTest, PreservesProcessImageMetadataAcrossExec)
+    {
+        const auto initial = make_test_image(EXIT_WITH_ARGC_CODE).serialize();
+        macos_emulator emu{create_backend, {}, initial, "/initial", {"initial"}, {"HOME=/initial"}};
+        const auto replacement = emu.prepare_process_image(make_test_image(EXIT_WITH_ARGC_CODE).serialize());
+        size_t exec_events{};
+        const auto callback = emu.on_exec.add([&exec_events] { ++exec_events; });
+
+        emu.exec_image(replacement, "/next", {"next", "--check", ""}, {"PATH=/usr/bin:/bin", "HOME=/next"});
+
+        EXPECT_EQ(emu.executable_path, "/next");
+        EXPECT_EQ(emu.argv, (std::vector<std::string>{"next", "--check", ""}));
+        EXPECT_EQ(emu.envp, (std::vector<std::string>{"PATH=/usr/bin:/bin", "HOME=/next"}));
+        EXPECT_EQ(exec_events, 1);
+        emu.on_exec.remove(callback);
+    }
+
     TEST(MacosEmulationTest, StopsOnUnknownMachTrap)
     {
         const auto result = run_image(make_test_image(INVALID_MACH_TRAP_CODE));

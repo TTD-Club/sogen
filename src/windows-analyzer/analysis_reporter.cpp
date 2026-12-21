@@ -300,6 +300,7 @@ namespace sogen
             EVENT_NAME(memory_violation_event, "memory_violation");
             EVENT_NAME(io_control_event, "io_control");
             EVENT_NAME(socket_activity_event, "socket_activity");
+            EVENT_NAME(process_create_event, "process_create");
             EVENT_NAME(thread_create_event, "thread_create");
             EVENT_NAME(thread_terminated_event, "thread_terminated");
             EVENT_NAME(thread_set_name_event, "thread_set_name");
@@ -445,6 +446,15 @@ namespace sogen
                 object.field("address", event.address);
             }
 
+
+            static void write_fields(json_object_builder& object, const process_create_event& event)
+            {
+                object.field("createdPid", event.created_process_id);
+                object.field("createdTid", event.created_thread_id);
+                object.field("image", event.image_path);
+                object.field("commandLine", event.command_line);
+                object.field("suspended", event.suspended);
+            }
             static void write_fields(json_object_builder& object, const thread_create_event& event)
             {
                 object.field("createdTid", event.created_thread_id);

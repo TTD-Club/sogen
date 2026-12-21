@@ -25,7 +25,9 @@ namespace sogen
         {
             std::filesystem::path emulation_root{};
             std::filesystem::path executable{};
+            std::string guest_application{};
             std::vector<std::string> argv{};
+            std::vector<std::string> envp{};
             bool verbose{false};
             std::filesystem::path ttd_record{};
             uint64_t ttd_checkpoint_interval{500000};
@@ -95,6 +97,7 @@ namespace sogen
                               {"trace_group", options.ttd_record.filename().string()},
                               {"process_creation", "fork-pid-sidecars"},
                               {"asynchronous_workqueues", "deterministic-sequential-v1"},
+                              {"process_images", "native-v1"},
                               {"parent_process_id", std::to_string(emu.identity.parent_process_id)},
                               {"replay", "history-only"}},
                  .save_state =
@@ -118,6 +121,16 @@ namespace sogen
                          };
                      }});
 
+
+            const auto add_process_image = [&emu, &recorder] {
+                recorder.add_process_image({
+                    .executable = emu.executable_path,
+                    .arguments = emu.argv,
+                    .environment = emu.envp,
+                });
+            };
+            add_process_image();
+            const auto exec_callback = emu.on_exec.add(add_process_image);
             std::optional<native_memory_artifact_writer> memory_artifacts{};
             if (!options.memory_dump_directory.empty())
             {
@@ -247,6 +260,7 @@ namespace sogen
             emu.on_fork = {};
             emu.on_module_load.remove(load_callback);
             emu.on_module_unload.remove(unload_callback);
+            emu.on_exec.remove(exec_callback);
             emu.memory.remove_memory_callback(allocate_callback);
             emu.memory.remove_memory_callback(protect_callback);
             emu.memory.remove_memory_callback(release_callback);
@@ -265,6 +279,10 @@ namespace sogen
 
         cli_options options{};
         app.add_option("--root", options.emulation_root, "Set emulation root directory");
+        app.add_option("--guest-application", options.guest_application,
+                       "Path exposed to the emulated process when it differs from the host executable path");
+        std::vector<std::pair<std::string, std::string>> environment{};
+        app.add_option("--env", environment, "Set an environment variable")->type_name("NAME VALUE")->allow_extra_args(false);
         app.add_flag("--verbose", options.verbose, "Enable verbose logging");
         app.add_option("--writable-path", options.writable_paths, "Map a guest path to a writable host directory")
             ->type_name("GUEST HOST")
@@ -293,6 +311,19 @@ namespace sogen
         }
         options.executable = application.front();
         options.argv.assign(application.begin(), application.end());
+        if (options.guest_application.empty())
+        {
+            options.guest_application = options.executable.string();
+        }
+        options.argv.front() = options.guest_application;
+        options.envp = {"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/Users/analyst",
+                        "USER=analyst", "LOGNAME=analyst", "SHELL=/bin/bash", "TMPDIR=/private/tmp"};
+        for (const auto& [name, value] : environment)
+        {
+            const auto prefix = name + "=";
+            std::erase_if(options.envp, [&prefix](const std::string& entry) { return entry.starts_with(prefix); });
+            options.envp.push_back(prefix + value);
+        }
         if (!std::filesystem::exists(options.executable))
         {
             std::fprintf(stderr, "Error: Executable not found: %s\n", options.executable.string().c_str());
@@ -307,7 +338,7 @@ namespace sogen
         try
         {
             macos_emulator macos_emu([] { return create_x86_64_emulator_from_environment(); }, options.emulation_root,
-                                     options.executable, options.argv, {});
+                                     options.executable, options.guest_application, options.argv, options.envp);
             for (const auto& [guest_path, host_path] : options.writable_paths)
             {
                 const auto absolute_host_path = std::filesystem::absolute(host_path);

@@ -38,8 +38,8 @@ def main() -> int:
             ],
             env=env,
         )
-        if recorded.returncode != 42:
-            raise AssertionError(f"recording returned {recorded.returncode}\nstdout:\n{recorded.stdout}\nstderr:\n{recorded.stderr}")
+        if recorded.returncode != 0 or "Process 1 exit status: 42" not in recorded.stdout:
+            raise AssertionError(f"recording failed with {recorded.returncode}\nstdout:\n{recorded.stdout}\nstderr:\n{recorded.stderr}")
         if not trace.is_file() or trace.stat().st_size == 0:
             raise AssertionError("native Linux TTD trace was not created")
 
@@ -61,6 +61,9 @@ def main() -> int:
         manifest = run([str(inspect), str(trace), "manifest"])
         if manifest.returncode or "replay=history-only" not in manifest.stdout:
             raise AssertionError(f"manifest query failed\nstdout:\n{manifest.stdout}\nstderr:\n{manifest.stderr}")
+        images = run([str(inspect), str(trace), "images"])
+        if images.returncode or str(fixture).encode().hex() not in images.stdout or "504154483d" not in images.stdout:
+            raise AssertionError(f"process image query failed\nstdout:\n{images.stdout}\nstderr:\n{images.stderr}")
     return 0
 
 

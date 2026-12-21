@@ -113,6 +113,9 @@ namespace sogen
         std::array<uint8_t, 16> executable_uuid{};
         std::string process_name{};
         std::string working_directory{"/"};
+        std::string executable_path{};
+        std::vector<std::string> argv{};
+        std::vector<std::string> envp{};
 
         std::vector<macos_loaded_module> loaded_modules{};
         std::function<instruction_hook_continuation(uint64_t syscall_id, std::string_view syscall_name)> on_syscall{};
@@ -120,6 +123,7 @@ namespace sogen
         utils::callback_list<void(const macos_loaded_module&)> on_module_load{};
         utils::callback_list<void(const macos_loaded_module&)> on_module_unload{};
         std::function<void(macos_emulator& child)> on_fork{};
+        utils::callback_list<void()> on_exec{};
 
         bool register_pthreads(uint64_t thread_entry_point, uint64_t workqueue_entry_point, uint64_t pthread_size,
                                uint32_t tsd_offset, uint32_t mach_thread_self_offset, uint64_t stack_hint);
@@ -146,6 +150,9 @@ namespace sogen
 
         macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
                        const std::filesystem::path& executable, const std::vector<std::string>& argv, const std::vector<std::string>& envp);
+        macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
+                       const std::filesystem::path& executable, const std::string& executable_path,
+                       const std::vector<std::string>& argv, const std::vector<std::string>& envp);
         macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root, std::span<const std::byte> image,
                        const std::string& executable_path, const std::vector<std::string>& argv, const std::vector<std::string>& envp);
 

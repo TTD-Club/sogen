@@ -405,6 +405,11 @@ namespace sogen
                         [&](const socket_activity_event& e) {
                             this->log_.print(color::dark_gray, "Socket %s: %s\n", e.action.c_str(), e.address.c_str());
                         },
+                        [&](const process_create_event& e) {
+                            this->log_.print(color::gray, "Process created: pid %u, tid %u, image %s, command line %s%s\n",
+                                             e.created_process_id, e.created_thread_id, e.image_path.c_str(),
+                                             e.command_line.c_str(), e.suspended ? " (suspended)" : "");
+                        },
                         [&](const thread_create_event& e) {
                             std::string flags{};
                             for (const auto& flag : e.flags)
