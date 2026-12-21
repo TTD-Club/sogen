@@ -63,6 +63,60 @@ namespace
         return encoded;
     }
 
+    std::string hex_bytes(const std::span<const std::byte> bytes)
+    {
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string encoded{};
+        encoded.reserve(bytes.size() * 2);
+        for (const auto value : bytes)
+        {
+            const auto byte = std::to_integer<uint8_t>(value);
+            encoded.push_back(digits[byte >> 4U]);
+            encoded.push_back(digits[byte & 0xFU]);
+        }
+        return encoded;
+    }
+
+    std::string json_string(const std::string_view value)
+    {
+        std::string result{"\""};
+        for (const auto character : value)
+        {
+            switch (character)
+            {
+            case '\\':
+                result += "\\\\";
+                break;
+            case '"':
+                result += "\\\"";
+                break;
+            case '\n':
+                result += "\\n";
+                break;
+            case '\r':
+                result += "\\r";
+                break;
+            case '\t':
+                result += "\\t";
+                break;
+            default:
+                if (static_cast<unsigned char>(character) < 0x20)
+                {
+                    constexpr std::string_view digits = "0123456789abcdef";
+                    result += "\\u00";
+                    result.push_back(digits[(static_cast<unsigned char>(character) >> 4U) & 0xFU]);
+                    result.push_back(digits[static_cast<unsigned char>(character) & 0xFU]);
+                }
+                else
+                {
+                    result.push_back(character);
+                }
+            }
+        }
+        result.push_back('"');
+        return result;
+    }
+
     std::string hex_list(const std::vector<std::string>& values)
     {
         std::string encoded = std::to_string(values.size()) + ":";
@@ -92,6 +146,7 @@ namespace
         std::printf("syscalls      %zu\n", recorded.syscalls().size());
         std::printf("images        %zu\n", recorded.process_images().size());
         std::printf("snapshots     %zu\n", recorded.register_snapshots().size());
+        std::printf("network       %zu\n", recorded.native_network_events().events.size());
         if (const auto platform = recorded.manifest_value("platform"))
         {
             std::printf("platform      %.*s\n", static_cast<int>(platform->size()), platform->data());
@@ -120,6 +175,27 @@ namespace
             const auto environment = hex_list(image.environment);
             std::printf("%-12llu\t%s\t%s\t%s\n", static_cast<unsigned long long>(image.step), executable.c_str(),
                         arguments.c_str(), environment.c_str());
+        }
+    }
+
+    void network(const trace& recorded)
+    {
+        for (const auto& event : recorded.native_network_events().events)
+        {
+            const auto action = json_string(event.action);
+            const auto protocol = json_string(event.protocol);
+            const auto local = json_string(event.local_address);
+            const auto remote = json_string(event.remote_address);
+            const auto hostname = json_string(event.hostname);
+            const auto payload = hex_bytes(event.payload);
+            std::printf(
+                "{\"schema\":1,\"pid\":%u,\"position\":%llu,\"socket\":%llu,\"action\":%s,\"protocol\":%s,"
+                "\"local\":%s,\"remote\":%s,\"hostname\":%s,\"bytes\":%llu,\"error\":%d,\"blocked\":%s,"
+                "\"payload_hex\":\"%s\"}\n",
+                event.process_id, static_cast<unsigned long long>(event.step),
+                static_cast<unsigned long long>(event.socket_id), action.c_str(), protocol.c_str(), local.c_str(),
+                remote.c_str(), hostname.c_str(), static_cast<unsigned long long>(event.byte_count), event.error,
+                event.blocked ? "true" : "false", payload.c_str());
         }
     }
 
@@ -270,9 +346,9 @@ int main(const int argc, char** argv)
         if (args.empty())
         {
             std::fprintf(stderr,
-                         "Usage: ttd-inspect TRACE [manifest | images | modules | syscalls | threads | events FIRST [COUNT] | "
-                         "memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | calls-to ADDRESS | "
-                         "branches ADDRESS SIZE [jumps]]\n");
+                         "Usage: ttd-inspect TRACE [manifest | images | network | modules | syscalls | threads | "
+                         "events FIRST [COUNT] | memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | "
+                         "calls-to ADDRESS | branches ADDRESS SIZE [jumps]]\n");
             return 1;
         }
         if (!is_trace_file(args[0]))
@@ -292,6 +368,10 @@ int main(const int argc, char** argv)
         else if (args[1] == "images" && args.size() == 2)
         {
             images(recorded);
+        }
+        else if (args[1] == "network" && args.size() == 2)
+        {
+            network(recorded);
         }
         else if (args[1] == "modules" && args.size() == 2)
         {

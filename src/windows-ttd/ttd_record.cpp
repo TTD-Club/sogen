@@ -1198,6 +1198,16 @@ namespace sogen::ttd
         write_checkpoint(step);
     }
 
+    void recorder::add_network_event(native_network_record event)
+    {
+        event.step = emu_.get_executed_instructions();
+        if (!network_events_.events.empty() && event.step < network_events_.events.back().step)
+        {
+            throw std::runtime_error("TTD network event position moved backwards");
+        }
+        network_events_.events.push_back(std::move(event));
+    }
+
     void recorder::finish()
     {
         if (finished_)
@@ -1295,6 +1305,8 @@ namespace sogen::ttd
         hive_files.clear();
         const auto network = encode_network_inputs(network_inputs_);
         network_inputs_ = {};
+        const auto network_events = encode_native_network_records(network_events_);
+        network_events_ = {};
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
             section_entry{
@@ -1317,6 +1329,9 @@ namespace sogen::ttd
             section_entry{.type = section_type::checkpoint_memory, .offset = append_to_file(memory_offsets), .size = memory_offsets.size()},
             section_entry{.type = section_type::registry_hives, .offset = append_to_file(hives), .size = hives.size()},
             section_entry{.type = section_type::network_inputs, .offset = append_to_file(network), .size = network.size()},
+            section_entry{.type = section_type::native_network_events,
+                          .offset = append_to_file(network_events),
+                          .size = network_events.size()},
             section_entry{
                 .type = section_type::page_checkpoints, .offset = append_to_file(page_checkpoints), .size = page_checkpoints.size()},
             section_entry{

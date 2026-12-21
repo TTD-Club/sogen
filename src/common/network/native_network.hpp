@@ -31,6 +31,9 @@ namespace sogen::network
     };
 
     native_dns_exchange build_native_dns_exchange(std::string_view hostname, std::span<const address> results);
+    // Returns the first uncompressed question name from a DNS query, or an empty string for malformed/non-query data.
+    std::string dns_query_hostname(std::span<const std::byte> payload);
+
 
 
     struct native_network_event
@@ -44,6 +47,7 @@ namespace sogen::network
         int error{};
         bool blocked{};
         std::span<const std::byte> payload{};
+        std::string hostname{};
     };
 
     class native_network_reporter

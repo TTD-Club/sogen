@@ -567,6 +567,14 @@ namespace sogen::ttd
                 }
                 native_replay_inputs_ = decode_native_replay_inputs(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::native_network_events)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                native_network_events_ = decode_native_network_records(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::modules || section.type == section_type::threads ||
                      section.type == section_type::exports || section.type == section_type::export_forwarders ||
                      section.type == section_type::module_machines)

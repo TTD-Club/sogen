@@ -94,6 +94,7 @@ namespace sogen::ttd
         recorder& operator=(const recorder&) = delete;
         void checkpoint();
         void finish();
+        void add_network_event(native_network_record event);
 
       private:
         static constexpr size_t events_per_chunk = 65536;
@@ -186,6 +187,7 @@ namespace sogen::ttd
         recordable_ui_backend* ui_{};
         std::vector<ui_input_entry> ui_inputs_{};
         network_inputs network_inputs_{};
+        native_network_records network_events_{};
 
         // Stops the tap logging into network_inputs_ before that goes away.
         struct network_recording

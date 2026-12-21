@@ -107,6 +107,9 @@ namespace sogen
         posix_socket_state& operator=(const posix_socket_state&) = delete;
     };
 
+    bool posix_socket_readable(const posix_socket_state& socket);
+    bool posix_socket_writable(const posix_socket_state& socket);
+
     struct posix_fd
     {
         fd_type type{fd_type::file};

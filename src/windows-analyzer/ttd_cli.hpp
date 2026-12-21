@@ -27,6 +27,7 @@ namespace sogen::ttd
         uint64_t seek{};
         uint64_t checkpoint_interval{500000};
         uint64_t max_instructions{};
+        std::string network{"offline"};
         std::filesystem::path dump_image{};
         std::optional<uint64_t> dump_address{};
         std::optional<uint64_t> dump_size{};

@@ -10,6 +10,7 @@
 
 #include <backend_selection.hpp>
 #include <macos_emulator.hpp>
+#include <macos_syscall_numbers.generated.hxx>
 #include <native_ttd_input_hooks.hpp>
 #include <native_ttd_recorder.hpp>
 #include <native_ttd_replay.hpp>
@@ -67,29 +68,53 @@ namespace sogen
             return static_cast<uint32_t>(static_cast<uint8_t>(permission));
         }
 
-        uint64_t input_fingerprint(x86_64_emulator& cpu, const uint64_t call)
+        uint64_t input_fingerprint(macos_emulator& emu, const uint64_t call)
         {
-            constexpr uint64_t offset = 1469598103934665603ULL;
-            constexpr uint64_t prime = 1099511628211ULL;
-            uint64_t hash = offset;
-            const std::array values{
-                call,
-                cpu.read_instruction_pointer(),
-                cpu.reg<uint64_t>(x86_register::rdi),
-                cpu.reg<uint64_t>(x86_register::rsi),
-                cpu.reg<uint64_t>(x86_register::rdx),
-                cpu.reg<uint64_t>(x86_register::r10),
-                cpu.reg<uint64_t>(x86_register::r8),
-                cpu.reg<uint64_t>(x86_register::r9),
-            };
-            for (const auto value : values)
+            auto& cpu = emu.emu();
+            ttd::native_input_hasher hash{cpu, call};
+            const auto number = call & 0xFFFFFFU;
+            const auto fd = static_cast<int>(cpu.reg<uint64_t>(x86_register::rdi));
+            const auto* descriptor = emu.fds.get(fd);
+            const auto socket_write = descriptor != nullptr && descriptor->type == fd_type::socket;
+            switch (number)
             {
-                for (size_t byte = 0; byte < sizeof(value); ++byte)
+            case MACOS_SYS_connect:
+            case MACOS_SYS_connect_nocancel:
+            case MACOS_SYS_bind:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                break;
+            case MACOS_SYS_sendto:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                if (cpu.reg<uint64_t>(x86_register::r8) != 0)
                 {
-                    hash = (hash ^ static_cast<uint8_t>(value >> (byte * 8U))) * prime;
+                    hash.add_memory(cpu.reg<uint64_t>(x86_register::r8), cpu.reg<uint64_t>(x86_register::r9));
                 }
+                break;
+            case MACOS_SYS_write:
+            case MACOS_SYS_write_nocancel:
+                if (socket_write)
+                {
+                    hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                }
+                break;
+            case MACOS_SYS_poll:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rdi),
+                                std::min<uint64_t>(cpu.reg<uint64_t>(x86_register::rsi), 1024) * 8);
+                break;
+            case MACOS_SYS_kevent:
+            case MACOS_SYS_kevent_qos:
+            case MACOS_SYS_kevent_id:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi),
+                                std::min<uint64_t>(cpu.reg<uint64_t>(x86_register::rdx), 1024) *
+                                    (number == MACOS_SYS_kevent ? 32 : 64));
+                break;
+            case MACOS_SYS_setsockopt:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::r10), cpu.reg<uint64_t>(x86_register::r8));
+                break;
+            default:
+                break;
             }
-            return hash;
+            return hash.value();
         }
 
         uint64_t fault_fingerprint(const uint64_t address, const size_t size)
@@ -156,6 +181,8 @@ namespace sogen
                               {"process_images", "native-v1"},
                               {"parent_process_id", std::to_string(emu.identity.parent_process_id)},
                               {"network", std::string(network::to_string(options.network_mode))},
+                              {"network_events", "native-network-v1"},
+                              {"input_fingerprint", "native-x64-v2"},
                               {"replay", "deterministic-v1"},
                               {"nondeterministic_inputs", "native-inputs-v1"},
                               {"checkpoint_state", "macos-complete-v1"}},
@@ -185,6 +212,19 @@ namespace sogen
             emu.network.on_event = [&emu, &recorder, network_reporter, network_pcap](const network::native_network_event& event) {
                 auto scoped_event = event;
                 scoped_event.socket_id ^= static_cast<uint64_t>(emu.identity.process_id) << 32U;
+                recorder.add_network_event({
+                    .process_id = emu.identity.process_id,
+                    .socket_id = scoped_event.socket_id,
+                    .action = scoped_event.action,
+                    .protocol = scoped_event.protocol,
+                    .local_address = scoped_event.local_address,
+                    .remote_address = scoped_event.remote_address,
+                    .hostname = scoped_event.hostname,
+                    .byte_count = scoped_event.byte_count,
+                    .error = scoped_event.error,
+                    .blocked = scoped_event.blocked,
+                    .payload = {scoped_event.payload.begin(), scoped_event.payload.end()},
+                });
                 if (network_reporter)
                 {
                     network_reporter->append(emu.identity.process_id, recorder.position(), scoped_event);
@@ -286,7 +326,7 @@ namespace sogen
             };
             emu.on_syscall = [&emu, &recorder](const uint64_t id, const std::string_view name) {
                 auto& cpu = emu.emu();
-                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(cpu, id));
+                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu, id));
                 recorder.enter_syscall(static_cast<uint32_t>(id), name,
                                        {cpu.reg<uint64_t>(x86_register::rdi), cpu.reg<uint64_t>(x86_register::rsi),
                                         cpu.reg<uint64_t>(x86_register::rdx), cpu.reg<uint64_t>(x86_register::r10)},
@@ -312,14 +352,15 @@ namespace sogen
                 {
                     throw std::runtime_error("macOS deferred syscall completed without a native replay input");
                 }
-                finish_input(*deferred_input);
+                finish_input(instruction_hook_continuation::finalized_instruction_pointer);
                 deferred_input.reset();
             };
             [[maybe_unused]] const auto timestamp_hooks =
                 ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
                     auto& cpu = emu.emu();
                     const auto call = static_cast<uint64_t>(rdtscp);
-                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call, input_fingerprint(cpu, call));
+                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call,
+                                         ttd::native_input_hasher{cpu, call}.value());
                     ttd::write_host_timestamp_counter(cpu, rdtscp);
                     recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
                                           save_replay_state(emu));
@@ -429,9 +470,10 @@ namespace sogen
             ttd::trace recorded(trace_path);
             if (recorded.manifest_value("platform") != std::optional<std::string_view>{"macos"} ||
                 recorded.manifest_value("architecture") != std::optional<std::string_view>{"x86_64"} ||
-                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"})
+                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"} ||
+                recorded.manifest_value("input_fingerprint") != std::optional<std::string_view>{"native-x64-v2"})
             {
-                throw std::runtime_error("TTD trace is not a deterministic macOS x86-64 recording");
+                throw std::runtime_error("TTD trace is not a deterministic macOS x86-64 native-x64-v2 recording");
             }
 
             const auto initial = recorded.checkpoint_for_step(recorded.start_position());
@@ -452,13 +494,13 @@ namespace sogen
                          }
                      }});
             emu.on_syscall = [&emu, &replayer](const uint64_t id, std::string_view) {
-                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu.emu(), id));
+                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu, id));
             };
             [[maybe_unused]] const auto timestamp_hooks =
                 ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
                     const auto call = static_cast<uint64_t>(rdtscp);
                     return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
-                                            input_fingerprint(emu.emu(), call));
+                                            ttd::native_input_hasher{emu.emu(), call}.value());
                 });
             emu.on_shared_memory_fault = [&replayer](const uint64_t address, const size_t size) {
                 replayer.consume(ttd::native_replay_input_kind::shared_memory_fault, 0, fault_fingerprint(address, size));

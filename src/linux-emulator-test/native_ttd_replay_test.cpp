@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <native_ttd_replay.hpp>
+#include <backend_selection.hpp>
+#include <linux_emulator.hpp>
+#include <native_ttd_input_hooks.hpp>
 
 #include <array>
 #include <cstddef>
@@ -60,6 +63,29 @@ namespace sogen::ttd::test
         };
 
         EXPECT_THROW(replay.consume(native_replay_input_kind::syscall, 9, 12), std::runtime_error);
+    }
+
+    TEST(NativeTtdReplayTest, NetworkInputHasherIncludesPointedToMemory)
+    {
+        auto backend = create_x86_64_emulator();
+        linux_emulator emu{std::move(backend), {}};
+        ASSERT_TRUE(emu.memory.allocate_memory(0x1000, 0x1000, memory_permission::read_write));
+        const std::array initial{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}};
+        emu.memory.write_memory(0x1100, initial.data(), initial.size());
+        emu.emu().reg(x86_register::rip, uint64_t{0x2000});
+        emu.emu().reg(x86_register::rsi, uint64_t{0x1100});
+        emu.emu().reg(x86_register::rdx, static_cast<uint64_t>(initial.size()));
+
+        native_input_hasher before{emu.emu(), 44};
+        before.add_memory(0x1100, initial.size());
+        const auto original = before.value();
+
+        const std::byte mutation{0x78};
+        emu.memory.write_memory(0x1101, &mutation, sizeof(mutation));
+        native_input_hasher after{emu.emu(), 44};
+        after.add_memory(0x1100, initial.size());
+
+        EXPECT_NE(original, after.value());
     }
 
     TEST(NativeTtdReplayTest, AcceptsTraceWithoutHostInputs)

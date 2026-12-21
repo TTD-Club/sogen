@@ -34,9 +34,7 @@ namespace sogen
 
         // Socket type flags (upper bits)
         constexpr int LINUX_SOCK_CLOEXEC = 02000000;
-#if !defined(_WIN32)
         constexpr int LINUX_SOCK_NONBLOCK = 04000;
-#endif
 
         // Shutdown how
         // constexpr int SHUT_RD = 0;
@@ -70,10 +68,20 @@ namespace sogen
             uint8_t sin_zero[8];
         };
 
+        struct linux_sockaddr_in6
+        {
+            uint16_t sin6_family{};
+            uint16_t sin6_port{};
+            uint32_t sin6_flowinfo{};
+            std::array<uint8_t, 16> sin6_addr{};
+            uint32_t sin6_scope_id{};
+        };
+
 #pragma pack(pop)
         // NOLINTEND(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
 
         static_assert(sizeof(linux_sockaddr_in) == 16);
+        static_assert(sizeof(linux_sockaddr_in6) == 28);
 
         uint16_t read_network_u16(const uint16_t value)
         {
@@ -107,12 +115,93 @@ namespace sogen
 
             return fd_entry->socket_state.get();
         }
+
+        std::optional<network::address> read_linux_address(const linux_syscall_context& c, const uint64_t pointer,
+                                                           const uint32_t length)
+        {
+            uint16_t family{};
+            if (pointer == 0 || length < sizeof(family))
+            {
+                return std::nullopt;
+            }
+            c.emu.read_memory(pointer, &family, sizeof(family));
+            if (family == LINUX_AF_INET && length >= sizeof(linux_sockaddr_in))
+            {
+                linux_sockaddr_in guest{};
+                c.emu.read_memory(pointer, &guest, sizeof(guest));
+                sockaddr_in host{};
+                host.sin_family = AF_INET;
+                host.sin_port = guest.sin_port;
+                host.sin_addr.s_addr = guest.sin_addr;
+                return network::address{host};
+            }
+            if (family == LINUX_AF_INET6 && length >= sizeof(linux_sockaddr_in6))
+            {
+                linux_sockaddr_in6 guest{};
+                c.emu.read_memory(pointer, &guest, sizeof(guest));
+                sockaddr_in6 host{};
+                host.sin6_family = AF_INET6;
+                host.sin6_port = guest.sin6_port;
+                host.sin6_flowinfo = guest.sin6_flowinfo;
+                std::memcpy(&host.sin6_addr, guest.sin6_addr.data(), guest.sin6_addr.size());
+                host.sin6_scope_id = guest.sin6_scope_id;
+                return network::address{host};
+            }
+            return std::nullopt;
+        }
+
+        void write_linux_address(const linux_syscall_context& c, const network::address& host,
+                                 const uint64_t pointer, const uint64_t length_pointer)
+        {
+            if (pointer == 0 || length_pointer == 0)
+            {
+                return;
+            }
+            uint32_t capacity{};
+            c.emu.read_memory(length_pointer, &capacity, sizeof(capacity));
+            std::array<std::byte, sizeof(linux_sockaddr_in6)> encoded{};
+            size_t actual{};
+            if (host.is_ipv4())
+            {
+                linux_sockaddr_in guest{};
+                guest.sin_family = LINUX_AF_INET;
+                guest.sin_port = host.get_in_addr().sin_port;
+                guest.sin_addr = host.get_in_addr().sin_addr.s_addr;
+                actual = sizeof(guest);
+                std::memcpy(encoded.data(), &guest, actual);
+            }
+            else if (host.is_ipv6())
+            {
+                linux_sockaddr_in6 guest{};
+                guest.sin6_family = LINUX_AF_INET6;
+                guest.sin6_port = host.get_in6_addr().sin6_port;
+                guest.sin6_flowinfo = host.get_in6_addr().sin6_flowinfo;
+                std::memcpy(guest.sin6_addr.data(), &host.get_in6_addr().sin6_addr, guest.sin6_addr.size());
+                guest.sin6_scope_id = host.get_in6_addr().sin6_scope_id;
+                actual = sizeof(guest);
+                std::memcpy(encoded.data(), &guest, actual);
+            }
+            const auto copied = std::min<size_t>(capacity, actual);
+            c.emu.write_memory(pointer, encoded.data(), copied);
+            const auto actual32 = static_cast<uint32_t>(actual);
+            c.emu.write_memory(length_pointer, &actual32, sizeof(actual32));
+        }
     }
 
     int64_t map_socket_errno_to_linux(const int host_errno)
     {
         switch (host_errno)
         {
+        case EACCES:
+            return LINUX_EACCES;
+        case EADDRINUSE:
+            return LINUX_EADDRINUSE;
+        case EADDRNOTAVAIL:
+            return LINUX_EADDRNOTAVAIL;
+        case EAFNOSUPPORT:
+            return LINUX_EAFNOSUPPORT;
+        case EPROTONOSUPPORT:
+            return LINUX_EPROTONOSUPPORT;
         case EAGAIN:
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
         case EWOULDBLOCK:
@@ -360,8 +449,13 @@ namespace sogen
             return;
         }
 
-        // Validate type
-        if (type != LINUX_SOCK_STREAM && type != LINUX_SOCK_DGRAM && type != LINUX_SOCK_RAW)
+        // Raw host sockets would escape the configured TCP/UDP egress policy and normally require host privilege.
+        if (type == LINUX_SOCK_RAW)
+        {
+            write_linux_syscall_result(c, -LINUX_EPROTONOSUPPORT);
+            return;
+        }
+        if (type != LINUX_SOCK_STREAM && type != LINUX_SOCK_DGRAM)
         {
             write_linux_syscall_result(c, -LINUX_EINVAL);
             return;
@@ -388,65 +482,55 @@ namespace sogen
     void sys_connect(const linux_syscall_context& c)
     {
         const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-        const auto addr_ptr = get_linux_syscall_argument(c.emu, 1);
-        const auto addrlen = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2));
-
         auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
-        {
-            write_linux_syscall_result(c, -LINUX_EBADF);
-            return;
-        }
         auto* state = socket_state_for_fd(fd_entry);
-        if (!state)
+        if (!fd_entry || !state)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-        if (state->domain != LINUX_AF_INET || addrlen < sizeof(linux_sockaddr_in))
+        const auto intended = read_linux_address(c, get_linux_syscall_argument(c.emu, 1),
+                                                 static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
+        if (!intended || intended->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
         {
             write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
             return;
         }
-
-        linux_sockaddr_in guest{};
-        c.emu.read_memory(addr_ptr, &guest, sizeof(guest));
-        if (guest.sin_family != LINUX_AF_INET)
+        auto remote = *intended;
+        if (remote.is_ipv4() && (read_network_u32(remote.get_in_addr().sin_addr.s_addr) >> 24U) == 127)
         {
-            write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
-            return;
-        }
-
-        sockaddr_in target{};
-        target.sin_family = AF_INET;
-        target.sin_port = guest.sin_port;
-        target.sin_addr.s_addr = guest.sin_addr;
-        const auto guest_addr = read_network_u32(guest.sin_addr);
-        if ((guest_addr >> 24U) == 127)
-        {
-            const auto mapped_port = c.emu_ref.port_mapper.get_host_port(read_network_u16(guest.sin_port));
+            const auto mapped_port = c.emu_ref.port_mapper.get_host_port(read_network_u16(remote.get_in_addr().sin_port));
             if (mapped_port == 0)
             {
                 write_linux_syscall_result(c, -LINUX_ECONNREFUSED);
                 return;
             }
-            target.sin_port = htons(mapped_port);
-            target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            remote.get_in_addr().sin_port = htons(mapped_port);
+            remote.get_in_addr().sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         }
-
-        const network::address remote{target};
+        else if (remote.is_ipv6() && IN6_IS_ADDR_LOOPBACK(&remote.get_in6_addr().sin6_addr))
+        {
+            const auto mapped_port = c.emu_ref.port_mapper.get_host_port(ntohs(remote.get_in6_addr().sin6_port));
+            if (mapped_port == 0)
+            {
+                write_linux_syscall_result(c, -LINUX_ECONNREFUSED);
+                return;
+            }
+            remote.get_in6_addr().sin6_port = htons(mapped_port);
+        }
         errno = 0;
-        const auto result = c.emu_ref.network.connect(*state, remote);
-        if (result != 0)
+        if (c.emu_ref.network.connect(*state, remote, &*intended) != 0)
         {
             state->so_error = errno;
             write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
             return;
         }
-
         state->connected = true;
-        state->peer_port = guest.sin_port;
-        state->peer_addr = guest.sin_addr;
+        if (intended->is_ipv4())
+        {
+            state->peer_port = intended->get_in_addr().sin_port;
+            state->peer_addr = intended->get_in_addr().sin_addr.s_addr;
+        }
         apply_host_socket_flags(*state, *fd_entry);
         write_linux_syscall_result(c, 0);
     }
@@ -454,31 +538,63 @@ namespace sogen
     void sys_accept(const linux_syscall_context& c)
     {
         const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-
         auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
+        auto* state = socket_state_for_fd(fd_entry);
+        if (!fd_entry || !state)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-
-        // No actual network — return EAGAIN (non-blocking) or block forever
-        // Return EAGAIN so we don't deadlock
-        write_linux_syscall_result(c, -LINUX_EAGAIN);
+        auto accepted = std::make_shared<posix_socket_state>();
+        network::address remote{};
+        errno = 0;
+        if (c.emu_ref.network.accept(*state, *accepted, remote) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
+        posix_fd descriptor{};
+        descriptor.type = fd_type::socket;
+        descriptor.socket_state = std::move(accepted);
+        const auto result = c.proc.fds.allocate(std::move(descriptor));
+        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1),
+                            get_linux_syscall_argument(c.emu, 2));
+        write_linux_syscall_result(c, result);
     }
 
     void sys_accept4(const linux_syscall_context& c)
     {
-        const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-
-        auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
+        const auto flags = static_cast<int>(get_linux_syscall_argument(c.emu, 3));
+        if ((flags & ~(LINUX_SOCK_CLOEXEC | LINUX_SOCK_NONBLOCK)) != 0)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, -LINUX_EINVAL);
             return;
         }
-
-        write_linux_syscall_result(c, -LINUX_EAGAIN);
+        const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
+        auto* fd_entry = c.proc.fds.get(sockfd);
+        auto* state = socket_state_for_fd(fd_entry);
+        if (!fd_entry || !state)
+        {
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
+            return;
+        }
+        auto accepted = std::make_shared<posix_socket_state>();
+        network::address remote{};
+        errno = 0;
+        if (c.emu_ref.network.accept(*state, *accepted, remote) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
+        posix_fd descriptor{};
+        descriptor.type = fd_type::socket;
+        descriptor.flags = flags & LINUX_SOCK_NONBLOCK;
+        descriptor.socket_state = std::move(accepted);
+        const auto result = c.proc.fds.allocate(std::move(descriptor), (flags & LINUX_SOCK_CLOEXEC) != 0);
+        apply_host_socket_flags(*c.proc.fds.get(result)->socket_state, *c.proc.fds.get(result));
+        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1),
+                            get_linux_syscall_argument(c.emu, 2));
+        write_linux_syscall_result(c, result);
     }
 
     void sys_sendto(const linux_syscall_context& c)
@@ -502,33 +618,29 @@ namespace sogen
             write_linux_syscall_result(c, linux_socket_send_guest_buffer(c, sockfd, buf_addr, len, flags));
             return;
         }
-        if (state->domain != LINUX_AF_INET || addrlen < sizeof(linux_sockaddr_in))
+        const auto remote = read_linux_address(c, addr_ptr, addrlen);
+        if (!remote || remote->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
         {
             write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
             return;
         }
-
-        linux_sockaddr_in guest{};
-        c.emu.read_memory(addr_ptr, &guest, sizeof(guest));
-        sockaddr_in target{};
-        target.sin_family = AF_INET;
-        target.sin_port = guest.sin_port;
-        target.sin_addr.s_addr = guest.sin_addr;
-        const network::address remote{target};
         std::vector<std::byte> buffer(len);
         if (len != 0)
         {
             c.emu.read_memory(buf_addr, buffer.data(), len);
         }
         errno = 0;
-        const auto written = c.emu_ref.network.send_to(*state, remote, buffer, host_send_flags(flags));
+        const auto written = c.emu_ref.network.send_to(*state, *remote, buffer, host_send_flags(flags));
         if (written < 0)
         {
             write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
             return;
         }
-        state->peer_port = guest.sin_port;
-        state->peer_addr = guest.sin_addr;
+        if (remote->is_ipv4())
+        {
+            state->peer_port = remote->get_in_addr().sin_port;
+            state->peer_addr = remote->get_in_addr().sin_addr.s_addr;
+        }
         write_linux_syscall_result(c, written);
     }
 
@@ -561,16 +673,7 @@ namespace sogen
         {
             c.emu.write_memory(buf_addr, buffer.data(), static_cast<size_t>(received));
         }
-        if (addr_ptr != 0 && addrlen_ptr != 0 && source.is_ipv4())
-        {
-            linux_sockaddr_in guest{};
-            guest.sin_family = LINUX_AF_INET;
-            guest.sin_port = state->peer_port != 0 ? state->peer_port : source.get_in_addr().sin_port;
-            guest.sin_addr = state->peer_port != 0 ? state->peer_addr : source.get_in_addr().sin_addr.s_addr;
-            c.emu.write_memory(addr_ptr, &guest, sizeof(guest));
-            const uint32_t address_length = sizeof(guest);
-            c.emu.write_memory(addrlen_ptr, &address_length, sizeof(address_length));
-        }
+        write_linux_address(c, source, addr_ptr, addrlen_ptr);
         write_linux_syscall_result(c, received);
     }
 
@@ -623,27 +726,17 @@ namespace sogen
         int64_t result{};
         if (name_address != 0)
         {
-            if (name_length < sizeof(linux_sockaddr_in))
-            {
-                write_linux_syscall_result(c, -LINUX_EINVAL);
-                return;
-            }
-            linux_sockaddr_in guest{};
-            c.emu.read_memory(name_address, &guest, sizeof(guest));
-            if (guest.sin_family != LINUX_AF_INET)
+            const auto remote = read_linux_address(c, name_address, name_length);
+            if (!remote || remote->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
             {
                 write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
                 return;
             }
-            sockaddr_in host{};
-            host.sin_family = AF_INET;
-            host.sin_port = guest.sin_port;
-            host.sin_addr.s_addr = guest.sin_addr;
-            result = c.emu_ref.network.send_to(*state, network::address{host}, payload, host_send_flags(flags));
-            if (result >= 0)
+            result = c.emu_ref.network.send_to(*state, *remote, payload, host_send_flags(flags));
+            if (result >= 0 && remote->is_ipv4())
             {
-                state->peer_port = guest.sin_port;
-                state->peer_addr = guest.sin_addr;
+                state->peer_port = remote->get_in_addr().sin_port;
+                state->peer_addr = remote->get_in_addr().sin_addr.s_addr;
             }
         }
         else
@@ -717,16 +810,7 @@ namespace sogen
             c.emu.write_memory(address, payload.data() + copied, chunk);
             copied += chunk;
         }
-        if (name_address != 0 && name_length >= sizeof(linux_sockaddr_in) && source.is_ipv4())
-        {
-            linux_sockaddr_in guest{};
-            guest.sin_family = LINUX_AF_INET;
-            guest.sin_port = state->peer_port != 0 ? state->peer_port : source.get_in_addr().sin_port;
-            guest.sin_addr = state->peer_port != 0 ? state->peer_addr : source.get_in_addr().sin_addr.s_addr;
-            c.emu.write_memory(name_address, &guest, sizeof(guest));
-            name_length = sizeof(guest);
-            c.emu.write_memory(msg_addr + 8, &name_length, sizeof(name_length));
-        }
+        write_linux_address(c, source, name_address, msg_addr + 8);
         uint32_t msg_flags{};
         c.emu.write_memory(msg_addr + 48, &msg_flags, sizeof(msg_flags));
         write_linux_syscall_result(c, result);
@@ -735,79 +819,76 @@ namespace sogen
     void sys_shutdown(const linux_syscall_context& c)
     {
         const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-
         auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
+        auto* state = socket_state_for_fd(fd_entry);
+        const auto how = static_cast<int>(get_linux_syscall_argument(c.emu, 1));
+        if (!fd_entry || !state)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-
-        auto* state = socket_state_for_fd(fd_entry);
-        if (state)
+        if (how < 0 || how > 2)
         {
-            c.emu_ref.network.close(*state);
-            state->connected = false;
-            state->peer_port = 0;
-            state->peer_addr = 0;
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
         }
-
+        errno = 0;
+        if (c.emu_ref.network.shutdown(*state, how) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
         write_linux_syscall_result(c, 0);
     }
 
     void sys_bind(const linux_syscall_context& c)
     {
         const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-        const auto addr_ptr = get_linux_syscall_argument(c.emu, 1);
-        const auto addrlen = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2));
-
         auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
-        {
-            write_linux_syscall_result(c, -LINUX_EBADF);
-            return;
-        }
-
         auto* state = socket_state_for_fd(fd_entry);
-        if (!state)
+        if (!fd_entry || !state)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-
-        // Read the address family
-        uint16_t family{};
-        c.emu.read_memory(addr_ptr, &family, sizeof(family));
-
-        if (family == LINUX_AF_INET && addrlen >= sizeof(linux_sockaddr_in))
+        const auto local = read_linux_address(c, get_linux_syscall_argument(c.emu, 1),
+                                              static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
+        if (!local || local->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
         {
-            linux_sockaddr_in sin{};
-            c.emu.read_memory(addr_ptr, &sin, sizeof(sin));
-            state->bound_port = sin.sin_port;
-            state->bound_addr = sin.sin_addr;
+            write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
+            return;
         }
-
-        // Pretend bind succeeded
+        errno = 0;
+        if (c.emu_ref.network.bind(*state, *local) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
+        if (local->is_ipv4())
+        {
+            state->bound_port = local->get_in_addr().sin_port;
+            state->bound_addr = local->get_in_addr().sin_addr.s_addr;
+        }
         write_linux_syscall_result(c, 0);
     }
 
     void sys_listen(const linux_syscall_context& c)
     {
         const auto sockfd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
-        // backlog is arg 1
-
         auto* fd_entry = c.proc.fds.get(sockfd);
-        if (!fd_entry || fd_entry->type != fd_type::socket)
+        auto* state = socket_state_for_fd(fd_entry);
+        if (!fd_entry || !state)
         {
-            write_linux_syscall_result(c, -LINUX_EBADF);
+            write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-
-        if (auto* state = socket_state_for_fd(fd_entry))
+        errno = 0;
+        if (c.emu_ref.network.listen(*state, static_cast<int>(get_linux_syscall_argument(c.emu, 1))) != 0)
         {
-            state->listening = true;
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
         }
-
+        state->listening = true;
         write_linux_syscall_result(c, 0);
     }
 
@@ -833,37 +914,58 @@ namespace sogen
             return;
         }
 
-        int val = 0;
-        if (optval_addr && optlen >= sizeof(int))
+        if (level != LINUX_SOL_SOCKET || !optval_addr || optlen < sizeof(int))
         {
-            c.emu.read_memory(optval_addr, &val, sizeof(val));
+            write_linux_syscall_result(c, level == LINUX_SOL_SOCKET ? -LINUX_EINVAL : -LINUX_ENOPROTOOPT);
+            return;
         }
-
-        if (level == LINUX_SOL_SOCKET)
+        int val{};
+        c.emu.read_memory(optval_addr, &val, sizeof(val));
+        int host_option{-1};
+        switch (optname)
         {
-            switch (optname)
-            {
-            case LINUX_SO_REUSEADDR:
-                state->so_reuseaddr = val;
-                break;
-            case LINUX_SO_REUSEPORT:
-                state->so_reuseport = val;
-                break;
-            case LINUX_SO_KEEPALIVE:
-                state->so_keepalive = val;
-                break;
-            case LINUX_SO_SNDBUF:
-                state->so_sndbuf = val;
-                break;
-            case LINUX_SO_RCVBUF:
-                state->so_rcvbuf = val;
-                break;
-            default:
-                break;
-            }
+        case LINUX_SO_REUSEADDR:
+            state->so_reuseaddr = val;
+#if !defined(_WIN32)
+            host_option = SO_REUSEADDR;
+#endif
+            break;
+        case LINUX_SO_REUSEPORT:
+            state->so_reuseport = val;
+#if !defined(_WIN32) && defined(SO_REUSEPORT)
+            host_option = SO_REUSEPORT;
+#endif
+            break;
+        case LINUX_SO_KEEPALIVE:
+            state->so_keepalive = val;
+#if !defined(_WIN32)
+            host_option = SO_KEEPALIVE;
+#endif
+            break;
+        case LINUX_SO_SNDBUF:
+            state->so_sndbuf = val;
+#if !defined(_WIN32)
+            host_option = SO_SNDBUF;
+#endif
+            break;
+        case LINUX_SO_RCVBUF:
+            state->so_rcvbuf = val;
+#if !defined(_WIN32)
+            host_option = SO_RCVBUF;
+#endif
+            break;
+        default:
+            write_linux_syscall_result(c, -LINUX_ENOPROTOOPT);
+            return;
         }
-
-        // Pretend all setsockopt calls succeed
+#if !defined(_WIN32)
+        if (state->host_socket >= 0 && host_option >= 0 &&
+            ::setsockopt(state->host_socket, SOL_SOCKET, host_option, &val, sizeof(val)) != 0)
+        {
+            write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
+            return;
+        }
+#endif
         write_linux_syscall_result(c, 0);
     }
 
@@ -889,50 +991,50 @@ namespace sogen
             return;
         }
 
-        int val = 0;
-
-        if (level == LINUX_SOL_SOCKET)
+        if (level != LINUX_SOL_SOCKET || optval_addr == 0 || optlen_addr == 0)
         {
-            switch (optname)
-            {
-            case LINUX_SO_REUSEADDR:
-                val = state->so_reuseaddr;
-                break;
-            case LINUX_SO_REUSEPORT:
-                val = state->so_reuseport;
-                break;
-            case LINUX_SO_KEEPALIVE:
-                val = state->so_keepalive;
-                break;
-            case LINUX_SO_SNDBUF:
-                val = state->so_sndbuf;
-                break;
-            case LINUX_SO_RCVBUF:
-                val = state->so_rcvbuf;
-                break;
-            case LINUX_SO_TYPE:
-                val = state->type;
-                break;
-            case LINUX_SO_ERROR:
-                val = state->so_error;
-                state->so_error = 0; // Clear after reading
-                break;
-            default:
-                val = 0;
-                break;
-            }
+            write_linux_syscall_result(c, level == LINUX_SOL_SOCKET ? -LINUX_EFAULT : -LINUX_ENOPROTOOPT);
+            return;
         }
-
-        if (optval_addr)
+        int val{};
+        switch (optname)
         {
-            c.emu.write_memory(optval_addr, &val, sizeof(val));
+        case LINUX_SO_REUSEADDR:
+            val = state->so_reuseaddr;
+            break;
+        case LINUX_SO_REUSEPORT:
+            val = state->so_reuseport;
+            break;
+        case LINUX_SO_KEEPALIVE:
+            val = state->so_keepalive;
+            break;
+        case LINUX_SO_SNDBUF:
+            val = state->so_sndbuf;
+            break;
+        case LINUX_SO_RCVBUF:
+            val = state->so_rcvbuf;
+            break;
+        case LINUX_SO_TYPE:
+            val = state->type;
+            break;
+        case LINUX_SO_ERROR:
+            val = state->so_error;
+            state->so_error = 0;
+            break;
+        default:
+            write_linux_syscall_result(c, -LINUX_ENOPROTOOPT);
+            return;
         }
-        if (optlen_addr)
+        uint32_t capacity{};
+        c.emu.read_memory(optlen_addr, &capacity, sizeof(capacity));
+        if (capacity < sizeof(val))
         {
-            uint32_t len = sizeof(int);
-            c.emu.write_memory(optlen_addr, &len, sizeof(len));
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
         }
-
+        c.emu.write_memory(optval_addr, &val, sizeof(val));
+        const uint32_t len = sizeof(val);
+        c.emu.write_memory(optlen_addr, &len, sizeof(len));
         write_linux_syscall_result(c, 0);
     }
 
@@ -1011,27 +1113,27 @@ namespace sogen
             return;
         }
 
-        if (state->domain == LINUX_AF_INET)
+        auto local = c.emu_ref.network.local_endpoint(*state);
+        if (!local && state->domain == LINUX_AF_INET)
         {
-            linux_sockaddr_in sin{};
-            sin.sin_family = LINUX_AF_INET;
-            sin.sin_port = state->bound_port;
-            sin.sin_addr = state->bound_addr;
-
-            c.emu.write_memory(addr_ptr, &sin, sizeof(sin));
-
-            uint32_t len = sizeof(linux_sockaddr_in);
-            c.emu.write_memory(addrlen_ptr, &len, sizeof(len));
+            sockaddr_in fallback{};
+            fallback.sin_family = AF_INET;
+            fallback.sin_port = state->bound_port;
+            fallback.sin_addr.s_addr = state->bound_addr;
+            local = network::address{fallback};
         }
-        else
+        else if (!local && state->domain == LINUX_AF_INET6)
         {
-            // Return a minimal sockaddr with just the family
-            auto family = static_cast<uint16_t>(state->domain);
-            c.emu.write_memory(addr_ptr, &family, sizeof(family));
-
-            uint32_t len = sizeof(uint16_t);
-            c.emu.write_memory(addrlen_ptr, &len, sizeof(len));
+            sockaddr_in6 fallback{};
+            fallback.sin6_family = AF_INET6;
+            local = network::address{fallback};
         }
+        if (!local)
+        {
+            write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
+            return;
+        }
+        write_linux_address(c, *local, addr_ptr, addrlen_ptr);
 
         write_linux_syscall_result(c, 0);
     }
@@ -1057,26 +1159,21 @@ namespace sogen
         const auto addr_ptr = get_linux_syscall_argument(c.emu, 1);
         const auto addrlen_ptr = get_linux_syscall_argument(c.emu, 2);
 
-        if (state->domain == LINUX_AF_INET)
+        auto peer = c.emu_ref.network.peer_endpoint(*state);
+        if (!peer && state->domain == LINUX_AF_INET)
         {
-            linux_sockaddr_in sin{};
-            sin.sin_family = LINUX_AF_INET;
-            sin.sin_port = state->peer_port;
-            sin.sin_addr = state->peer_addr;
-
-            c.emu.write_memory(addr_ptr, &sin, sizeof(sin));
-
-            uint32_t len = sizeof(linux_sockaddr_in);
-            c.emu.write_memory(addrlen_ptr, &len, sizeof(len));
+            sockaddr_in fallback{};
+            fallback.sin_family = AF_INET;
+            fallback.sin_port = state->peer_port;
+            fallback.sin_addr.s_addr = state->peer_addr;
+            peer = network::address{fallback};
         }
-        else
+        if (!peer)
         {
-            auto family = static_cast<uint16_t>(state->domain);
-            c.emu.write_memory(addr_ptr, &family, sizeof(family));
-
-            uint32_t len = sizeof(uint16_t);
-            c.emu.write_memory(addrlen_ptr, &len, sizeof(len));
+            write_linux_syscall_result(c, -LINUX_ENOTCONN);
+            return;
         }
+        write_linux_address(c, *peer, addr_ptr, addrlen_ptr);
 
         write_linux_syscall_result(c, 0);
     }

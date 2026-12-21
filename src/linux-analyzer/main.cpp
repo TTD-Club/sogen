@@ -13,6 +13,7 @@
 #include <backend_selection.hpp>
 #include <gdb_stub.hpp>
 #include <linux_emulator.hpp>
+#include <linux_syscall_numbers.hpp>
 #include <linux_x64_gdb_stub_handler.hpp>
 #include <native_memory_artifact.hpp>
 #include <native_ttd_input_hooks.hpp>
@@ -60,6 +61,7 @@ namespace sogen
             uint32_t uid{1000};
             uint32_t gid{1000};
             network::native_network_mode network_mode{network::native_network_mode::offline};
+            std::vector<std::pair<uint16_t, uint16_t>> port_mappings{};
             std::optional<network::address> dns_proxy{};
             std::filesystem::path network_report{};
             std::filesystem::path network_pcap{};
@@ -79,29 +81,104 @@ namespace sogen
             return static_cast<uint32_t>(static_cast<uint8_t>(permission));
         }
 
-        uint64_t input_fingerprint(x86_64_emulator& cpu, const uint64_t call)
+        uint64_t input_fingerprint(linux_emulator& emu, const uint64_t call)
         {
-            constexpr uint64_t offset = 1469598103934665603ULL;
-            constexpr uint64_t prime = 1099511628211ULL;
-            uint64_t hash = offset;
-            const std::array values{
-                call,
-                cpu.read_instruction_pointer(),
-                cpu.reg<uint64_t>(x86_register::rdi),
-                cpu.reg<uint64_t>(x86_register::rsi),
-                cpu.reg<uint64_t>(x86_register::rdx),
-                cpu.reg<uint64_t>(x86_register::r10),
-                cpu.reg<uint64_t>(x86_register::r8),
-                cpu.reg<uint64_t>(x86_register::r9),
-            };
-            for (const auto value : values)
-            {
-                for (size_t byte = 0; byte < sizeof(value); ++byte)
+            using namespace linux_syscalls;
+            auto& cpu = emu.emu();
+            ttd::native_input_hasher hash{cpu, call};
+            const auto fd = static_cast<int>(cpu.reg<uint64_t>(x86_register::rdi));
+            const auto* descriptor = emu.process.fds.get(fd);
+            const auto socket_write = descriptor != nullptr && descriptor->type == fd_type::socket;
+            const auto add_iovecs = [&hash, &cpu](const uint64_t address, const uint64_t count) {
+                const auto bounded = std::min<uint64_t>(count, 1024);
+                hash.add_memory(address, bounded * 16);
+                for (uint64_t index = 0; index < bounded; ++index)
                 {
-                    hash = (hash ^ static_cast<uint8_t>(value >> (byte * 8U))) * prime;
+                    uint64_t base{};
+                    uint64_t size{};
+                    if (!cpu.try_read_memory(address + index * 16, &base, sizeof(base)) ||
+                        !cpu.try_read_memory(address + index * 16 + 8, &size, sizeof(size)))
+                    {
+                        break;
+                    }
+                    hash.add_memory(base, size);
                 }
+            };
+
+            switch (call)
+            {
+            case LINUX_SYS_connect:
+            case LINUX_SYS_bind:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                break;
+            case LINUX_SYS_sendto:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                if (cpu.reg<uint64_t>(x86_register::r8) != 0)
+                {
+                    hash.add_memory(cpu.reg<uint64_t>(x86_register::r8), cpu.reg<uint64_t>(x86_register::r9));
+                }
+                break;
+            case LINUX_SYS_write:
+                if (socket_write)
+                {
+                    hash.add_memory(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                }
+                break;
+            case LINUX_SYS_writev:
+                if (socket_write)
+                {
+                    add_iovecs(cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx));
+                }
+                break;
+            case LINUX_SYS_sendmsg: {
+                const auto message = cpu.reg<uint64_t>(x86_register::rsi);
+                hash.add_memory(message, 56);
+                uint64_t name{};
+                uint32_t name_size{};
+                uint64_t iovecs{};
+                uint64_t iovec_count{};
+                if (cpu.try_read_memory(message, &name, sizeof(name)) &&
+                    cpu.try_read_memory(message + 8, &name_size, sizeof(name_size)) &&
+                    cpu.try_read_memory(message + 16, &iovecs, sizeof(iovecs)) &&
+                    cpu.try_read_memory(message + 24, &iovec_count, sizeof(iovec_count)))
+                {
+                    if (name != 0)
+                    {
+                        hash.add_memory(name, name_size);
+                    }
+                    add_iovecs(iovecs, iovec_count);
+                }
+                break;
             }
-            return hash;
+            case LINUX_SYS_poll:
+            case LINUX_SYS_ppoll:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rdi),
+                                std::min<uint64_t>(cpu.reg<uint64_t>(x86_register::rsi), 1024) * 8);
+                break;
+            case LINUX_SYS_select:
+            case LINUX_SYS_pselect6:
+                for (const auto address : {cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx),
+                                           cpu.reg<uint64_t>(x86_register::r10)})
+                {
+                    if (address != 0)
+                    {
+                        hash.add_memory(address, 128);
+                    }
+                }
+                break;
+            case LINUX_SYS_epoll_ctl:
+                if (cpu.reg<uint64_t>(x86_register::r10) != 0)
+                {
+                    hash.add_memory(cpu.reg<uint64_t>(x86_register::r10), 12);
+                }
+                break;
+            case LINUX_SYS_setsockopt:
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::r10), cpu.reg<uint64_t>(x86_register::r8));
+                break;
+            default:
+                break;
+            }
+            return hash.value();
         }
 
         std::vector<std::byte> save_replay_state(const linux_emulator& emu)
@@ -173,6 +250,8 @@ namespace sogen
                               {"user_id", std::to_string(emu.process.uid)},
                               {"group_id", std::to_string(emu.process.gid)},
                               {"network", std::string(network::to_string(options.network_mode))},
+                              {"network_events", "native-network-v1"},
+                              {"input_fingerprint", "native-x64-v2"},
                               {"replay", "deterministic-v1"},
                               {"nondeterministic_inputs", "native-inputs-v1"},
                               {"checkpoint_state", "linux-complete-v1"}},
@@ -202,6 +281,19 @@ namespace sogen
             emu.network.on_event = [&emu, &recorder, network_reporter, network_pcap](const network::native_network_event& event) {
                 auto scoped_event = event;
                 scoped_event.socket_id ^= static_cast<uint64_t>(emu.process.pid) << 32U;
+                recorder.add_network_event({
+                    .process_id = emu.process.pid,
+                    .socket_id = scoped_event.socket_id,
+                    .action = scoped_event.action,
+                    .protocol = scoped_event.protocol,
+                    .local_address = scoped_event.local_address,
+                    .remote_address = scoped_event.remote_address,
+                    .hostname = scoped_event.hostname,
+                    .byte_count = scoped_event.byte_count,
+                    .error = scoped_event.error,
+                    .blocked = scoped_event.blocked,
+                    .payload = {scoped_event.payload.begin(), scoped_event.payload.end()},
+                });
                 if (network_reporter)
                 {
                     network_reporter->append(emu.process.pid, recorder.position(), scoped_event);
@@ -294,7 +386,7 @@ namespace sogen
             };
             emu.on_syscall = [&emu, &recorder](const uint64_t id, const std::string_view name) {
                 auto& cpu = emu.emu();
-                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(cpu, id));
+                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu, id));
                 recorder.enter_syscall(static_cast<uint32_t>(id), name,
                                        {cpu.reg<uint64_t>(x86_register::rdi), cpu.reg<uint64_t>(x86_register::rsi),
                                         cpu.reg<uint64_t>(x86_register::rdx), cpu.reg<uint64_t>(x86_register::r10)},
@@ -320,14 +412,15 @@ namespace sogen
                 {
                     throw std::runtime_error("Linux deferred syscall completed without a native replay input");
                 }
-                finish_input(*deferred_input);
+                finish_input(instruction_hook_continuation::finalized_instruction_pointer);
                 deferred_input.reset();
             };
             [[maybe_unused]] const auto timestamp_hooks =
                 ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
                     auto& cpu = emu.emu();
                     const auto call = static_cast<uint64_t>(rdtscp);
-                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call, input_fingerprint(cpu, call));
+                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call,
+                                         ttd::native_input_hasher{cpu, call}.value());
                     ttd::write_host_timestamp_counter(cpu, rdtscp);
                     recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
                                           save_replay_state(emu));
@@ -420,9 +513,10 @@ namespace sogen
             ttd::trace recorded(trace_path);
             if (recorded.manifest_value("platform") != std::optional<std::string_view>{"linux"} ||
                 recorded.manifest_value("architecture") != std::optional<std::string_view>{"x86_64"} ||
-                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"})
+                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"} ||
+                recorded.manifest_value("input_fingerprint") != std::optional<std::string_view>{"native-x64-v2"})
             {
-                throw std::runtime_error("TTD trace is not a deterministic Linux x86-64 recording");
+                throw std::runtime_error("TTD trace is not a deterministic Linux x86-64 native-x64-v2 recording");
             }
 
             const auto initial = recorded.checkpoint_for_step(recorded.start_position());
@@ -443,13 +537,13 @@ namespace sogen
                          }
                      }});
             emu.on_syscall = [&emu, &replayer](const uint64_t id, std::string_view) {
-                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu.emu(), id));
+                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu, id));
             };
             [[maybe_unused]] const auto timestamp_hooks =
                 ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
                     const auto call = static_cast<uint64_t>(rdtscp);
                     return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
-                                            input_fingerprint(emu.emu(), call));
+                                            ttd::native_input_hasher{emu.emu(), call}.value());
                 });
             emu.on_fork = [](linux_emulator&) { throw std::runtime_error("Linux TTD replay executed an unrecorded fork"); };
 
@@ -519,6 +613,9 @@ namespace sogen
         std::string dns_proxy{};
         app.add_option("--network", network_mode, "Guest network access: offline, egress-only, or live")
             ->check(CLI::IsMember({"offline", "egress", "live"}));
+        app.add_option("--port-map", opts.port_mappings, "Map a guest loopback TCP port to a host port")
+            ->type_name("GUEST HOST")
+            ->allow_extra_args(false);
         app.add_option("--dns-proxy", dns_proxy, "Optional host DNS proxy address as IP:port");
         app.add_option("--network-report", opts.network_report, "Write structured native network events as JSONL");
         app.add_option("--network-pcap", opts.network_pcap, "Write synthetic guest socket frames as a raw-IP PCAP");
@@ -576,6 +673,10 @@ namespace sogen
             linux_emulator linux_emu(create_backend, opts.emulation_root);
             linux_emu.network.configure({.mode = opts.ttd_replay.empty() ? opts.network_mode : network::native_network_mode::offline,
                                          .dns_proxy = opts.ttd_replay.empty() ? opts.dns_proxy : std::nullopt});
+            for (const auto& [guest_port, host_port] : opts.port_mappings)
+            {
+                linux_emu.port_mapper.map_port(guest_port, host_port);
+            }
             linux_emu.process.uid = opts.uid;
             linux_emu.process.euid = opts.uid;
             linux_emu.process.gid = opts.gid;

@@ -150,6 +150,10 @@ namespace sogen
             {
                 return host_pipe_has_readable_data(fd_entry.handle);
             }
+            if (fd_entry.type == fd_type::socket && fd_entry.socket_state)
+            {
+                return posix_socket_readable(*fd_entry.socket_state);
+            }
 
             if (fd_entry.type != fd_type::epoll)
             {
@@ -169,7 +173,8 @@ namespace sogen
 
         bool fd_accepts_write_ready(const posix_fd& fd)
         {
-            return fd.type == fd_type::file || fd.type == fd_type::pipe_write || fd.type == fd_type::socket ||
+            return (fd.type == fd_type::socket && fd.socket_state && posix_socket_writable(*fd.socket_state)) ||
+                   fd.type == fd_type::file || fd.type == fd_type::pipe_write ||
                    (fd.type == fd_type::eventfd && fd.eventfd_counter < EVENTFD_COUNTER_MAX);
         }
 
@@ -208,6 +213,67 @@ namespace sogen
                 const auto& thread = item.second;
                 return thread.tid != current_tid && thread.is_thread_ready(now_ns);
             });
+        }
+
+#pragma pack(push, 1)
+        struct linux_pollfd
+        {
+            int32_t fd{};
+            int16_t events{};
+            int16_t revents{};
+        };
+#pragma pack(pop)
+        static_assert(sizeof(linux_pollfd) == 8);
+
+        int scan_poll_descriptors(const linux_syscall_context& c, const uint64_t address, const uint32_t count)
+        {
+            int ready_count{};
+            for (uint32_t index = 0; index < count; ++index)
+            {
+                const auto entry_address = address + static_cast<uint64_t>(index) * sizeof(linux_pollfd);
+                linux_pollfd descriptor{};
+                c.emu.read_memory(entry_address, &descriptor, sizeof(descriptor));
+                descriptor.revents = 0;
+                if (descriptor.fd >= 0)
+                {
+                    auto* file = c.proc.fds.get(descriptor.fd);
+                    if (!file)
+                    {
+                        descriptor.revents = POLLNVAL;
+                    }
+                    else
+                    {
+                        std::vector<int> epoll_stack{};
+                        if ((descriptor.events & POLLIN) &&
+                            fd_has_readable_data(c.proc, descriptor.fd, *file, epoll_stack))
+                        {
+                            descriptor.revents |= POLLIN;
+                        }
+                        if ((descriptor.events & POLLOUT) && fd_accepts_write_ready(*file))
+                        {
+                            descriptor.revents |= POLLOUT;
+                        }
+                    }
+                }
+                ready_count += descriptor.revents != 0 ? 1 : 0;
+                c.emu.write_memory(entry_address, &descriptor, sizeof(descriptor));
+            }
+            return ready_count;
+        }
+
+        int wait_for_poll(const linux_syscall_context& c, const uint64_t address, const uint32_t count,
+                          const std::optional<std::chrono::nanoseconds> timeout)
+        {
+            auto ready = scan_poll_descriptors(c, address, count);
+            const auto deadline = timeout ? std::chrono::steady_clock::now() + *timeout
+                                          : std::chrono::steady_clock::time_point::max();
+            while (ready == 0 && (!timeout || *timeout != std::chrono::nanoseconds::zero()) &&
+                   !c.emu_ref.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            {
+                std::this_thread::sleep_for(INFINITE_EPOLL_POLL_INTERVAL);
+                ready = scan_poll_descriptors(c, address, count);
+            }
+            return ready;
         }
 
     }
@@ -447,78 +513,44 @@ namespace sogen
 
     void sys_poll(const linux_syscall_context& c)
     {
-        const auto fds_addr = get_linux_syscall_argument(c.emu, 0);
-        const auto nfds = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 1));
-        const auto timeout = static_cast<int>(get_linux_syscall_argument(c.emu, 2));
-
-        (void)timeout;
-
-#pragma pack(push, 1)
-
-        struct linux_pollfd
+        const auto timeout_ms = static_cast<int>(get_linux_syscall_argument(c.emu, 2));
+        const auto count = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 1));
+        if (count > 1024)
         {
-            int32_t fd;
-            int16_t events;
-            int16_t revents;
-        };
-
-#pragma pack(pop)
-
-        static_assert(sizeof(linux_pollfd) == 8);
-
-        int ready_count = 0;
-
-        for (uint32_t i = 0; i < nfds; ++i)
-        {
-            const auto entry_addr = fds_addr + static_cast<uint64_t>(i) * sizeof(linux_pollfd);
-            linux_pollfd pfd{};
-            c.emu.read_memory(entry_addr, &pfd, sizeof(pfd));
-
-            pfd.revents = 0;
-
-            if (pfd.fd < 0)
-            {
-                // Negative fd: ignore, leave revents as 0
-                c.emu.write_memory(entry_addr, &pfd, sizeof(pfd));
-                continue;
-            }
-
-            auto* fd_entry = c.proc.fds.get(pfd.fd);
-            if (!fd_entry)
-            {
-                pfd.revents = POLLNVAL;
-                c.emu.write_memory(entry_addr, &pfd, sizeof(pfd));
-                ++ready_count;
-                continue;
-            }
-
-            std::vector<int> epoll_stack{};
-            if ((pfd.events & POLLIN) && fd_has_readable_data(c.proc, pfd.fd, *fd_entry, epoll_stack))
-            {
-                pfd.revents |= POLLIN;
-            }
-
-            if ((pfd.events & POLLOUT) && fd_accepts_write_ready(*fd_entry))
-            {
-                pfd.revents |= POLLOUT;
-            }
-
-            if (pfd.revents != 0)
-            {
-                ++ready_count;
-            }
-
-            c.emu.write_memory(entry_addr, &pfd, sizeof(pfd));
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
         }
-
-        write_linux_syscall_result(c, ready_count);
+        const auto timeout = timeout_ms < 0
+                                 ? std::optional<std::chrono::nanoseconds>{}
+                                 : std::optional<std::chrono::nanoseconds>{std::chrono::milliseconds(timeout_ms)};
+        write_linux_syscall_result(
+            c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
     }
 
     void sys_ppoll(const linux_syscall_context& c)
     {
-        // ppoll is poll with a timespec timeout and signal mask
-        // We ignore the signal mask and treat it as poll
-        sys_poll(c);
+        const auto timeout_pointer = get_linux_syscall_argument(c.emu, 2);
+        const auto count = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 1));
+        if (count > 1024)
+        {
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
+        }
+        std::optional<std::chrono::nanoseconds> timeout{};
+        if (timeout_pointer != 0)
+        {
+            std::array<int64_t, 2> value{};
+            c.emu.read_memory(timeout_pointer, value.data(), sizeof(value));
+            if (value[0] < 0 || value[1] < 0 || value[1] >= 1'000'000'000 ||
+                value[0] > (INT64_MAX - value[1]) / 1'000'000'000)
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+            timeout = std::chrono::seconds(value[0]) + std::chrono::nanoseconds(value[1]);
+        }
+        write_linux_syscall_result(
+            c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
     }
 
     void sys_select(const linux_syscall_context& c)

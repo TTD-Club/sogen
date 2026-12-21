@@ -230,12 +230,21 @@ The macOS emulator schedules libdispatch workqueue and workloop requests on one 
 executor. It uses the registered `start_wqthread` entry point, Darwin's pthread stack/TSD layout, `kevent_qos_s`
 delivery, workloop IDs, per-thread Mach ports and `WQOPS_THREAD_*_RETURN` parking contract. Immediately runnable threads
 created through `bsdthread_create` use the same executor and return through `bsdthread_terminate`; this covers
-asynchronous resolver work without running guest threads concurrently. Suspended pthread creation and blocking
-`kevent` waits fail explicitly instead of fabricating progress. The executor intentionally serializes workers: traces
-retain real userspace worker execution and thread identities without introducing host scheduling nondeterminism. This
-is not a model of simultaneous CPU execution. Networking remains absent, so route enumeration is empty and Unix-domain
-connections fail normally rather than reaching host services. Linux supports threads created with
-`clone(CLONE_THREAD)` but not fork-style process clones.
+asynchronous resolver work without running guest threads concurrently. The executor intentionally serializes workers:
+traces retain real userspace worker execution and thread identities without introducing host scheduling nondeterminism.
+This is not a model of simultaneous CPU execution.
+
+Linux and macOS native networking accepts explicit `offline`, `egress`, and `live` policy. TCP and UDP support IPv4 and
+IPv6, semantic DNS/mDNS intent, poll plus epoll/kqueue readiness, common socket options, socket pairs, and live-mode
+bind/listen/accept. Raw sockets fail closed. Network answers and complete syscall effects are replay inputs, while
+`native-network-v1` semantic events are embedded for indexed offline queries. Unix-domain socket pairs are modeled;
+named Unix-domain services remain unavailable rather than reaching arbitrary host services. Linux and macOS forked
+processes receive separate deterministic trace sidecars.
+
+The trace manifest records only Sogen's generic `network=offline|egress|live` execution policy. Deployment-specific
+routing labels such as NAT or Tor belong to the orchestrator and are neither accepted by the analyzer nor encoded in
+the trace. A host DNS relay is supplied explicitly through the generic `--dns-proxy IP:PORT` option; Sogen does not
+read orchestrator-specific environment variables.
 
 The application and root for replay must match the recording. `--ttd-seek N`
 restores the nearest checkpoint at or before `N` and executes the remaining
