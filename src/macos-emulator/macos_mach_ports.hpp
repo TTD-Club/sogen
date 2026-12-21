@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <serialization.hpp>
 
 namespace sogen
 {
@@ -139,6 +140,59 @@ namespace sogen
             macos_mach_ports ports{};
             ports.registered_ = this->registered_;
             return ports;
+        }
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write<uint64_t>(this->ports_.size());
+            for (const auto& [name, port] : this->ports_)
+            {
+                buffer.write(name);
+                buffer.write(port.object);
+                buffer.write(port.object_id);
+                buffer.write(port.has_receive_right);
+                buffer.write(port.has_send_right);
+            }
+            for (const auto& port : this->registered_)
+            {
+                buffer.write(port.has_value());
+                if (port)
+                {
+                    buffer.write(port->object);
+                    buffer.write(port->object_id);
+                }
+            }
+            buffer.write(this->next_name_);
+            buffer.write(this->next_object_id_);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            this->ports_.clear();
+            const auto count = buffer.read<uint64_t>();
+            for (uint64_t i = 0; i < count; ++i)
+            {
+                const auto name = buffer.read<uint32_t>();
+                mach_port_entry port{};
+                buffer.read(port.object);
+                buffer.read(port.object_id);
+                buffer.read(port.has_receive_right);
+                buffer.read(port.has_send_right);
+                this->ports_.emplace(name, port);
+            }
+            for (auto& port : this->registered_)
+            {
+                if (!buffer.read<bool>())
+                {
+                    port.reset();
+                    continue;
+                }
+                port.emplace();
+                buffer.read(port->object);
+                buffer.read(port->object_id);
+            }
+            buffer.read(this->next_name_);
+            buffer.read(this->next_object_id_);
         }
 
       private:

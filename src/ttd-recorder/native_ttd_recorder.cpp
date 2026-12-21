@@ -147,7 +147,10 @@ namespace sogen::ttd
 
         std::erase_if(settings_.manifest, [](const auto& entry) { return entry.first == trace_id_key; });
         settings_.manifest.emplace_back(trace_id_key, random_trace_id());
-        settings_.manifest.emplace_back("checkpoint_state", "native-platform-opaque-v2-layout-only");
+        if (std::ranges::none_of(settings_.manifest, [](const auto& entry) { return entry.first == "checkpoint_state"; }))
+        {
+            settings_.manifest.emplace_back("checkpoint_state", "native-platform-opaque-v2-layout-only");
+        }
         encode_manifest(settings_.manifest);
 
         header_.access_mask = settings_.access_mask & all_access_kinds;
@@ -193,13 +196,29 @@ namespace sogen::ttd
                     instruction_ip_ = address;
                 }
             }));
-        if (header_.access_mask & static_cast<uint64_t>(access_kind::host_write))
-        {
-            host_write_hook_ = scoped_hook(
-                cpu_, cpu_.hook_host_memory_write([this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+        host_write_hook_ = scoped_hook(
+            cpu_, cpu_.hook_host_memory_write([this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                if (header_.access_mask & static_cast<uint64_t>(access_kind::host_write))
+                {
                     append_data(access_kind::host_write, address, data);
-                }));
-        }
+                    return;
+                }
+                if (data.empty())
+                {
+                    return;
+                }
+                forget_instructions(address, data.size());
+                host_changed_memory_ = true;
+                if (open_input_)
+                {
+                    open_input_->effects.push_back({
+                        .kind = native_replay_effect_kind::host_write,
+                        .address = address,
+                        .size = data.size(),
+                        .data = {data.begin(), data.end()},
+                    });
+                }
+            }));
         snapshots_registers_ = header_.access_mask == all_access_kinds && cpu_.get_register_generation().has_value();
         if (snapshots_registers_)
         {
@@ -310,6 +329,15 @@ namespace sogen::ttd
             forget_instructions(address, data.size());
         }
         host_changed_memory_ |= kind == access_kind::host_write;
+        if (kind == access_kind::host_write && open_input_)
+        {
+            open_input_->effects.push_back({
+                .kind = native_replay_effect_kind::host_write,
+                .address = address,
+                .size = data.size(),
+                .data = {data.begin(), data.end()},
+            });
+        }
         const auto ip = kind != access_kind::host_write && tracks_instructions_ ? instruction_ip_ : cpu_.read_instruction_pointer();
         access_event event{.step = position_, .ip = ip, .address = address, .size = data.size(), .kind = kind};
         if (data.size() <= inline_data_limit)
@@ -570,6 +598,40 @@ namespace sogen::ttd
         syscalls_.registers.push_back(registers);
     }
 
+    void native_recorder::begin_input(const native_replay_input_kind kind, const uint64_t call, const uint64_t argument)
+    {
+        if (open_input_)
+        {
+            throw std::runtime_error("Nested native replay input");
+        }
+        open_input_.emplace(native_replay_input{.step = position_, .kind = kind, .call = call, .argument = argument});
+    }
+
+    void native_recorder::finish_input(const uint8_t continuation, std::vector<std::byte> state)
+    {
+        if (!open_input_)
+        {
+            throw std::runtime_error("Native replay input ended without a matching begin");
+        }
+        open_input_->continuation = continuation;
+        open_input_->state = std::move(state);
+        replay_inputs_.inputs.push_back(std::move(*open_input_));
+        open_input_.reset();
+    }
+
+    void native_recorder::cancel_input()
+    {
+        if (!open_input_)
+        {
+            throw std::runtime_error("Native replay input cancelled without a matching begin");
+        }
+        if (!open_input_->effects.empty())
+        {
+            throw std::runtime_error("Cannot cancel a native replay input after it changed guest state");
+        }
+        open_input_.reset();
+    }
+
     void native_recorder::add_process_image(native_process_image_info image)
     {
         process_images_.push_back({
@@ -639,6 +701,15 @@ namespace sogen::ttd
         mapping_changes_.push_back(
             {.step = position_, .event_number = header_.event_count, .address = region.address, .size = region.size});
         forget_instructions(region.address, region.size);
+        if (open_input_)
+        {
+            open_input_->effects.push_back({
+                .kind = region.change,
+                .address = region.address,
+                .size = region.size,
+                .protection = region.protection,
+            });
+        }
         uint32_t name = UINT32_MAX;
         if (!region.name.empty())
         {
@@ -682,6 +753,10 @@ namespace sogen::ttd
         {
             leave_syscall(cpu_.reg<uint64_t>(x86_register::rax));
         }
+        if (open_input_)
+        {
+            throw std::runtime_error("Cannot finish TTD trace inside a native replay input");
+        }
         write_hook_.remove();
         read_hook_.remove();
         execute_hook_.remove();
@@ -693,6 +768,11 @@ namespace sogen::ttd
         }
         flush_chunk();
         close_bulk_block();
+        if (checkpoints_.back().step < position_)
+        {
+            write_checkpoint(position_);
+            close_bulk_block();
+        }
         write_compressed(true);
         register_base_.reset();
         base_states_.clear();
@@ -724,6 +804,7 @@ namespace sogen::ttd
         const auto stacks = encode_thread_stacks(thread_stacks_);
         const auto regions = encode_memory_regions(memory_regions_);
         const auto process_images = encode_process_images(process_images_);
+        const auto replay_inputs = encode_native_replay_inputs(replay_inputs_);
 
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
@@ -749,6 +830,9 @@ namespace sogen::ttd
             section_entry{.type = section_type::process_images,
                           .offset = append_to_file(process_images),
                           .size = process_images.size()},
+            section_entry{.type = section_type::native_replay_inputs,
+                          .offset = append_to_file(replay_inputs),
+                          .size = replay_inputs.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

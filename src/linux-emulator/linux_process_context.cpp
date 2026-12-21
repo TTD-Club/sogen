@@ -377,10 +377,10 @@ namespace sogen
         buffer.write_vector(this->auxv);
     }
 
-    void linux_process_context::deserialize(utils::buffer_deserializer& buffer)
+    void linux_process_context::deserialize(utils::buffer_deserializer& buffer, const bool restore_host_resources)
     {
         posix_fd_table new_fds{};
-        new_fds.deserialize(buffer);
+        new_fds.deserialize(buffer, restore_host_resources);
 
         auto new_brk_base = buffer.read<uint64_t>();
         auto new_brk_current = buffer.read<uint64_t>();

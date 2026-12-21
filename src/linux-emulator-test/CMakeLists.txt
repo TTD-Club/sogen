@@ -15,6 +15,7 @@ target_link_libraries(linux-emulator-test PRIVATE
   gtest_main
   linux-emulator
   backend-selection
+  ttd-recorder
 )
 
 target_compile_definitions(linux-emulator-test PRIVATE

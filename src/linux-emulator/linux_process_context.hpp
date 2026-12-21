@@ -83,7 +83,7 @@ namespace sogen
                    std::string process_executable_path, uint64_t interpreter_base = 0, uint64_t initial_rip = 0, uint64_t vdso_base = 0);
 
         void serialize(utils::buffer_serializer& buffer) const;
-        void deserialize(utils::buffer_deserializer& buffer);
+        void deserialize(utils::buffer_deserializer& buffer, bool restore_host_resources = true);
     };
 
 } // namespace sogen

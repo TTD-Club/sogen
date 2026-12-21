@@ -10,7 +10,9 @@
 
 #include <backend_selection.hpp>
 #include <macos_emulator.hpp>
+#include <native_ttd_input_hooks.hpp>
 #include <native_ttd_recorder.hpp>
+#include <native_ttd_replay.hpp>
 #include <native_memory_artifact.hpp>
 #include <network/address.hpp>
 #include <network/native_network.hpp>
@@ -33,6 +35,7 @@ namespace sogen
             std::vector<std::string> envp{};
             bool verbose{false};
             std::filesystem::path ttd_record{};
+            std::filesystem::path ttd_replay{};
             uint64_t ttd_checkpoint_interval{500000};
             uint64_t ttd_max_instructions{};
             bool ttd_no_reads{false};
@@ -62,6 +65,50 @@ namespace sogen
         uint32_t protection(const memory_permission permission)
         {
             return static_cast<uint32_t>(static_cast<uint8_t>(permission));
+        }
+
+        uint64_t input_fingerprint(x86_64_emulator& cpu, const uint64_t call)
+        {
+            constexpr uint64_t offset = 1469598103934665603ULL;
+            constexpr uint64_t prime = 1099511628211ULL;
+            uint64_t hash = offset;
+            const std::array values{
+                call,
+                cpu.read_instruction_pointer(),
+                cpu.reg<uint64_t>(x86_register::rdi),
+                cpu.reg<uint64_t>(x86_register::rsi),
+                cpu.reg<uint64_t>(x86_register::rdx),
+                cpu.reg<uint64_t>(x86_register::r10),
+                cpu.reg<uint64_t>(x86_register::r8),
+                cpu.reg<uint64_t>(x86_register::r9),
+            };
+            for (const auto value : values)
+            {
+                for (size_t byte = 0; byte < sizeof(value); ++byte)
+                {
+                    hash = (hash ^ static_cast<uint8_t>(value >> (byte * 8U))) * prime;
+                }
+            }
+            return hash;
+        }
+
+        uint64_t fault_fingerprint(const uint64_t address, const size_t size)
+        {
+            return address ^ (static_cast<uint64_t>(size) * 0x9E3779B97F4A7C15ULL);
+        }
+
+        std::vector<std::byte> save_replay_state(const macos_emulator& emu)
+        {
+            utils::buffer_serializer state{};
+            emu.serialize_ttd_replay_state(state);
+            return state.move_buffer();
+        }
+
+        std::vector<std::byte> save_checkpoint(const macos_emulator& emu)
+        {
+            utils::buffer_serializer state{};
+            emu.serialize_ttd_checkpoint(state);
+            return state.move_buffer();
         }
 
         ttd::native_module_info module_info(const macos_loaded_module& module)
@@ -109,16 +156,10 @@ namespace sogen
                               {"process_images", "native-v1"},
                               {"parent_process_id", std::to_string(emu.identity.parent_process_id)},
                               {"network", std::string(network::to_string(options.network_mode))},
-                              {"replay", "history-only"}},
-                 .save_state =
-                     [&emu] {
-                         utils::buffer_serializer state{};
-                         state.write(std::string{"MACOS_NATIVE_TTD_STATE_V2"});
-                         state.write(emu.emu().save_registers());
-                         state.write(emu.get_executed_instructions());
-                         emu.memory.serialize_memory_layout(state);
-                         return state.move_buffer();
-                     },
+                              {"replay", "deterministic-v1"},
+                              {"nondeterministic_inputs", "native-inputs-v1"},
+                              {"checkpoint_state", "macos-complete-v1"}},
+                 .save_state = [&emu] { return save_checkpoint(emu); },
                  .current_thread =
                      [&emu]() -> std::optional<ttd::native_thread_info> {
                          const auto rsp = emu.emu().reg<uint64_t>(x86_register::rsp);
@@ -224,17 +265,28 @@ namespace sogen
             const auto protect_callback = emu.memory.add_memory_protect_callback(
                 [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
                                                        const memory_permission permissions) {
-                    recorder.memory_changed(
-                        {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    recorder.memory_changed({.address = address,
+                                             .size = size,
+                                             .protection = protection(permissions),
+                                             .mapped = true,
+                                             .change = ttd::native_replay_effect_kind::protect});
                     capture_executable_region(address, size, permissions, "executable_protection");
                 });
             const auto release_callback = emu.memory.add_memory_release_callback(
                 [&recorder](const uint64_t address, const size_t size) {
-                    recorder.memory_changed({.address = address, .size = size, .mapped = false});
+                    recorder.memory_changed({.address = address,
+                                             .size = size,
+                                             .mapped = false,
+                                             .change = ttd::native_replay_effect_kind::unmap});
                 });
 
+            std::optional<instruction_hook_continuation> deferred_input{};
+            const auto finish_input = [&emu, &recorder](const instruction_hook_continuation continuation) {
+                recorder.finish_input(static_cast<uint8_t>(continuation), save_replay_state(emu));
+            };
             emu.on_syscall = [&emu, &recorder](const uint64_t id, const std::string_view name) {
                 auto& cpu = emu.emu();
+                recorder.begin_input(ttd::native_replay_input_kind::syscall, id, input_fingerprint(cpu, id));
                 recorder.enter_syscall(static_cast<uint32_t>(id), name,
                                        {cpu.reg<uint64_t>(x86_register::rdi), cpu.reg<uint64_t>(x86_register::rsi),
                                         cpu.reg<uint64_t>(x86_register::rdx), cpu.reg<uint64_t>(x86_register::r10)},
@@ -243,6 +295,51 @@ namespace sogen
             };
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
+            };
+            emu.on_syscall_complete = [&emu, &deferred_input, &finish_input](
+                                          uint64_t, std::string_view, const instruction_hook_continuation continuation) {
+                if (emu.has_deferred_syscall_operation())
+                {
+                    deferred_input = continuation;
+                }
+                else
+                {
+                    finish_input(continuation);
+                }
+            };
+            emu.on_after_syscall = [&deferred_input, &finish_input] {
+                if (!deferred_input)
+                {
+                    throw std::runtime_error("macOS deferred syscall completed without a native replay input");
+                }
+                finish_input(*deferred_input);
+                deferred_input.reset();
+            };
+            [[maybe_unused]] const auto timestamp_hooks =
+                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
+                    auto& cpu = emu.emu();
+                    const auto call = static_cast<uint64_t>(rdtscp);
+                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call, input_fingerprint(cpu, call));
+                    ttd::write_host_timestamp_counter(cpu, rdtscp);
+                    recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
+                                          save_replay_state(emu));
+                    return instruction_hook_continuation::skip_instruction;
+                });
+            emu.on_shared_memory_fault = [&emu, &recorder](const uint64_t address, const size_t size) {
+                if (!emu.shared_region || address < emu.shared_region->base_address() ||
+                    address - emu.shared_region->base_address() >= emu.shared_region->size())
+                {
+                    return false;
+                }
+                recorder.begin_input(ttd::native_replay_input_kind::shared_memory_fault, 0, fault_fingerprint(address, size));
+                const auto handled = emu.shared_region->handle_fault(emu.memory, address, size);
+                if (!handled)
+                {
+                    recorder.cancel_input();
+                    return false;
+                }
+                recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::run_instruction), save_replay_state(emu));
+                return true;
             };
             emu.on_fork = [&options, network_reporter, network_pcap](macos_emulator& child) {
                 run_recording(child, options, process_trace_path(options.ttd_record, child.identity.process_id),
@@ -281,6 +378,9 @@ namespace sogen
             emu.on_syscall = {};
             emu.network.on_event = {};
             emu.on_syscall_return = {};
+            emu.on_syscall_complete = {};
+            emu.on_after_syscall = {};
+            emu.on_shared_memory_fault = {};
             emu.on_fork = {};
             emu.on_module_load.remove(load_callback);
             emu.on_module_unload.remove(unload_callback);
@@ -292,6 +392,108 @@ namespace sogen
             std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
                         recorder.event_count(), trace_path.string().c_str());
             std::printf("Process %u exit status: %d\n", emu.identity.process_id, emu.exit_status.value_or(-1));
+        }
+
+        void apply_replay_effect(macos_emulator& emu, const ttd::native_replay_effect& effect)
+        {
+            if (effect.size > SIZE_MAX)
+            {
+                throw std::runtime_error("macOS TTD replay effect exceeds host addressable size");
+            }
+            const auto size = static_cast<size_t>(effect.size);
+            const auto permissions = static_cast<memory_permission>(effect.protection);
+            bool applied = true;
+            switch (effect.kind)
+            {
+            case ttd::native_replay_effect_kind::host_write:
+                emu.memory.write_memory(effect.address, effect.data.data(), effect.data.size());
+                return;
+            case ttd::native_replay_effect_kind::map:
+                applied = emu.memory.allocate_memory(effect.address, size, permissions);
+                break;
+            case ttd::native_replay_effect_kind::protect:
+                applied = emu.memory.protect_memory(effect.address, size, permissions);
+                break;
+            case ttd::native_replay_effect_kind::unmap:
+                applied = emu.memory.release_memory(effect.address, size);
+                break;
+            }
+            if (!applied)
+            {
+                throw std::runtime_error("macOS TTD replay could not apply a recorded memory effect");
+            }
+        }
+
+        void run_replay(macos_emulator& emu, const std::filesystem::path& trace_path)
+        {
+            ttd::trace recorded(trace_path);
+            if (recorded.manifest_value("platform") != std::optional<std::string_view>{"macos"} ||
+                recorded.manifest_value("architecture") != std::optional<std::string_view>{"x86_64"} ||
+                recorded.manifest_value("replay") != std::optional<std::string_view>{"deterministic-v1"})
+            {
+                throw std::runtime_error("TTD trace is not a deterministic macOS x86-64 recording");
+            }
+
+            const auto initial = recorded.checkpoint_for_step(recorded.start_position());
+            utils::buffer_deserializer initial_state{*initial.state};
+            emu.deserialize_ttd_checkpoint(initial_state);
+
+            ttd::native_replayer replayer(
+                recorded,
+                {.position = [&emu] { return emu.get_executed_instructions(); },
+                 .apply_effect = [&emu](const ttd::native_replay_effect& effect) { apply_replay_effect(emu, effect); },
+                 .restore_state =
+                     [&emu](const std::span<const std::byte> state) {
+                         utils::buffer_deserializer input_state{state};
+                         emu.deserialize_ttd_replay_state(input_state);
+                         if (input_state.get_remaining_size() != 0)
+                         {
+                             throw std::runtime_error("macOS TTD replay input has trailing state");
+                         }
+                     }});
+            emu.on_syscall = [&emu, &replayer](const uint64_t id, std::string_view) {
+                return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu.emu(), id));
+            };
+            [[maybe_unused]] const auto timestamp_hooks =
+                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
+                    const auto call = static_cast<uint64_t>(rdtscp);
+                    return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
+                                            input_fingerprint(emu.emu(), call));
+                });
+            emu.on_shared_memory_fault = [&replayer](const uint64_t address, const size_t size) {
+                replayer.consume(ttd::native_replay_input_kind::shared_memory_fault, 0, fault_fingerprint(address, size));
+                return true;
+            };
+            emu.on_fork = [](macos_emulator&) { throw std::runtime_error("macOS TTD replay executed an unrecorded fork"); };
+
+            for (const auto& checkpoint : recorded.checkpoints())
+            {
+                const auto before = emu.get_executed_instructions();
+                if (checkpoint.step < before)
+                {
+                    throw std::runtime_error("macOS TTD checkpoints are not monotonic");
+                }
+                emu.start(static_cast<size_t>(checkpoint.step - before));
+                if (emu.get_executed_instructions() != checkpoint.step)
+                {
+                    throw std::runtime_error("macOS TTD replay stopped before checkpoint " + std::to_string(checkpoint.step));
+                }
+                const auto expected = recorded.checkpoint_for_step(checkpoint.step);
+                if (save_checkpoint(emu) != *expected.state)
+                {
+                    throw std::runtime_error("macOS TTD replay state differs at checkpoint " + std::to_string(checkpoint.step));
+                }
+            }
+            replayer.finish();
+            if (emu.get_executed_instructions() != recorded.metadata().instruction_count)
+            {
+                throw std::runtime_error("macOS TTD replay instruction count differs from the recording");
+            }
+            emu.on_syscall = {};
+            emu.on_shared_memory_fault = {};
+            emu.on_fork = {};
+            std::printf("TTD replay verified %" PRIu64 " instructions and %zu native inputs from %s\n",
+                        recorded.metadata().instruction_count, replayer.consumed(), trace_path.string().c_str());
         }
     }
 
@@ -312,6 +514,7 @@ namespace sogen
             ->type_name("GUEST HOST")
             ->allow_extra_args(false);
         app.add_option("--ttd-record", options.ttd_record, "Record a native Sogen TTD trace");
+        app.add_option("--ttd-replay", options.ttd_replay, "Deterministically replay a native Sogen TTD trace");
         app.add_option("--ttd-checkpoint-interval", options.ttd_checkpoint_interval, "Instructions between TTD checkpoints");
         app.add_option("--ttd-max-instructions", options.ttd_max_instructions, "Stop TTD recording after this many instructions");
         app.add_flag("--ttd-no-read-trace", options.ttd_no_reads, "Do not record memory reads");
@@ -370,12 +573,18 @@ namespace sogen
             std::fprintf(stderr, "Error: TTD recording needs at least one access kind\n");
             return 1;
         }
+        if (!options.ttd_record.empty() && !options.ttd_replay.empty())
+        {
+            std::fprintf(stderr, "Error: --ttd-record and --ttd-replay cannot be combined\n");
+            return 1;
+        }
 
         try
         {
             macos_emulator macos_emu([] { return create_x86_64_emulator_from_environment(); }, options.emulation_root,
                                      options.executable, options.guest_application, options.argv, options.envp);
-            macos_emu.network.configure({.mode = options.network_mode, .dns_proxy = options.dns_proxy});
+            macos_emu.network.configure({.mode = options.ttd_replay.empty() ? options.network_mode : network::native_network_mode::offline,
+                                         .dns_proxy = options.ttd_replay.empty() ? options.dns_proxy : std::nullopt});
             for (const auto& [guest_path, host_path] : options.writable_paths)
             {
                 const auto absolute_host_path = std::filesystem::absolute(host_path);
@@ -387,11 +596,11 @@ namespace sogen
                 macos_emu.log.disable_output(true);
             }
             utils::interupt_handler interrupt_guard{[&] { macos_emu.stop(); }};
-            if (options.ttd_record.empty())
+            if (!options.ttd_replay.empty())
             {
-                macos_emu.start();
+                run_replay(macos_emu, options.ttd_replay);
             }
-            else
+            else if (!options.ttd_record.empty())
             {
                 const auto network_reporter = options.network_report.empty()
                                                   ? std::shared_ptr<network::native_network_reporter>{}
@@ -401,13 +610,17 @@ namespace sogen
                                               : std::make_shared<network::native_pcap_writer>(options.network_pcap);
                 run_recording(macos_emu, options, options.ttd_record, network_reporter, network_pcap);
             }
+            else
+            {
+                macos_emu.start();
+            }
 
             const auto exit_status = macos_emu.exit_status.value_or(-1);
             const auto stopped_without_exit = macos_emu.stop_requested() && !macos_emu.exit_status;
             std::printf("\n--- Emulation finished ---\n");
             std::printf("Exit status: %d\n", exit_status);
             std::printf("Instructions executed: %" PRIu64 "\n", macos_emu.get_executed_instructions());
-            return options.ttd_record.empty() ? exit_status : (stopped_without_exit ? 1 : 0);
+            return !options.ttd_replay.empty() ? 0 : (options.ttd_record.empty() ? exit_status : (stopped_without_exit ? 1 : 0));
         }
         catch (const std::exception& e)
         {

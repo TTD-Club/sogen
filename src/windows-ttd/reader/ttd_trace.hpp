@@ -224,6 +224,12 @@ namespace sogen::ttd
             return network_inputs_;
         }
 
+        // Ordered POSIX host-input boundaries. Empty for Windows and older native traces.
+        const native_replay_inputs& recorded_native_inputs() const
+        {
+            return native_replay_inputs_;
+        }
+
         // Identifies this recording: ASCII that differs between any two recordings (also of the same program) and stays
         // with the file when it is moved or copied, at most 33 characters. Recordings store a random id of 32 hex digits
         // (manifest key "trace_id"); for older ones it is "h" and 32 hex digits of a hash of the file's header and
@@ -525,6 +531,7 @@ namespace sogen::ttd
         std::vector<std::byte> registry_hives_{};
         // The network inputs section, decoded; null for traces without it.
         std::shared_ptr<const network_inputs> network_inputs_{};
+        native_replay_inputs native_replay_inputs_{};
 
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.
         std::vector<std::optional<uint8_t>> memory_from_accesses(uint64_t position, uint64_t address, uint64_t size,

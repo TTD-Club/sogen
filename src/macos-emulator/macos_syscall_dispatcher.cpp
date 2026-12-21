@@ -213,10 +213,14 @@ namespace sogen
         const auto* entry = this->find_entry(syscall_class, number);
         const auto fallback_name = unix_syscall_name(syscall_class, number);
         const auto name = entry != nullptr && !entry->name.empty() ? std::string_view{entry->name} : fallback_name;
-        const auto returned = [&] {
+        const auto returned = [&](const instruction_hook_continuation continuation) {
             if (emu.on_syscall_return)
             {
                 emu.on_syscall_return(rax, name);
+            }
+            if (emu.on_syscall_complete)
+            {
+                emu.on_syscall_complete(rax, name, continuation);
             }
         };
 
@@ -225,7 +229,7 @@ namespace sogen
             const auto continuation = emu.on_syscall(rax, name);
             if (continuation != instruction_hook_continuation::run_instruction)
             {
-                returned();
+                returned(continuation);
                 return continuation;
             }
         }
@@ -235,13 +239,13 @@ namespace sogen
             emu.log.error("Unimplemented syscall %.*s: class %" PRIu64 ", number %" PRIu64 " (rax=0x%" PRIx64 ")\n",
                           static_cast<int>(name.size()), name.data(), syscall_class, number, rax);
             emu.stop();
-            returned();
+            returned(instruction_hook_continuation::skip_instruction);
             return instruction_hook_continuation::skip_instruction;
         }
 
         emu.log.log("%s (rip 0x%" PRIx64 ")\n", entry->name.c_str(), emu.emu().read_instruction_pointer());
         entry->handler({.emu_ref = emu, .emu = emu.emu()});
-        returned();
+        returned(instruction_hook_continuation::skip_instruction);
         return instruction_hook_continuation::skip_instruction;
     }
 }

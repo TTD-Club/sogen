@@ -998,6 +998,28 @@ namespace sogen::macos_test
         EXPECT_EQ(emu.loaded_modules.front().path, "/test");
     }
 
+    TEST(MacosEmulationTest, RestoresCompleteNativeTtdCheckpoint)
+    {
+        const auto image = make_test_image(HELLO_CODE).serialize();
+        macos_emulator emu{create_backend, {}, image, "/test", {"test"}, {}};
+        emu.log.disable_output(true);
+        utils::buffer_serializer initial{};
+        emu.serialize_ttd_checkpoint(initial);
+        const auto expected = initial.get_buffer();
+
+        emu.start(2);
+        ASSERT_EQ(emu.get_executed_instructions(), 2);
+        utils::buffer_deserializer state{expected};
+        emu.deserialize_ttd_checkpoint(state);
+        EXPECT_EQ(state.get_remaining_size(), 0);
+
+        utils::buffer_serializer restored{};
+        emu.serialize_ttd_checkpoint(restored);
+        EXPECT_EQ(restored.get_buffer(), expected);
+        EXPECT_EQ(emu.get_executed_instructions(), 0);
+        EXPECT_FALSE(emu.exit_status);
+    }
+
     TEST(MacosEmulationTest, ReportsSyscallErrorsThroughCarryFlag)
     {
         const auto result = run_image(make_test_image(BAD_FD_WRITE_CODE));

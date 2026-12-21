@@ -51,6 +51,7 @@ namespace sogen::ttd
         uint32_t protection{};
         bool mapped{true};
         std::string name{};
+        native_replay_effect_kind change{native_replay_effect_kind::map};
     };
 
     struct native_process_image_info
@@ -92,6 +93,9 @@ namespace sogen::ttd
         }
 
         void checkpoint();
+        void begin_input(native_replay_input_kind kind, uint64_t call, uint64_t argument);
+        void finish_input(uint8_t continuation, std::vector<std::byte> state);
+        void cancel_input();
         void finish();
 
         void enter_syscall(uint32_t id, std::string_view name, std::array<uint64_t, 4> arguments, uint64_t stack_pointer);
@@ -173,6 +177,8 @@ namespace sogen::ttd
         std::vector<mapping_change> mapping_changes_{};
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
+        native_replay_inputs replay_inputs_{};
+        std::optional<native_replay_input> open_input_{};
 
         struct cached_instruction
         {

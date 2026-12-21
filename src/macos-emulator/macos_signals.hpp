@@ -1,6 +1,7 @@
 #pragma once
 
 #include <posix_signals.hpp>
+#include <serialization.hpp>
 
 #include <array>
 #include <cstdint>
@@ -43,6 +44,34 @@ namespace sogen
             }
 
             this->stack = MACOS_DISABLED_SIGNAL_STACK;
+        }
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->mask);
+            for (const auto& action : this->actions)
+            {
+                buffer.write(action.handler);
+                buffer.write(action.mask);
+                buffer.write(action.flags);
+            }
+            buffer.write(this->stack.base);
+            buffer.write(this->stack.size);
+            buffer.write(this->stack.flags);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->mask);
+            for (auto& action : this->actions)
+            {
+                buffer.read(action.handler);
+                buffer.read(action.mask);
+                buffer.read(action.flags);
+            }
+            buffer.read(this->stack.base);
+            buffer.read(this->stack.size);
+            buffer.read(this->stack.flags);
         }
     };
 }

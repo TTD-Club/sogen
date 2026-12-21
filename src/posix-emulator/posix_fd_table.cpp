@@ -154,9 +154,6 @@ namespace sogen
 
             switch (fd.type)
             {
-            case fd_type::pipe_read:
-            case fd_type::pipe_write:
-                throw std::runtime_error("fd snapshot does not support live pipe descriptors");
             case fd_type::file:
                 if (fd.host_path.empty())
                 {
@@ -170,7 +167,13 @@ namespace sogen
                 }
                 break;
             case fd_type::socket:
-                throw std::runtime_error("fd snapshot does not support socket descriptor " + std::to_string(fd_number));
+                if (!fd.socket_state)
+                {
+                    throw std::runtime_error("fd snapshot found an invalid socket descriptor " + std::to_string(fd_number));
+                }
+                break;
+            case fd_type::pipe_read:
+            case fd_type::pipe_write:
             case fd_type::eventfd:
             case fd_type::directory:
             case fd_type::epoll:
@@ -201,9 +204,28 @@ namespace sogen
             {
                 buffer.write(fd.eventfd_counter);
             }
+            else if (fd.type == fd_type::socket)
+            {
+                const auto& socket = *fd.socket_state;
+                buffer.write(socket.domain);
+                buffer.write(socket.type);
+                buffer.write(socket.protocol);
+                buffer.write(socket.listening);
+                buffer.write(socket.connected);
+                buffer.write(socket.so_reuseaddr);
+                buffer.write(socket.so_keepalive);
+                buffer.write(socket.so_reuseport);
+                buffer.write(socket.so_sndbuf);
+                buffer.write(socket.so_rcvbuf);
+                buffer.write(socket.so_error);
+                buffer.write(socket.bound_port);
+                buffer.write(socket.bound_addr);
+                buffer.write(socket.peer_port);
+                buffer.write(socket.peer_addr);
+            }
             else
             {
-                buffer.write<int64_t>(tell_or_zero(fd.handle, fd.host_path));
+                buffer.write<int64_t>(fd.type == fd_type::file && fd.handle ? tell_or_zero(fd.handle, fd.host_path) : fd.snapshot_offset);
             }
         }
 
@@ -237,7 +259,7 @@ namespace sogen
             return handle;
         }
 
-        posix_fd deserialize_file(utils::buffer_deserializer& buffer)
+        posix_fd deserialize_file(utils::buffer_deserializer& buffer, const bool restore_host_resources)
         {
             posix_fd fd{};
             buffer.read(fd.type);
@@ -263,10 +285,31 @@ namespace sogen
             {
                 buffer.read(fd.eventfd_counter);
             }
+            else if (fd.type == fd_type::socket)
+            {
+                fd.socket_state = std::make_shared<posix_socket_state>();
+                auto& socket = *fd.socket_state;
+                buffer.read(socket.domain);
+                buffer.read(socket.type);
+                buffer.read(socket.protocol);
+                buffer.read(socket.listening);
+                buffer.read(socket.connected);
+                buffer.read(socket.so_reuseaddr);
+                buffer.read(socket.so_keepalive);
+                buffer.read(socket.so_reuseport);
+                buffer.read(socket.so_sndbuf);
+                buffer.read(socket.so_rcvbuf);
+                buffer.read(socket.so_error);
+                buffer.read(socket.bound_port);
+                buffer.read(socket.bound_addr);
+                buffer.read(socket.peer_port);
+                buffer.read(socket.peer_addr);
+            }
             else
             {
                 const auto offset = buffer.read<int64_t>();
-                if (fd.type == fd_type::file)
+                fd.snapshot_offset = offset;
+                if (fd.type == fd_type::file && restore_host_resources)
                 {
                     fd.handle = reopen_host_file(fd.host_path, fd.flags, offset);
                 }
@@ -343,14 +386,14 @@ namespace sogen
         }
     }
 
-    void posix_fd_table::deserialize(utils::buffer_deserializer& buffer)
+    void posix_fd_table::deserialize(utils::buffer_deserializer& buffer, const bool restore_host_resources)
     {
         const auto file_count = buffer.read<uint64_t>();
         std::vector<std::shared_ptr<posix_fd>> files{};
         files.reserve(static_cast<size_t>(file_count));
         for (uint64_t i = 0; i < file_count; ++i)
         {
-            files.push_back(std::make_shared<posix_fd>(deserialize_file(buffer)));
+            files.push_back(std::make_shared<posix_fd>(deserialize_file(buffer, restore_host_resources)));
         }
 
         std::map<int, descriptor> restored{};
