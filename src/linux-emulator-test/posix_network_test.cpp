@@ -2,6 +2,7 @@
 
 #include <posix_network.hpp>
 #include <network/native_pcap.hpp>
+#include <network/native_network.hpp>
 
 #include <array>
 #include <cerrno>
@@ -203,6 +204,32 @@ namespace sogen
         EXPECT_EQ(101U, bytes[20]);
         EXPECT_EQ(4U, bytes[40] >> 4U);
         EXPECT_EQ(4U, pcap_packet_count(bytes));
+    }
+
+    TEST(posix_network_test, native_report_hex_encodes_payload_bytes)
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("sogen-native-network-" + std::to_string(::getpid()) + ".jsonl");
+        const std::array payload{std::byte{0xAB}, std::byte{0x01}};
+        {
+            network::native_network_reporter reporter{path};
+            reporter.append(7, 11, {
+                .socket_id = 79,
+                .action = "sendto",
+                .protocol = "udp",
+                .local_address = "10.0.2.15:49152",
+                .remote_address = "10.0.2.3:53",
+                .byte_count = payload.size(),
+                .payload = payload,
+            });
+        }
+        std::ifstream input{path};
+        const std::string report{
+            std::istreambuf_iterator<char>{input},
+            std::istreambuf_iterator<char>{},
+        };
+        std::filesystem::remove(path);
+        EXPECT_NE(std::string::npos, report.find("\"payload_hex\":\"ab01\""));
     }
 
     TEST(posix_network_test, native_pcap_does_not_invent_a_handshake_for_blocked_payloads)

@@ -36,7 +36,7 @@ namespace sogen::network
                 default:
                     if (static_cast<unsigned char>(character) < 0x20)
                     {
-                        constexpr std::array digits{"0123456789abcdef"};
+                        constexpr std::string_view digits{"0123456789abcdef"};
                         result += "\\u00";
                         result += digits.at((static_cast<unsigned char>(character) >> 4U) & 0xFU);
                         result += digits.at(static_cast<unsigned char>(character) & 0xFU);
@@ -54,7 +54,7 @@ namespace sogen::network
 
         std::string hex_payload(const std::span<const std::byte> data)
         {
-            constexpr std::array digits{"0123456789abcdef"};
+            constexpr std::string_view digits{"0123456789abcdef"};
             constexpr size_t payload_limit = 512;
             const auto bounded = data.first(std::min(data.size(), payload_limit));
             std::string result{};

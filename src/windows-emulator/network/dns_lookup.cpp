@@ -28,6 +28,7 @@ namespace sogen
                     {
                         return {};
                     }
+                    this->notify_query(hostname, family);
 
                     // fetch() resolves the Host authority; the guest only needs a synthetic address to connect.
                     address resolved{};
@@ -59,8 +60,9 @@ namespace sogen
 
             struct null_dns_lookup final : dns_lookup
             {
-                std::vector<address> resolve_host(const std::string_view hostname, const std::optional<int> /*family*/) override
+                std::vector<address> resolve_host(const std::string_view hostname, const std::optional<int> family) override
                 {
+                    this->notify_query(hostname, family);
                     this->notify_resolution(hostname, {});
                     return {};
                 }
@@ -205,6 +207,14 @@ namespace sogen
             initialize_wsa();
         }
 
+        void dns_lookup::notify_query(const std::string_view hostname, const std::optional<int> family) const
+        {
+            if (this->on_query)
+            {
+                this->on_query(hostname, family);
+            }
+        }
+
         void dns_lookup::notify_resolution(const std::string_view hostname, const std::span<const address> results) const
         {
             if (this->on_resolution)
@@ -215,6 +225,7 @@ namespace sogen
 
         std::vector<address> dns_lookup::resolve_host(const std::string_view hostname, const std::optional<int> family)
         {
+            this->notify_query(hostname, family);
             if (const auto* proxy_host = std::getenv("PANDBOX_DNS_ADDR"))
             {
                 const auto* proxy_port_text = std::getenv("PANDBOX_DNS_PORT");
