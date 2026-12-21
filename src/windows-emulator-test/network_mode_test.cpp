@@ -87,6 +87,28 @@ namespace sogen::test
         EXPECT_TRUE(lookup->resolve_host("localhost").empty());
     }
 
+    TEST(NetworkModeTest, OfflineDnsPreservesIntentBeforeFailedResolution)
+    {
+        const auto lookup = network::create_dns_lookup(network::network_mode::offline);
+        std::string queried_hostname{};
+        std::optional<int> queried_family{};
+        bool resolution_reported{};
+        lookup->on_query = [&](const std::string_view hostname, const std::optional<int> family) {
+            queried_hostname = hostname;
+            queried_family = family;
+        };
+        lookup->on_resolution = [&](const std::string_view, const std::span<const network::address> results) {
+            resolution_reported = true;
+            EXPECT_TRUE(results.empty());
+        };
+
+        EXPECT_TRUE(lookup->resolve_host("missing.example", AF_INET).empty());
+        EXPECT_EQ(queried_hostname, "missing.example");
+        ASSERT_TRUE(queried_family.has_value());
+        EXPECT_EQ(*queried_family, AF_INET);
+        EXPECT_TRUE(resolution_reported);
+    }
+
     TEST(NetworkModeTest, ParseAcceptsOnlyKnownModes)
     {
         EXPECT_EQ(network::parse_network_mode("offline"), network::network_mode::offline);

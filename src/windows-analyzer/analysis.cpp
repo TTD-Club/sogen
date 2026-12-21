@@ -919,19 +919,25 @@ namespace sogen
 
             c.win_emu->emu().hook_memory_write(min, watched_size,
                                                [&c](cpu_interface&, const uint64_t address, const void* value, size_t size) {
-                                                   const auto& watched_module = *c.win_emu->mod_manager.executable;
-
-                                                   const auto sym = watched_module.imports.find(address);
-                                                   if (sym == watched_module.imports.end())
+                                                   const auto* watched_module =
+                                                       c.win_emu->mod_manager.find_by_address(address);
+                                                   if (!watched_module)
                                                    {
-                                                       // TODO: Print unaligned write accesses?
+                                                       return;
+                                                   }
+
+                                                   const auto sym = watched_module->imports.find(address);
+                                                   if (sym == watched_module->imports.end() ||
+                                                       sym->second.module_index >= watched_module->imported_modules.size())
+                                                   {
                                                        return;
                                                    }
 
                                                    uint64_t int_value{};
                                                    memcpy(&int_value, value, std::min(size, sizeof(int_value)));
 
-                                                   const auto import_module = watched_module.imported_modules.at(sym->second.module_index);
+                                                   const auto& import_module =
+                                                       watched_module->imported_modules[sym->second.module_index];
 
                                                    c.emit_observation<import_write_event>([&](auto& event) {
                                                        event.size = size;
@@ -944,7 +950,11 @@ namespace sogen
             c.win_emu->emu().hook_memory_read(
                 min, watched_size, [&c, slot_size](cpu_interface&, const uint64_t address, const void*, size_t) {
                     const auto rip = c.win_emu->active_cpu().read_instruction_pointer();
-                    const auto& watched_module = *c.win_emu->mod_manager.executable;
+                    const auto* watched_module = c.win_emu->mod_manager.find_by_address(address);
+                    if (!watched_module)
+                    {
+                        return;
+                    }
                     const auto accessor_module = get_module_if_interesting(c.win_emu->mod_manager, c.settings->modules, rip);
 
                     if (!accessor_module.has_value())
@@ -952,8 +962,9 @@ namespace sogen
                         return;
                     }
 
-                    const auto sym = watched_module.imports.find(address);
-                    if (sym == watched_module.imports.end())
+                    const auto sym = watched_module->imports.find(address);
+                    if (sym == watched_module->imports.end() ||
+                        sym->second.module_index >= watched_module->imported_modules.size())
                     {
                         return;
                     }
@@ -963,7 +974,7 @@ namespace sogen
                                                                    : c.win_emu->memory.read_memory<uint64_t>(address);
                     access.access_context = c.make_execution_context();
                     access.import_name = sym->second.name;
-                    access.import_module = watched_module.imported_modules.at(sym->second.module_index);
+                    access.import_module = watched_module->imported_modules[sym->second.module_index];
 
                     const auto& t = c.win_emu->current_thread();
                     access.access_inst_count = t.executed_instructions;

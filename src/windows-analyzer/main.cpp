@@ -1345,43 +1345,52 @@ namespace sogen
                     }
                 };
             win_emu->socket_factory().on_event = emit_network;
-            win_emu->dns_lookup().on_resolution =
-                [emit_network, offline = options.network == network::network_mode::offline](
-                    const std::string_view hostname, const std::span<const network::address> results) {
-                    auto exchange = network::build_native_dns_exchange(hostname, results);
+            const auto offline = options.network == network::network_mode::offline;
+            win_emu->dns_lookup().on_query =
+                [emit_network, offline](const std::string_view hostname, const std::optional<int> /*family*/) {
+                    const auto exchange = network::build_native_dns_exchange(hostname, {});
                     if (exchange.query.empty())
                     {
                         return;
                     }
                     const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
-                    const auto local = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384));
-                    const std::string remote{"10.0.2.3:53"};
                     emit_network({
                         .socket_id = socket_id,
                         .action = "sendto",
                         .protocol = "udp",
-                        .local_address = local,
-                        .remote_address = remote,
+                        .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
+                        .remote_address = "10.0.2.3:53",
                         .byte_count = offline ? 0U : exchange.query.size(),
                         .error = offline ? 1 : 0,
                         .blocked = offline,
                         .payload = exchange.query,
                     });
-                    if (!offline && !results.empty() && !exchange.response.empty())
+                };
+            win_emu->dns_lookup().on_resolution =
+                [emit_network, offline](const std::string_view hostname, const std::span<const network::address> results) {
+                    if (offline)
                     {
-                        emit_network({
-                            .socket_id = socket_id,
-                            .action = "recvfrom",
-                            .protocol = "udp",
-                            .local_address = local,
-                            .remote_address = remote,
-                            .byte_count = exchange.response.size(),
-                            .payload = exchange.response,
-                        });
+                        return;
                     }
+                    const auto exchange = network::build_native_dns_exchange(hostname, results);
+                    if (exchange.response.empty())
+                    {
+                        return;
+                    }
+                    const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
+                    emit_network({
+                        .socket_id = socket_id,
+                        .action = "recvfrom",
+                        .protocol = "udp",
+                        .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
+                        .remote_address = "10.0.2.3:53",
+                        .byte_count = exchange.response.size(),
+                        .payload = exchange.response,
+                    });
                 };
             const auto network_capture_guard = utils::finally([&win_emu] {
                 win_emu->socket_factory().on_event = {};
+                win_emu->dns_lookup().on_query = {};
                 win_emu->dns_lookup().on_resolution = {};
             });
             ttd::prepare_replay(*win_emu, options.ttd);
