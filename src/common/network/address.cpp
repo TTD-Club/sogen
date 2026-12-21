@@ -6,6 +6,10 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #endif
+#if !defined(_WIN32)
+#include <netdb.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>

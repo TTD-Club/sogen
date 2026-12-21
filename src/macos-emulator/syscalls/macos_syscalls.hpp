@@ -65,6 +65,7 @@ namespace sogen
     void sys_socket(const macos_syscall_context& c);
     void sys_connect(const macos_syscall_context& c);
     void sys_sendto(const macos_syscall_context& c);
+    void sys_recvfrom(const macos_syscall_context& c);
     void sys_getpeername(const macos_syscall_context& c);
     void sys_stat64(const macos_syscall_context& c);
     void sys_fstat64(const macos_syscall_context& c);

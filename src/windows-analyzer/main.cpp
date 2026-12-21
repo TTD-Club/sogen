@@ -10,6 +10,8 @@
 #include <scoped_hook.hpp>
 #include <registry/registry_file.hpp>
 #include <registry/registry_state_file.hpp>
+#include <network/native_network.hpp>
+#include <network/native_pcap.hpp>
 
 #include "object_watching.hpp"
 #include <snapshot.hpp>
@@ -153,6 +155,8 @@ namespace sogen
             std::filesystem::path snapshot_directory{"snapshots"};
             std::filesystem::path minidump_path{};
             std::filesystem::path report_path{};
+            std::filesystem::path network_report_path{};
+            std::filesystem::path network_pcap_path{};
             std::filesystem::path stdout_path{};
             std::filesystem::path memory_dump_directory{};
             uint64_t memory_dump_max_bytes{32ULL << 20};
@@ -412,6 +416,8 @@ namespace sogen
                     }
                 };
                 add_output("--report", options.report_path);
+                add_output("--network-report", options.network_report_path);
+                add_output("--network-pcap", options.network_pcap_path);
                 add_output("--stdout", options.stdout_path);
                 add_output("--ttd-record", options.ttd.record);
                 arguments.insert(arguments.end(), {"--report-format", options.report_format,
@@ -1321,10 +1327,71 @@ namespace sogen
                 ui = std::make_unique<ttd::recordable_ui_backend>(std::make_unique<null_ui_backend>());
             }
             const auto win_emu = setup_emulator(options, args, emulator_interfaces{.ui = std::move(ui), .processes = manager.get()});
+            const auto network_reporter = options.network_report_path.empty()
+                                              ? std::shared_ptr<network::native_network_reporter>{}
+                                              : std::make_shared<network::native_network_reporter>(options.network_report_path);
+            const auto network_pcap = options.network_pcap_path.empty()
+                                          ? std::shared_ptr<network::native_pcap_writer>{}
+                                          : std::make_shared<network::native_pcap_writer>(options.network_pcap_path);
+            const auto emit_network =
+                [emulator = win_emu.get(), network_reporter, network_pcap](const network::native_network_event& event) {
+                    if (network_reporter)
+                    {
+                        network_reporter->append(emulator->process.process_id, emulator->get_executed_instructions(), event);
+                    }
+                    if (network_pcap)
+                    {
+                        network_pcap->append(event);
+                    }
+                };
+            win_emu->socket_factory().on_event = emit_network;
+            win_emu->dns_lookup().on_resolution =
+                [emit_network, offline = options.network == network::network_mode::offline](
+                    const std::string_view hostname, const std::span<const network::address> results) {
+                    auto exchange = network::build_native_dns_exchange(hostname, results);
+                    if (exchange.query.empty())
+                    {
+                        return;
+                    }
+                    const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
+                    const auto local = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384));
+                    const std::string remote{"10.0.2.3:53"};
+                    emit_network({
+                        .socket_id = socket_id,
+                        .action = "sendto",
+                        .protocol = "udp",
+                        .local_address = local,
+                        .remote_address = remote,
+                        .byte_count = offline ? 0U : exchange.query.size(),
+                        .error = offline ? 1 : 0,
+                        .blocked = offline,
+                        .payload = exchange.query,
+                    });
+                    if (!offline && !results.empty() && !exchange.response.empty())
+                    {
+                        emit_network({
+                            .socket_id = socket_id,
+                            .action = "recvfrom",
+                            .protocol = "udp",
+                            .local_address = local,
+                            .remote_address = remote,
+                            .byte_count = exchange.response.size(),
+                            .payload = exchange.response,
+                        });
+                    }
+                };
+            const auto network_capture_guard = utils::finally([&win_emu] {
+                win_emu->socket_factory().on_event = {};
+                win_emu->dns_lookup().on_resolution = {};
+            });
             ttd::prepare_replay(*win_emu, options.ttd);
             if (options.network == network::network_mode::live)
             {
                 win_emu->log.warn("Network mode is live: the guest can use the host network\n");
+            }
+            else if (options.network == network::network_mode::egress)
+            {
+                win_emu->log.warn("Network mode is egress: host listener ports are denied\n");
             }
             if (registry_state)
             {
@@ -1693,6 +1760,8 @@ namespace sogen
 #endif
             app.add_option("--minidump", options.minidump_path, "Load minidump from path");
             app.add_option("--report", options.report_path, "Write machine-readable analysis events to a file");
+            app.add_option("--network-report", options.network_report_path, "Write structured native network events as JSONL");
+            app.add_option("--network-pcap", options.network_pcap_path, "Write synthetic guest socket frames as a raw-IP PCAP");
             app.add_option("--report-format", options.report_format, "Report format (supported: jsonl)")->capture_default_str();
             app.add_option("--stdout", options.stdout_path, "Write guest console output to a file");
             app.add_option("--memory-dump-dir", options.memory_dump_directory,
@@ -1751,9 +1820,9 @@ namespace sogen
                            "Minimum processes reported to the guest, including the analyzed process");
 
             std::string network_name{network::to_string(network::network_mode::offline)};
-            app.add_option("--network", network_name, "Guest network access: offline (no host network) or live")
+            app.add_option("--network", network_name, "Guest network access: offline, egress-only, or live")
                 ->capture_default_str()
-                ->check(CLI::IsMember({"offline", "live"}));
+                ->check(CLI::IsMember({"offline", "egress", "live"}));
 
             std::string start_time{};
             app.add_option("--start-time", start_time,

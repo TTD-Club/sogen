@@ -7,7 +7,9 @@
 #include <posix_open.hpp>
 #include <posix_pipe.hpp>
 
+#include <network/address.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <optional>
@@ -93,12 +95,75 @@ namespace sogen
             return false;
         }
 
-        int open_socket(posix_fd_table& fds)
+        int open_socket(posix_fd_table& fds, const int domain, const int type, const int protocol)
         {
             posix_fd socket{};
             socket.type = fd_type::socket;
             socket.flags = MACOS_O_RDWR;
+            socket.socket_state = std::make_shared<posix_socket_state>();
+            socket.socket_state->domain = domain;
+            socket.socket_state->type = type;
+            socket.socket_state->protocol = protocol;
             return fds.allocate(std::move(socket));
+        }
+
+#pragma pack(push, 1)
+        struct macos_sockaddr_in
+        {
+            uint8_t length{sizeof(macos_sockaddr_in)};
+            uint8_t family{2};
+            uint16_t port{};
+            uint32_t address{};
+            uint8_t zero[8]{};
+        };
+#pragma pack(pop)
+        static_assert(sizeof(macos_sockaddr_in) == 16);
+
+        uint64_t macos_socket_errno(const int error)
+        {
+            switch (error)
+            {
+            case EAGAIN:
+                return macos_errno::MACOS_EAGAIN;
+            case EPIPE:
+                return macos_errno::MACOS_EPIPE;
+            case ENOTCONN:
+                return macos_errno::MACOS_ENOTCONN;
+            case ECONNRESET:
+                return macos_errno::MACOS_ECONNRESET;
+            case ECONNREFUSED:
+                return macos_errno::MACOS_ECONNREFUSED;
+            case ENETUNREACH:
+                return macos_errno::MACOS_ENETUNREACH;
+            case EHOSTUNREACH:
+                return macos_errno::MACOS_EHOSTUNREACH;
+            case ETIMEDOUT:
+                return macos_errno::MACOS_ETIMEDOUT;
+            default:
+                return macos_errno::MACOS_EIO;
+            }
+        }
+
+        posix_socket_state* socket_state(posix_fd* file)
+        {
+            return file && file->type == fd_type::socket && file->socket_state ? file->socket_state.get() : nullptr;
+        }
+
+        network::address network_address(const macos_sockaddr_in& guest)
+        {
+            sockaddr_in host{};
+            host.sin_family = AF_INET;
+            host.sin_port = guest.port;
+            host.sin_addr.s_addr = guest.address;
+            return network::address{host};
+        }
+
+        macos_sockaddr_in guest_address(const network::address& host)
+        {
+            macos_sockaddr_in guest{};
+            guest.port = host.get_in_addr().sin_port;
+            guest.address = host.get_in_addr().sin_addr.s_addr;
+            return guest;
         }
     }
 
@@ -142,17 +207,55 @@ namespace sogen
     void sys_write(const macos_syscall_context& c)
     {
         const auto fd = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
-        const auto buffer = get_macos_syscall_argument(c.emu, 1);
+        const auto buffer_address = get_macos_syscall_argument(c.emu, 1);
         const auto size = get_macos_syscall_argument(c.emu, 2);
-        write_macos_syscall_result(c, posix_write(io_context(c.emu_ref), fd, buffer, size));
+        auto* file = c.emu_ref.fds.get(fd);
+        if (auto* socket = socket_state(file))
+        {
+            std::vector<std::byte> buffer(static_cast<size_t>(size));
+            if (size != 0 && !c.emu.try_read_memory(buffer_address, buffer.data(), buffer.size()))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+            errno = 0;
+            const auto result = c.emu_ref.network.send(*socket, buffer);
+            if (result < 0)
+            {
+                write_macos_syscall_error(c, macos_socket_errno(errno));
+                return;
+            }
+            write_macos_syscall_success(c, static_cast<uint64_t>(result));
+            return;
+        }
+        write_macos_syscall_result(c, posix_write(io_context(c.emu_ref), fd, buffer_address, size));
     }
 
     void sys_read(const macos_syscall_context& c)
     {
         const auto fd = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
-        const auto buffer = get_macos_syscall_argument(c.emu, 1);
+        const auto buffer_address = get_macos_syscall_argument(c.emu, 1);
         const auto size = get_macos_syscall_argument(c.emu, 2);
-        write_macos_syscall_result(c, posix_read(io_context(c.emu_ref), fd, buffer, size));
+        auto* file = c.emu_ref.fds.get(fd);
+        if (auto* socket = socket_state(file))
+        {
+            std::vector<std::byte> buffer(static_cast<size_t>(size));
+            errno = 0;
+            const auto result = c.emu_ref.network.receive(*socket, buffer);
+            if (result < 0)
+            {
+                write_macos_syscall_error(c, macos_socket_errno(errno));
+                return;
+            }
+            if (result > 0 && !c.emu.try_write_memory(buffer_address, buffer.data(), static_cast<size_t>(result)))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+            write_macos_syscall_success(c, static_cast<uint64_t>(result));
+            return;
+        }
+        write_macos_syscall_result(c, posix_read(io_context(c.emu_ref), fd, buffer_address, size));
     }
 
     void sys_lseek(const macos_syscall_context& c)
@@ -363,32 +466,61 @@ namespace sogen
         c.emu_ref.stop();
     }
 
-    // Local sockets can be created, but no daemon listens anywhere in the emulation root, so every address a
-    // guest tries to reach does not exist.
     void sys_socket(const macos_syscall_context& c)
     {
-        constexpr uint64_t af_unix = 1;
+        constexpr int af_unix = 1;
+        constexpr int af_inet = 2;
+        constexpr int sock_stream = 1;
+        constexpr int sock_dgram = 2;
 
-        const auto domain = get_macos_syscall_argument(c.emu, 0);
-        if (domain != af_unix)
+        const auto domain = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
+        const auto type = static_cast<int>(get_macos_syscall_argument(c.emu, 1));
+        const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
+        if ((domain != af_unix && domain != af_inet) || (type != sock_stream && type != sock_dgram))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
             return;
         }
-
-        write_macos_syscall_success(c, static_cast<uint64_t>(open_socket(c.emu_ref.fds)));
+        write_macos_syscall_success(c, static_cast<uint64_t>(open_socket(c.emu_ref.fds, domain, type, protocol)));
     }
 
     void sys_connect(const macos_syscall_context& c)
     {
-        const auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
-        if (file == nullptr || file->type != fd_type::socket)
+        constexpr int af_unix = 1;
+        constexpr int af_inet = 2;
+        auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
+        auto* socket = socket_state(file);
+        if (!socket)
         {
             write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
             return;
         }
-
-        write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+        if (socket->domain == af_unix)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
+            return;
+        }
+        const auto address_pointer = get_macos_syscall_argument(c.emu, 1);
+        const auto address_length = get_macos_syscall_argument(c.emu, 2);
+        macos_sockaddr_in guest{};
+        if (socket->domain != af_inet || address_length < sizeof(guest) ||
+            !c.emu.try_read_memory(address_pointer, &guest, sizeof(guest)) || guest.family != af_inet)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
+            return;
+        }
+        const auto remote = network_address(guest);
+        errno = 0;
+        if (c.emu_ref.network.connect(*socket, remote) != 0)
+        {
+            socket->so_error = errno;
+            write_macos_syscall_error(c, macos_socket_errno(errno));
+            return;
+        }
+        socket->connected = true;
+        socket->peer_port = guest.port;
+        socket->peer_addr = guest.address;
+        write_macos_syscall_success(c, 0);
     }
 
     void sys_setsockopt(const macos_syscall_context& c)
@@ -424,38 +556,126 @@ namespace sogen
 
     void sys_sendto(const macos_syscall_context& c)
     {
-        const auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
-        if (file == nullptr || file->type != fd_type::socket)
+        auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
+        auto* socket = socket_state(file);
+        if (!socket)
         {
             write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
             return;
         }
-
-        const auto buffer = get_macos_syscall_argument(c.emu, 1);
-        const auto size = std::min<uint64_t>(get_macos_syscall_argument(c.emu, 2), 512);
-        std::string message(static_cast<size_t>(size), '\0');
-        if (!c.emu.try_read_memory(buffer, message.data(), message.size()))
+        const auto buffer_address = get_macos_syscall_argument(c.emu, 1);
+        const auto size = static_cast<size_t>(get_macos_syscall_argument(c.emu, 2));
+        const auto flags = static_cast<int>(get_macos_syscall_argument(c.emu, 3));
+        const auto address_pointer = get_macos_syscall_argument(c.emu, 4);
+        const auto address_length = get_macos_syscall_argument(c.emu, 5);
+        std::vector<std::byte> buffer(size);
+        if (size != 0 && !c.emu.try_read_memory(buffer_address, buffer.data(), size))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
         }
-
-        c.emu_ref.log.log("sendto: %s\n", message.c_str());
-
-        const auto address = get_macos_syscall_argument(c.emu, 4);
-        write_macos_syscall_error(c, address == 0 ? macos_errno::MACOS_ENOTCONN : macos_errno::MACOS_ENOENT);
+        errno = 0;
+        int64_t result{};
+        if (address_pointer == 0)
+        {
+            result = c.emu_ref.network.send(*socket, buffer, flags);
+        }
+        else
+        {
+            macos_sockaddr_in guest{};
+            if (address_length < sizeof(guest) || !c.emu.try_read_memory(address_pointer, &guest, sizeof(guest)) || guest.family != 2)
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
+                return;
+            }
+            const auto remote = network_address(guest);
+            result = c.emu_ref.network.send_to(*socket, remote, buffer, flags);
+            if (result >= 0)
+            {
+                socket->peer_port = guest.port;
+                socket->peer_addr = guest.address;
+            }
+        }
+        if (result < 0)
+        {
+            write_macos_syscall_error(c, macos_socket_errno(errno));
+            return;
+        }
+        write_macos_syscall_success(c, static_cast<uint64_t>(result));
     }
 
-    void sys_getpeername(const macos_syscall_context& c)
+    void sys_recvfrom(const macos_syscall_context& c)
     {
-        const auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
-        if (file == nullptr || file->type != fd_type::socket)
+        auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
+        auto* socket = socket_state(file);
+        if (!socket)
         {
             write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
             return;
         }
+        const auto buffer_address = get_macos_syscall_argument(c.emu, 1);
+        const auto size = static_cast<size_t>(get_macos_syscall_argument(c.emu, 2));
+        const auto flags = static_cast<int>(get_macos_syscall_argument(c.emu, 3));
+        const auto address_pointer = get_macos_syscall_argument(c.emu, 4);
+        const auto address_length_pointer = get_macos_syscall_argument(c.emu, 5);
+        std::vector<std::byte> buffer(size);
+        network::address remote{};
+        errno = 0;
+        const auto result = c.emu_ref.network.receive_from(*socket, remote, buffer, flags);
+        if (result < 0)
+        {
+            write_macos_syscall_error(c, macos_socket_errno(errno));
+            return;
+        }
+        if (result > 0 && !c.emu.try_write_memory(buffer_address, buffer.data(), static_cast<size_t>(result)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        if (address_pointer != 0 && address_length_pointer != 0 && remote.is_ipv4())
+        {
+            auto guest = guest_address(remote);
+            if (socket->peer_port != 0)
+            {
+                guest.port = socket->peer_port;
+                guest.address = socket->peer_addr;
+            }
+            const uint32_t guest_size = sizeof(guest);
+            if (!c.emu.try_write_memory(address_pointer, &guest, sizeof(guest)) ||
+                !c.emu.try_write_memory(address_length_pointer, &guest_size, sizeof(guest_size)))
+            {
+                write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+                return;
+            }
+        }
+        write_macos_syscall_success(c, static_cast<uint64_t>(result));
+    }
 
-        write_macos_syscall_error(c, macos_errno::MACOS_ENOTCONN);
+    void sys_getpeername(const macos_syscall_context& c)
+    {
+        auto* file = c.emu_ref.fds.get(static_cast<int>(get_macos_syscall_argument(c.emu, 0)));
+        auto* socket = socket_state(file);
+        if (!socket)
+        {
+            write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
+            return;
+        }
+        if (!socket->connected)
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_ENOTCONN);
+            return;
+        }
+        macos_sockaddr_in guest{};
+        guest.port = socket->peer_port;
+        guest.address = socket->peer_addr;
+        const uint32_t guest_size = sizeof(guest);
+        if (!c.emu.try_write_memory(get_macos_syscall_argument(c.emu, 1), &guest, sizeof(guest)) ||
+            !c.emu.try_write_memory(get_macos_syscall_argument(c.emu, 2), &guest_size, sizeof(guest_size)))
+        {
+            write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
+            return;
+        }
+        write_macos_syscall_success(c, 0);
     }
     namespace
     {

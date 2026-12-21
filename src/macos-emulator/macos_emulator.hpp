@@ -8,6 +8,7 @@
 #include <posix_file_system.hpp>
 #include <posix_memory_manager.hpp>
 #include <utils/function.hpp>
+#include <posix_network.hpp>
 
 #include "macho.hpp"
 #include "macos_file_ids.hpp"
@@ -102,6 +103,7 @@ namespace sogen
         posix_memory_manager memory;
         posix_file_system file_system;
         posix_fd_table fds{};
+        posix_network network{};
         macos_file_ids file_ids{};
         macos_mach_ports mach_ports{};
         macos_syscall_dispatcher dispatcher{};

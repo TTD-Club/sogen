@@ -489,6 +489,7 @@ namespace sogen
           memory(*this->emu_, MACOS_MEMORY_LAYOUT),
           file_system(parent.file_system),
           fds(parent.fds.fork()),
+          network(parent.network.settings()),
           file_ids(parent.file_ids),
           mach_ports(parent.mach_ports.for_new_task()),
           shared_region(parent.shared_region),

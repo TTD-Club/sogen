@@ -17,6 +17,8 @@
 #include <native_memory_artifact.hpp>
 #include <native_ttd_recorder.hpp>
 #include <network/address.hpp>
+#include <network/native_network.hpp>
+#include <network/native_pcap.hpp>
 #include <serialization.hpp>
 #include <utils/interupt_handler.hpp>
 
@@ -54,6 +56,10 @@ namespace sogen
             bool process_memory_dump{false};
             uint32_t uid{1000};
             uint32_t gid{1000};
+            network::native_network_mode network_mode{network::native_network_mode::offline};
+            std::optional<network::address> dns_proxy{};
+            std::filesystem::path network_report{};
+            std::filesystem::path network_pcap{};
         };
 
         uint64_t recorded_kinds(const cli_options& options)
@@ -103,7 +109,9 @@ namespace sogen
         }
 
 
-        void run_recording(linux_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path)
+        void run_recording(linux_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path,
+                           const std::shared_ptr<network::native_network_reporter>& network_reporter,
+                           const std::shared_ptr<network::native_pcap_writer>& network_pcap)
         {
             ttd::native_recorder recorder(
                 emu.emu(), trace_path,
@@ -122,6 +130,7 @@ namespace sogen
                               {"process_images", "native-v1"},
                               {"user_id", std::to_string(emu.process.uid)},
                               {"group_id", std::to_string(emu.process.gid)},
+                              {"network", std::string(network::to_string(options.network_mode))},
                               {"replay", "history-only"}},
                  .save_state =
                      [&emu] {
@@ -154,6 +163,18 @@ namespace sogen
             };
             add_process_image();
             const auto exec_callback = emu.on_exec.add(add_process_image);
+            emu.network.on_event = [&emu, &recorder, network_reporter, network_pcap](const network::native_network_event& event) {
+                auto scoped_event = event;
+                scoped_event.socket_id ^= static_cast<uint64_t>(emu.process.pid) << 32U;
+                if (network_reporter)
+                {
+                    network_reporter->append(emu.process.pid, recorder.position(), scoped_event);
+                }
+                if (network_pcap)
+                {
+                    network_pcap->append(scoped_event);
+                }
+            };
 
             std::optional<native_memory_artifact_writer> memory_artifacts{};
             if (!options.memory_dump_directory.empty())
@@ -236,8 +257,9 @@ namespace sogen
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
             };
-            emu.on_fork = [&options](linux_emulator& child) {
-                run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid));
+            emu.on_fork = [&options, network_reporter, network_pcap](linux_emulator& child) {
+                run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid),
+                              network_reporter, network_pcap);
             };
 
 
@@ -271,6 +293,7 @@ namespace sogen
             }
 
             emu.on_syscall = {};
+            emu.network.on_event = {};
             emu.on_syscall_return = {};
             emu.on_fork = {};
             emu.on_module_load.remove(module_callback);
@@ -317,8 +340,20 @@ namespace sogen
         app.add_option("--memory-dump-total-max-bytes", opts.memory_dump_total_max_bytes,
                        "Maximum memory-capture bytes for one process");
         app.add_flag("--process-memory-dump", opts.process_memory_dump, "Capture mapped process memory at analysis end");
+        std::string network_mode{network::to_string(opts.network_mode)};
+        std::string dns_proxy{};
+        app.add_option("--network", network_mode, "Guest network access: offline, egress-only, or live")
+            ->check(CLI::IsMember({"offline", "egress", "live"}));
+        app.add_option("--dns-proxy", dns_proxy, "Optional host DNS proxy address as IP:port");
+        app.add_option("--network-report", opts.network_report, "Write structured native network events as JSONL");
+        app.add_option("--network-pcap", opts.network_pcap, "Write synthetic guest socket frames as a raw-IP PCAP");
 
         CLI11_PARSE(app, argc, argv);
+        opts.network_mode = network::parse_native_network_mode(network_mode);
+        if (!dns_proxy.empty())
+        {
+            opts.dns_proxy.emplace(dns_proxy);
+        }
         for (const auto& [name, value] : environment)
         {
             const auto prefix = name + "=";
@@ -359,6 +394,7 @@ namespace sogen
         {
             auto create_backend = [] { return create_x86_64_emulator_from_environment(); };
             linux_emulator linux_emu(create_backend, opts.emulation_root);
+            linux_emu.network.configure({.mode = opts.network_mode, .dns_proxy = opts.dns_proxy});
             linux_emu.process.uid = opts.uid;
             linux_emu.process.euid = opts.uid;
             linux_emu.process.gid = opts.gid;
@@ -391,7 +427,13 @@ namespace sogen
             {
                 try
                 {
-                    run_recording(linux_emu, opts, opts.ttd_record);
+                    const auto network_reporter = opts.network_report.empty()
+                                                      ? std::shared_ptr<network::native_network_reporter>{}
+                                                      : std::make_shared<network::native_network_reporter>(opts.network_report);
+                    const auto network_pcap = opts.network_pcap.empty()
+                                                  ? std::shared_ptr<network::native_pcap_writer>{}
+                                                  : std::make_shared<network::native_pcap_writer>(opts.network_pcap);
+                    run_recording(linux_emu, opts, opts.ttd_record, network_reporter, network_pcap);
                 }
                 catch (...)
                 {
