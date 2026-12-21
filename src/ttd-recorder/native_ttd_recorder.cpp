@@ -632,6 +632,16 @@ namespace sogen::ttd
         open_input_.reset();
     }
 
+    void native_recorder::add_network_event(native_network_record event)
+    {
+        event.step = position_;
+        if (!network_events_.events.empty() && event.step < network_events_.events.back().step)
+        {
+            throw std::runtime_error("Native network event position moved backwards");
+        }
+        network_events_.events.push_back(std::move(event));
+    }
+
     void native_recorder::add_process_image(native_process_image_info image)
     {
         process_images_.push_back({
@@ -805,6 +815,7 @@ namespace sogen::ttd
         const auto regions = encode_memory_regions(memory_regions_);
         const auto process_images = encode_process_images(process_images_);
         const auto replay_inputs = encode_native_replay_inputs(replay_inputs_);
+        const auto network_events = encode_native_network_records(network_events_);
 
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
@@ -833,6 +844,9 @@ namespace sogen::ttd
             section_entry{.type = section_type::native_replay_inputs,
                           .offset = append_to_file(replay_inputs),
                           .size = replay_inputs.size()},
+            section_entry{.type = section_type::native_network_events,
+                          .offset = append_to_file(network_events),
+                          .size = network_events.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

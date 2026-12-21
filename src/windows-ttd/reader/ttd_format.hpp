@@ -137,6 +137,9 @@ namespace sogen::ttd
         // encoded as described at encode_native_replay_inputs. A native replay consumes these instead of consulting
         // host files, clocks, entropy, or networking.
         native_replay_inputs = 24,
+        // Platform-neutral guest-visible socket and DNS observations. Native POSIX recorders populate this independently
+        // of the replay transcript so offline tools can query network intent without JSONL or PCAP sidecars.
+        native_network_events = 25,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -227,6 +230,27 @@ namespace sogen::ttd
     struct native_replay_inputs
     {
         std::vector<native_replay_input> inputs{};
+    };
+
+    struct native_network_record
+    {
+        uint64_t step{};
+        uint32_t process_id{};
+        uint64_t socket_id{};
+        std::string action{};
+        std::string protocol{};
+        std::string local_address{};
+        std::string remote_address{};
+        std::string hostname{};
+        uint64_t byte_count{};
+        int32_t error{};
+        bool blocked{};
+        std::vector<std::byte> payload{};
+    };
+
+    struct native_network_records
+    {
+        std::vector<native_network_record> events{};
     };
 
     // What a recording read of one registry hive file, from the emulator's start: every byte a replay of the recording

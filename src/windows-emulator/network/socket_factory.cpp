@@ -3,7 +3,7 @@
 #include "static_socket_factory.hpp"
 #include "emscripten_http_socket_factory.hpp"
 #include <cerrno>
-#include <cstdlib>
+#include <utility>
 #if !defined(_WIN32)
 #include <poll.h>
 #endif
@@ -69,30 +69,16 @@ namespace sogen
                 set_socket_error(SERR(EACCES));
             }
 
-            std::optional<address> configured_dns_proxy()
-            {
-                const auto* host = std::getenv("PANDBOX_DNS_ADDR");
-                const auto* port_text = std::getenv("PANDBOX_DNS_PORT");
-                if (!host || !*host || !port_text)
-                {
-                    return std::nullopt;
-                }
-                const auto port = std::strtoul(port_text, nullptr, 10);
-                if (port == 0 || port > UINT16_MAX)
-                {
-                    return std::nullopt;
-                }
-                return address{std::string(host), static_cast<uint16_t>(port)};
-            }
 
             struct reporting_socket_wrapper : socket_wrapper
             {
                 reporting_socket_wrapper(const int af, const int type, const int protocol,
-                                         std::function<void(const native_network_event&)>* callback)
+                                         std::function<void(const native_network_event&)>* callback,
+                                         std::optional<address> dns_proxy)
                     : socket_wrapper(af, type, protocol),
                       type_(type),
                       callback_(callback),
-                      dns_proxy_(configured_dns_proxy())
+                      dns_proxy_(std::move(dns_proxy))
                 {
                 }
 
@@ -234,8 +220,9 @@ namespace sogen
 
             struct live_socket_factory : socket_factory
             {
-                explicit live_socket_factory(const bool egress_only = false)
-                    : egress_only_(egress_only)
+                explicit live_socket_factory(const bool egress_only = false, std::optional<address> dns_proxy = std::nullopt)
+                    : egress_only_(egress_only),
+                      dns_proxy_(std::move(dns_proxy))
                 {
                 }
 
@@ -243,9 +230,9 @@ namespace sogen
                 {
                     if (this->egress_only_)
                     {
-                        return std::make_unique<egress_socket_wrapper>(af, type, protocol, &this->on_event);
+                        return std::make_unique<egress_socket_wrapper>(af, type, protocol, &this->on_event, this->dns_proxy_);
                     }
-                    return std::make_unique<reporting_socket_wrapper>(af, type, protocol, &this->on_event);
+                    return std::make_unique<reporting_socket_wrapper>(af, type, protocol, &this->on_event, this->dns_proxy_);
                 }
 
                 int wait_for_sockets(const std::span<poll_entry> entries, const std::chrono::milliseconds wait) override
@@ -255,6 +242,7 @@ namespace sogen
 
               private:
                 bool egress_only_{};
+                std::optional<address> dns_proxy_{};
             };
         }
 
@@ -278,7 +266,8 @@ namespace sogen
             return address::get_local_addresses(family);
         }
 
-        std::unique_ptr<socket_factory> create_socket_factory(const network_mode mode)
+        std::unique_ptr<socket_factory> create_socket_factory(const network_mode mode,
+                                                              std::optional<address> dns_proxy)
         {
             if (mode == network_mode::live)
             {
@@ -286,12 +275,12 @@ namespace sogen
                 // No TCP in a browser, so live networking is forwarded over fetch() instead.
                 return create_emscripten_http_socket_factory();
 #else
-                return std::make_unique<live_socket_factory>();
+                return std::make_unique<live_socket_factory>(false, std::move(dns_proxy));
 #endif
             }
             if (mode == network_mode::egress)
             {
-                return std::make_unique<live_socket_factory>(true);
+                return std::make_unique<live_socket_factory>(true, std::move(dns_proxy));
             }
 
             (void)mode;

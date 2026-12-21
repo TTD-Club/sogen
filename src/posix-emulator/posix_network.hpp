@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,20 +31,28 @@ namespace sogen
 
         std::function<void(const network::native_network_event&)> on_event{};
 
-        int connect(posix_socket_state& socket, const network::address& remote);
+        int connect(posix_socket_state& socket, const network::address& remote,
+                    const network::address* reported_remote = nullptr);
+        int bind(posix_socket_state& socket, const network::address& local);
+        int listen(posix_socket_state& socket, int backlog);
+        int accept(posix_socket_state& socket, posix_socket_state& accepted, network::address& remote);
+        int shutdown(posix_socket_state& socket, int how);
         int64_t send(posix_socket_state& socket, std::span<const std::byte> data, int flags = 0);
         int64_t receive(posix_socket_state& socket, std::span<std::byte> data, int flags = 0);
         int64_t send_to(posix_socket_state& socket, const network::address& remote, std::span<const std::byte> data, int flags = 0);
         int64_t receive_from(posix_socket_state& socket, network::address& remote, std::span<std::byte> data, int flags = 0);
         void close(posix_socket_state& socket);
+        std::optional<network::address> local_endpoint(const posix_socket_state& socket) const;
+        std::optional<network::address> peer_endpoint(const posix_socket_state& socket) const;
 
       private:
         posix_network_settings settings_{};
+        std::map<const posix_socket_state*, network::address> intended_remotes_{};
 
         int ensure_socket(posix_socket_state& socket, int family);
         network::address route(const network::address& remote) const;
         std::string protocol(const posix_socket_state& socket) const;
-        std::string local_address(const posix_socket_state& socket) const;
+        std::string local_address_text(const posix_socket_state& socket) const;
         void report(const posix_socket_state& socket, std::string action, const network::address* remote,
                     uint64_t bytes, int error, bool blocked, std::span<const std::byte> payload = {}) const;
     };

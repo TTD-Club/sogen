@@ -64,6 +64,10 @@ namespace sogen
         this->register_unix_handler(MACOS_SYS_getuid, sys_getuid);
         this->register_unix_handler(MACOS_SYS_geteuid, sys_geteuid);
         this->register_unix_handler(MACOS_SYS_getpeername, sys_getpeername);
+        this->register_unix_handler(MACOS_SYS_sendmsg, sys_sendmsg);
+        this->register_unix_handler(MACOS_SYS_recvmsg, sys_recvmsg);
+        this->register_unix_handler(MACOS_SYS_accept, sys_accept);
+        this->register_unix_handler(MACOS_SYS_getsockname, sys_getsockname);
         this->register_unix_handler(MACOS_SYS_access, sys_access);
         this->register_unix_handler(MACOS_SYS_getppid, sys_getppid);
         this->register_unix_handler(MACOS_SYS_dup, sys_dup);
@@ -90,6 +94,13 @@ namespace sogen
         this->register_unix_handler(MACOS_SYS_connect, sys_connect);
         this->register_unix_handler(MACOS_SYS_sendto, sys_sendto);
         this->register_unix_handler(MACOS_SYS_recvfrom, sys_recvfrom);
+        this->register_unix_handler(MACOS_SYS_poll, sys_poll);
+        this->register_unix_handler(MACOS_SYS_bind, sys_bind);
+        this->register_unix_handler(MACOS_SYS_listen, sys_listen);
+        this->register_unix_handler(MACOS_SYS_getsockopt, sys_getsockopt);
+        this->register_unix_handler(MACOS_SYS_shutdown, sys_shutdown);
+        this->register_unix_handler(MACOS_SYS_socketpair, sys_socketpair);
+        this->register_unix_handler(MACOS_SYS_select, sys_select);
         this->register_unix_handler(MACOS_SYS_gettimeofday, sys_gettimeofday);
         this->register_unix_handler(MACOS_SYS_csops, sys_csops);
         this->register_unix_handler(MACOS_SYS_csops_audittoken, sys_csops_audittoken);

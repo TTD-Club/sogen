@@ -6,8 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <cstdlib>
 #include <thread>
+#include <utility>
 #if !defined(_WIN32)
 #include <netdb.h>
 #endif
@@ -97,9 +97,9 @@ namespace sogen
             }
 
             std::vector<address> resolve_with_proxy(const std::string_view hostname, const std::optional<int> family,
-                                                    const std::string_view proxy_host, const uint16_t proxy_port)
+                                                    const address& proxy)
             {
-                if (hostname.empty() || (family && *family != AF_UNSPEC && *family != AF_INET) || proxy_port == 0)
+                if (hostname.empty() || (family && *family != AF_UNSPEC && *family != AF_INET) || proxy.get_port() == 0)
                 {
                     return {};
                 }
@@ -138,7 +138,6 @@ namespace sogen
                 {
                     return {};
                 }
-                address proxy{std::string(proxy_host), proxy_port};
                 if (!socket.send(proxy, query))
                 {
                     return {};
@@ -202,7 +201,8 @@ namespace sogen
             }
         }
 
-        dns_lookup::dns_lookup()
+        dns_lookup::dns_lookup(std::optional<address> proxy)
+            : proxy_(std::move(proxy))
         {
             initialize_wsa();
         }
@@ -226,16 +226,11 @@ namespace sogen
         std::vector<address> dns_lookup::resolve_host(const std::string_view hostname, const std::optional<int> family)
         {
             this->notify_query(hostname, family);
-            if (const auto* proxy_host = std::getenv("PANDBOX_DNS_ADDR"))
+            if (this->proxy_)
             {
-                const auto* proxy_port_text = std::getenv("PANDBOX_DNS_PORT");
-                const auto proxy_port = proxy_port_text ? std::strtoul(proxy_port_text, nullptr, 10) : 0;
-                if (proxy_port > 0 && proxy_port <= UINT16_MAX)
-                {
-                    auto results = resolve_with_proxy(hostname, family, proxy_host, static_cast<uint16_t>(proxy_port));
-                    this->notify_resolution(hostname, results);
-                    return results;
-                }
+                auto results = resolve_with_proxy(hostname, family, *this->proxy_);
+                this->notify_resolution(hostname, results);
+                return results;
             }
             addrinfo hints{};
             if (family)
@@ -271,14 +266,15 @@ namespace sogen
             return results;
         }
 
-        std::unique_ptr<dns_lookup> create_dns_lookup(const network_mode mode)
+        std::unique_ptr<dns_lookup> create_dns_lookup(const network_mode mode, std::optional<address> proxy)
         {
             if (mode == network_mode::live || mode == network_mode::egress)
             {
 #ifdef OS_EMSCRIPTEN
+                (void)proxy;
                 return std::make_unique<http_dns_lookup>();
 #else
-                return std::make_unique<dns_lookup>();
+                return std::make_unique<dns_lookup>(std::move(proxy));
 #endif
             }
 

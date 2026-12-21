@@ -142,6 +142,44 @@ namespace sogen::network
         return exchange;
     }
 
+    std::string dns_query_hostname(const std::span<const std::byte> payload)
+    {
+        constexpr size_t dns_header_size = 12;
+        if (payload.size() <= dns_header_size)
+        {
+            return {};
+        }
+        std::string hostname{};
+        size_t offset = dns_header_size;
+        while (offset < payload.size())
+        {
+            const auto length = std::to_integer<uint8_t>(payload[offset++]);
+            if (length == 0)
+            {
+                return hostname;
+            }
+            if ((length & 0xC0U) != 0 || length > 63 || length > payload.size() - offset)
+            {
+                return {};
+            }
+            if (!hostname.empty())
+            {
+                hostname.push_back('.');
+            }
+            for (size_t index = 0; index < length; ++index)
+            {
+                const auto character = std::to_integer<uint8_t>(payload[offset + index]);
+                if (character <= 0x20 || character >= 0x7F)
+                {
+                    return {};
+                }
+                hostname.push_back(static_cast<char>(character));
+            }
+            offset += length;
+        }
+        return {};
+    }
+
 
     native_network_mode parse_native_network_mode(const std::string_view value)
     {
@@ -193,7 +231,8 @@ namespace sogen::network
                       << ",\"timestamp\":" << timestamp << ",\"socket\":" << event.socket_id
                       << ",\"action\":" << json_string(event.action) << ",\"protocol\":" << json_string(event.protocol)
                       << ",\"local\":" << json_string(event.local_address) << ",\"remote\":"
-                      << json_string(event.remote_address) << ",\"bytes\":" << event.byte_count << ",\"error\":" << event.error
+                      << json_string(event.remote_address) << ",\"hostname\":" << json_string(event.hostname)
+                      << ",\"bytes\":" << event.byte_count << ",\"error\":" << event.error
                       << ",\"blocked\":" << (event.blocked ? "true" : "false") << ",\"payload_hex\":"
                       << json_string(payload) << "}\n";
         this->output_.flush();

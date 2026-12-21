@@ -61,7 +61,8 @@ namespace sogen
             }
         };
 
-        std::unique_ptr<socket_factory> create_socket_factory(network_mode mode);
+        std::unique_ptr<socket_factory> create_socket_factory(network_mode mode,
+                                                              std::optional<address> dns_proxy = std::nullopt);
     }
 
 } // namespace sogen

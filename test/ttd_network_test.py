@@ -9,6 +9,7 @@ a guest path such as c:/test-sample.exe when EMULATOR_ARGS selects a root with -
 --root-mode rw, which this test passes.
 """
 
+import json
 import pathlib
 import subprocess
 import sys
@@ -23,6 +24,7 @@ CREATE_SOCKET, RESOLVE_HOST = 1, 4
 def main() -> None:
     analyzer = pathlib.Path(sys.argv[1]).resolve()
     sample = sys.argv[2]
+    inspect = analyzer.with_name("ttd-inspect" + analyzer.suffix)
     emulator_args = [*sys.argv[3:], "--root-mode", "rw"]
 
     def run(*args: str) -> str:
@@ -38,6 +40,17 @@ def main() -> None:
         first_position, inputs = ttd_format.Trace(trace_path).network_inputs
         calls = {network_input.call for network_input in inputs}
         assert CREATE_SOCKET in calls and RESOLVE_HOST in calls, f"no sockets or DNS lookups recorded: {sorted(calls)}"
+        queried = subprocess.run(
+            [str(inspect), trace_path, "network"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert queried.returncode == 0, queried.stderr
+        events = [json.loads(line) for line in queried.stdout.splitlines()]
+        assert events, "native-network-v1 contains no Windows semantic network events"
+        assert any(event.get("hostname") for event in events), events
         assert first_position == 0, first_position
 
         output = run("-s", "--ttd-replay", trace_path, "--ttd-verify-checkpoints", "--network", "offline", *emulator_args, sample)

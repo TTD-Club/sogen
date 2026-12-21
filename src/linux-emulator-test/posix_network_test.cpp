@@ -128,7 +128,7 @@ namespace sogen
 
         const host_fd peer{::accept(listener.get(), nullptr, nullptr)};
         ASSERT_GE(peer.get(), 0);
-        const std::string request{"pandbox-network"};
+        const std::string request{"sogen-network"};
         const auto request_bytes = std::as_bytes(std::span{request});
         EXPECT_EQ(static_cast<int64_t>(request.size()), backend.send(socket, request_bytes));
         std::array<char, 64> received{};
@@ -140,6 +140,47 @@ namespace sogen
         std::array<std::byte, 8> reply{};
         EXPECT_EQ(static_cast<int64_t>(response.size()), backend.receive(socket, reply));
         EXPECT_EQ(0, std::memcmp(reply.data(), response.data(), response.size()));
+    }
+
+    TEST(posix_network_test, live_mode_accepts_a_controlled_inbound_connection)
+    {
+        posix_network backend{{.mode = network::native_network_mode::live}};
+        posix_socket_state listener{};
+        listener.domain = AF_INET;
+        listener.type = SOCK_STREAM;
+        ASSERT_EQ(0, backend.bind(listener, network::address{std::string{"127.0.0.1"}, uint16_t{0}}));
+        ASSERT_EQ(0, backend.listen(listener, 1));
+        const auto endpoint = backend.local_endpoint(listener);
+        ASSERT_TRUE(endpoint.has_value());
+        EXPECT_NE(0, endpoint->get_port());
+
+        const host_fd client{::socket(AF_INET, SOCK_STREAM, 0)};
+        ASSERT_GE(client.get(), 0);
+        ASSERT_EQ(0, ::connect(client.get(), &endpoint->get_addr(), endpoint->get_size()));
+
+        posix_socket_state accepted{};
+        network::address remote{};
+        ASSERT_EQ(0, backend.accept(listener, accepted, remote));
+        EXPECT_TRUE(remote.is_local());
+        const std::string request{"inbound"};
+        ASSERT_EQ(static_cast<ssize_t>(request.size()), ::send(client.get(), request.data(), request.size(), 0));
+        std::array<std::byte, 16> received{};
+        EXPECT_EQ(static_cast<int64_t>(request.size()), backend.receive(accepted, received));
+        EXPECT_EQ(0, std::memcmp(received.data(), request.data(), request.size()));
+        backend.close(accepted);
+        backend.close(listener);
+    }
+
+    TEST(posix_network_test, egress_mode_rejects_inbound_listeners)
+    {
+        posix_network backend{{.mode = network::native_network_mode::egress}};
+        posix_socket_state socket{};
+        socket.domain = AF_INET;
+        socket.type = SOCK_STREAM;
+        errno = 0;
+        EXPECT_EQ(-1, backend.listen(socket, 1));
+        EXPECT_EQ(EACCES, errno);
+        EXPECT_EQ(-1, socket.host_socket);
     }
 
     TEST(posix_network_test, dns_traffic_uses_the_configured_proxy)

@@ -168,6 +168,7 @@ namespace sogen
             std::string whp_execution_hook_mode{"auto"};
             std::optional<backend_type> backend{};
             network::network_mode network{network::network_mode::offline};
+            std::optional<network::address> dns_proxy{};
             bool steam_app_tickets{false};
             bool enable_children{false};
             std::optional<bool> instruction_precision{};
@@ -382,6 +383,10 @@ namespace sogen
                                                            const uint64_t child_id)
         {
             auto arguments = create_sandbox_arguments(options, port, token);
+            if (options.dns_proxy)
+            {
+                arguments.insert(arguments.end(), {"--dns-proxy", options.dns_proxy->to_string()});
+            }
             const auto add_backend = [&] {
                 if (!options.backend)
                 {
@@ -1366,7 +1371,14 @@ namespace sogen
             {
                 ui = std::make_unique<ttd::recordable_ui_backend>(std::make_unique<null_ui_backend>());
             }
-            const auto win_emu = setup_emulator(options, args, emulator_interfaces{.ui = std::move(ui), .processes = manager.get()});
+            const auto win_emu = setup_emulator(
+                options, args,
+                emulator_interfaces{
+                    .dns_lookup = network::create_dns_lookup(options.network, options.dns_proxy),
+                    .socket_factory = network::create_socket_factory(options.network, options.dns_proxy),
+                    .ui = std::move(ui),
+                    .processes = manager.get(),
+                });
             const auto network_reporter = options.network_report_path.empty()
                                               ? std::shared_ptr<network::native_network_reporter>{}
                                               : std::make_shared<network::native_network_reporter>(options.network_report_path);
@@ -1375,6 +1387,7 @@ namespace sogen
                                           : std::make_shared<network::native_pcap_writer>(options.network_pcap_path);
             const auto emit_network =
                 [emulator = win_emu.get(), network_reporter, network_pcap](const network::native_network_event& event) {
+                    ttd::record_network_event(*emulator, event);
                     if (network_reporter)
                     {
                         network_reporter->append(emulator->process.process_id, emulator->get_executed_instructions(), event);
@@ -1404,6 +1417,7 @@ namespace sogen
                         .error = offline ? 1 : 0,
                         .blocked = offline,
                         .payload = exchange.query,
+                        .hostname = std::string{hostname},
                     });
                 };
             win_emu->dns_lookup().on_resolution =
@@ -1426,6 +1440,7 @@ namespace sogen
                         .remote_address = "10.0.2.3:53",
                         .byte_count = exchange.response.size(),
                         .payload = exchange.response,
+                        .hostname = std::string{hostname},
                     });
                 };
             const auto network_capture_guard = utils::finally([&win_emu] {
@@ -1881,9 +1896,11 @@ namespace sogen
                            "Minimum processes reported to the guest, including the analyzed process");
 
             std::string network_name{network::to_string(network::network_mode::offline)};
+            std::string dns_proxy{};
             app.add_option("--network", network_name, "Guest network access: offline, egress-only, or live")
                 ->capture_default_str()
                 ->check(CLI::IsMember({"offline", "egress", "live"}));
+            app.add_option("--dns-proxy", dns_proxy, "Optional host DNS proxy address as IP:port");
 
             std::string start_time{};
             app.add_option("--start-time", start_time,
@@ -1960,6 +1977,11 @@ namespace sogen
                 }
 
                 options.network = network::parse_network_mode(network_name);
+                options.ttd.network = network_name;
+                if (!dns_proxy.empty())
+                {
+                    options.dns_proxy.emplace(dns_proxy);
+                }
                 if (options.steam_app_tickets && options.network != network::network_mode::live)
                 {
                     throw std::runtime_error("--steam-app-tickets requires --network live");

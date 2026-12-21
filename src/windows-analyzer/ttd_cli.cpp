@@ -674,6 +674,7 @@ namespace sogen::ttd
                                      {"process_id", std::to_string(win_emu.process.process_id)},
                                      {"parent_process_id", std::to_string(win_emu.process.parent_process_id)},
                                      {"executable", win_emu.mod_manager.executable ? win_emu.mod_manager.executable->name : std::string{}},
+                                     {"network", options.network},
                                      {"process_creation", "managed-process-sidecars"}},
                     },
                     interrupted);

@@ -9,6 +9,7 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <sys/select.h>
 #endif
 
 namespace sogen
@@ -317,6 +318,42 @@ namespace sogen
 
             return fd;
         }
+    }
+
+    bool posix_socket_readable(const posix_socket_state& socket)
+    {
+#if defined(_WIN32)
+        (void)socket;
+        return false;
+#else
+        if (socket.host_socket < 0 || socket.host_socket >= FD_SETSIZE)
+        {
+            return false;
+        }
+        fd_set descriptors{};
+        FD_ZERO(&descriptors);
+        FD_SET(socket.host_socket, &descriptors);
+        timeval timeout{};
+        return ::select(socket.host_socket + 1, &descriptors, nullptr, nullptr, &timeout) > 0;
+#endif
+    }
+
+    bool posix_socket_writable(const posix_socket_state& socket)
+    {
+#if defined(_WIN32)
+        (void)socket;
+        return false;
+#else
+        if (socket.host_socket < 0 || socket.host_socket >= FD_SETSIZE)
+        {
+            return false;
+        }
+        fd_set descriptors{};
+        FD_ZERO(&descriptors);
+        FD_SET(socket.host_socket, &descriptors);
+        timeval timeout{};
+        return ::select(socket.host_socket + 1, nullptr, &descriptors, nullptr, &timeout) > 0;
+#endif
     }
 
     size_t posix_fd::read_at(const uint64_t position, const std::span<std::byte> buffer) const

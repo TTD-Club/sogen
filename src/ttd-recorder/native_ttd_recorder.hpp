@@ -105,6 +105,7 @@ namespace sogen::ttd
         void memory_changed(const native_memory_region& region);
         void add_initial_memory_region(const native_memory_region& region);
         void add_process_image(native_process_image_info image);
+        void add_network_event(native_network_record event);
 
       private:
         static constexpr size_t events_per_chunk = 65536;
@@ -178,6 +179,7 @@ namespace sogen::ttd
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
         native_replay_inputs replay_inputs_{};
+        native_network_records network_events_{};
         std::optional<native_replay_input> open_input_{};
 
         struct cached_instruction

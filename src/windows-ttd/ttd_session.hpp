@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <windows_emulator.hpp>
+#include <network/native_network.hpp>
 
 #include "ttd_format.hpp"
 #include "ttd_record.hpp"
@@ -62,6 +63,9 @@ namespace sogen::ttd
     // `interrupted` returns true, and finalizes the trace. Recording after a seek forks the replayed trace into a new
     // one that starts at the seek position.
     void record(windows_emulator& win_emu, const record_settings& settings, const std::function<bool()>& interrupted = {});
+
+    // Adds an analyzer-level semantic network event to the active recording. It is a no-op outside record().
+    void record_network_event(windows_emulator& win_emu, const network::native_network_event& event);
 
     // The recorded inputs that live outside the checkpoints (emulation root, hives, system DLLs, build) and differ for
     // this emulator, one description each; a replay reads them again, so any of them can explain a divergence. Use

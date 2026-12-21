@@ -10,6 +10,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace sogen::ttd
 {
@@ -2133,6 +2134,92 @@ namespace sogen::ttd
             throw std::runtime_error("Invalid TTD native replay inputs");
         }
         return result;
+    }
+
+    std::vector<std::byte> encode_native_network_records(const native_network_records& records)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, records.events.size());
+        uint64_t previous_step{};
+        for (const auto& event : records.events)
+        {
+            if (event.step < previous_step)
+            {
+                throw std::runtime_error("Native network events are not monotonic");
+            }
+            put_varint(raw, event.step - previous_step);
+            previous_step = event.step;
+            put_varint(raw, event.process_id);
+            put_varint(raw, event.socket_id);
+            put_text(raw, event.action);
+            put_text(raw, event.protocol);
+            put_text(raw, event.local_address);
+            put_text(raw, event.remote_address);
+            put_text(raw, event.hostname);
+            put_varint(raw, event.byte_count);
+            put_varint(raw, zigzag(static_cast<uint64_t>(static_cast<int64_t>(event.error))));
+            raw.push_back(static_cast<std::byte>(event.blocked));
+            put_varint(raw, event.payload.size());
+            raw.insert(raw.end(), event.payload.begin(), event.payload.end());
+        }
+        return compress_table(raw, "native network events");
+    }
+
+    native_network_records decode_native_network_records(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        native_network_records records{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD native network events");
+        }
+        records.events.reserve(static_cast<size_t>(count));
+        uint64_t step{};
+        for (uint64_t index = 0; index < count; ++index)
+        {
+            const auto delta = reader.varint();
+            if (delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD native network event step");
+            }
+            step += delta;
+            native_network_record event{.step = step};
+            const auto process_id = reader.varint();
+            if (process_id > UINT32_MAX)
+            {
+                throw std::runtime_error("Invalid TTD native network process ID");
+            }
+            event.process_id = static_cast<uint32_t>(process_id);
+            event.socket_id = reader.varint();
+            event.action = read_text(reader);
+            event.protocol = read_text(reader);
+            event.local_address = read_text(reader);
+            event.remote_address = read_text(reader);
+            event.hostname = read_text(reader);
+            event.byte_count = reader.varint();
+            const auto error = static_cast<int64_t>(unzigzag(reader.varint()));
+            if (!std::in_range<int32_t>(error))
+            {
+                throw std::runtime_error("Invalid TTD native network error");
+            }
+            event.error = static_cast<int32_t>(error);
+            const auto blocked = reader.byte();
+            if (blocked > 1)
+            {
+                throw std::runtime_error("Invalid TTD native network blocked flag");
+            }
+            event.blocked = blocked != 0;
+            const auto payload = reader.bytes(reader.varint());
+            event.payload.assign(payload.begin(), payload.end());
+            records.events.push_back(std::move(event));
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD native network events");
+        }
+        return records;
     }
 
     std::vector<std::byte> encode_bulk_block(const std::span<const std::byte> data, const int level)

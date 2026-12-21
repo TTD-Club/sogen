@@ -334,6 +334,11 @@ namespace sogen::ttd
     std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs);
     native_replay_inputs decode_native_replay_inputs(std::span<const std::byte> compressed);
 
+    // The native network events section: zstd over an event count and monotonic step deltas, followed by process/socket
+    // identity, text fields, byte/error/outcome fields and complete guest-visible payload bytes.
+    std::vector<std::byte> encode_native_network_records(const native_network_records& records);
+    native_network_records decode_native_network_records(std::span<const std::byte> compressed);
+
     // The threads section is a zstd frame of varints: the switch count, per switch the step and event number deltas
     // and the thread id; then the name count, per name the thread id and the name as a length and UTF-8 bytes.
     // The register snapshots section is a zstd frame of varints: the entry count, then per entry the step and

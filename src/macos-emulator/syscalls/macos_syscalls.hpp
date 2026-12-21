@@ -48,6 +48,17 @@ namespace sogen
     void sys_openat(const macos_syscall_context& c);
     void sys_lseek(const macos_syscall_context& c);
     void sys_setsockopt(const macos_syscall_context& c);
+    void sys_bind(const macos_syscall_context& c);
+    void sys_listen(const macos_syscall_context& c);
+    void sys_accept(const macos_syscall_context& c);
+    void sys_getsockname(const macos_syscall_context& c);
+    void sys_getsockopt(const macos_syscall_context& c);
+    void sys_shutdown(const macos_syscall_context& c);
+    void sys_socketpair(const macos_syscall_context& c);
+    void sys_sendmsg(const macos_syscall_context& c);
+    void sys_recvmsg(const macos_syscall_context& c);
+    void sys_select(const macos_syscall_context& c);
+    void sys_poll(const macos_syscall_context& c);
     void sys_kqueue(const macos_syscall_context& c);
     void sys_kevent(const macos_syscall_context& c);
     void sys_kevent_qos(const macos_syscall_context& c);

@@ -26,6 +26,9 @@ namespace sogen::ttd
 {
     namespace
     {
+        thread_local windows_emulator* active_recording_emulator{};
+        thread_local recorder* active_recording{};
+
         std::string path_text(const std::filesystem::path& path)
         {
             const auto text = path.u8string();
@@ -219,6 +222,7 @@ namespace sogen::ttd
                 {"executable", executable ? path_text(executable->path) : std::string()},
                 {"command_line", command_line(win_emu)},
                 {"checkpoint_interval", std::to_string(settings.checkpoint_interval)},
+                {"network_events", "native-network-v1"},
             };
             append_fake_environment(manifest, win_emu.fake_env);
             manifest.insert(manifest.end(), settings.manifest.begin(), settings.manifest.end());
@@ -234,6 +238,27 @@ namespace sogen::ttd
             }
             return suffix;
         }
+    }
+
+    void record_network_event(windows_emulator& win_emu, const network::native_network_event& event)
+    {
+        if (active_recording_emulator != &win_emu || active_recording == nullptr)
+        {
+            return;
+        }
+        active_recording->add_network_event({
+            .process_id = win_emu.process.process_id,
+            .socket_id = event.socket_id ^ (static_cast<uint64_t>(win_emu.process.process_id) << 32U),
+            .action = event.action,
+            .protocol = event.protocol,
+            .local_address = event.local_address,
+            .remote_address = event.remote_address,
+            .hostname = event.hostname,
+            .byte_count = event.byte_count,
+            .error = event.error,
+            .blocked = event.blocked,
+            .payload = {event.payload.begin(), event.payload.end()},
+        });
     }
 
     void prepare_emulator(windows_emulator& win_emu, const trace& recorded)
@@ -460,6 +485,14 @@ namespace sogen::ttd
         require_deterministic(win_emu);
         const auto stop_requested = [&] { return interrupted && interrupted(); };
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
+        auto* previous_emulator = active_recording_emulator;
+        auto* previous_recorder = active_recording;
+        active_recording_emulator = &win_emu;
+        active_recording = &trace_recorder;
+        const auto active_recording_guard = utils::finally([&] {
+            active_recording_emulator = previous_emulator;
+            active_recording = previous_recorder;
+        });
         if (!settings.checkpoint_interval)
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
