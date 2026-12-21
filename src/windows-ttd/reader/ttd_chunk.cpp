@@ -1073,6 +1073,90 @@ namespace sogen::ttd
         return registers;
     }
 
+    std::vector<std::byte> encode_process_images(const std::span<const process_image_entry> images)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, images.size());
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (const auto& image : images)
+        {
+            if (image.step < previous_step || image.event_number < previous_event)
+            {
+                throw std::runtime_error("TTD process images must be in recording order");
+            }
+            put_varint(raw, image.step - previous_step);
+            put_varint(raw, image.event_number - previous_event);
+            put_text(raw, image.executable);
+            put_varint(raw, image.arguments.size());
+            for (const auto& argument : image.arguments)
+            {
+                put_text(raw, argument);
+            }
+            put_varint(raw, image.environment.size());
+            for (const auto& variable : image.environment)
+            {
+                put_text(raw, variable);
+            }
+            previous_step = image.step;
+            previous_event = image.event_number;
+        }
+        return compress_table(raw, "process images");
+    }
+
+    std::vector<process_image_entry> decode_process_images(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        const auto count = reader.varint();
+        if (count > raw.size() / 5)
+        {
+            throw std::runtime_error("Invalid TTD process images");
+        }
+        std::vector<process_image_entry> images(static_cast<size_t>(count));
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (auto& image : images)
+        {
+            const auto step_delta = reader.varint();
+            const auto event_delta = reader.varint();
+            if (step_delta > UINT64_MAX - previous_step || event_delta > UINT64_MAX - previous_event)
+            {
+                throw std::runtime_error("Invalid TTD process image position");
+            }
+            image.step = previous_step + step_delta;
+            image.event_number = previous_event + event_delta;
+            image.executable = read_text(reader);
+            const auto argument_count = reader.varint();
+            if (argument_count > reader.size() - reader.offset())
+            {
+                throw std::runtime_error("Invalid TTD process image arguments");
+            }
+            image.arguments.resize(static_cast<size_t>(argument_count));
+            for (auto& argument : image.arguments)
+            {
+                argument = read_text(reader);
+            }
+            const auto environment_count = reader.varint();
+            if (environment_count > reader.size() - reader.offset())
+            {
+                throw std::runtime_error("Invalid TTD process image environment");
+            }
+            image.environment.resize(static_cast<size_t>(environment_count));
+            for (auto& variable : image.environment)
+            {
+                variable = read_text(reader);
+            }
+            previous_step = image.step;
+            previous_event = image.event_number;
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD process images");
+        }
+        return images;
+    }
+
     std::vector<std::byte> encode_modules(const std::span<const module_entry> modules)
     {
         std::vector<std::byte> raw{};

@@ -462,6 +462,13 @@ namespace sogen
     }
 
     macos_emulator::macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
+                                   const std::filesystem::path& executable, const std::string& executable_path,
+                                   const std::vector<std::string>& argv, const std::vector<std::string>& envp)
+        : macos_emulator(std::move(create_backend), std::move(emulation_root), read_binary_file(executable), executable_path, argv, envp)
+    {
+    }
+
+    macos_emulator::macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
                                    const std::span<const std::byte> image, const std::string& executable_path,
                                    const std::vector<std::string>& argv, const std::vector<std::string>& envp)
         : system_(std::make_shared<macos_system>(macos_system{.create_backend = std::move(create_backend)})),
@@ -497,6 +504,9 @@ namespace sogen
           executable_uuid(parent.executable_uuid),
           process_name(parent.process_name),
           working_directory(parent.working_directory),
+          executable_path(parent.executable_path),
+          argv(parent.argv),
+          envp(parent.envp),
           loaded_modules(parent.loaded_modules),
           on_fork(parent.on_fork),
           on_stdout(parent.on_stdout),
@@ -556,6 +566,9 @@ namespace sogen
         map_image(this->memory, executable);
         this->executable_uuid = executable.uuid;
         this->process_name = std::filesystem::path{executable_path}.filename().string();
+        this->executable_path = executable_path;
+        this->argv = argv;
+        this->envp = envp;
         this->loaded_modules.push_back({.base = executable.header_address,
                                         .size = executable.end_address - executable.header_address,
                                         .name = this->process_name,
@@ -610,6 +623,7 @@ namespace sogen
         reset_thread_state(this->emu());
 
         this->load_image(process_image, executable_path, argv, envp);
+        this->on_exec();
     }
 
     // Processes never run concurrently: the child runs until it terminates before the parent resumes, so it is

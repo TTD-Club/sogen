@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+
+#include <span>
 namespace
 {
     using sogen::ttd::is_trace_file;
@@ -47,6 +49,34 @@ namespace
         return position == UINT64_MAX ? "-" : std::to_string(position);
     }
 
+    std::string hex_text(const std::string_view text)
+    {
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string encoded{};
+        encoded.reserve(text.size() * 2);
+        for (const auto value : std::as_bytes(std::span(text)))
+        {
+            const auto byte = static_cast<uint8_t>(value);
+            encoded.push_back(digits[byte >> 4]);
+            encoded.push_back(digits[byte & 0x0f]);
+        }
+        return encoded;
+    }
+
+    std::string hex_list(const std::vector<std::string>& values)
+    {
+        std::string encoded = std::to_string(values.size()) + ":";
+        for (size_t index = 0; index < values.size(); ++index)
+        {
+            if (index)
+            {
+                encoded.push_back(',');
+            }
+            encoded += hex_text(values[index]);
+        }
+        return encoded;
+    }
+
     void summary(trace& recorded)
     {
         const auto& metadata = recorded.metadata();
@@ -60,6 +90,7 @@ namespace
         std::printf("modules       %zu\n", recorded.modules().size());
         std::printf("threads       %zu\n", recorded.threads().names.size());
         std::printf("syscalls      %zu\n", recorded.syscalls().size());
+        std::printf("images        %zu\n", recorded.process_images().size());
         std::printf("snapshots     %zu\n", recorded.register_snapshots().size());
         if (const auto platform = recorded.manifest_value("platform"))
         {
@@ -76,6 +107,19 @@ namespace
         for (const auto& [key, value] : recorded.manifest())
         {
             std::printf("%s=%s\n", key.c_str(), value.c_str());
+        }
+    }
+
+    void images(const trace& recorded)
+    {
+        std::printf("%-12s\texecutable\targuments\tenvironment\n", "position");
+        for (const auto& image : recorded.process_images())
+        {
+            const auto executable = hex_text(image.executable);
+            const auto arguments = hex_list(image.arguments);
+            const auto environment = hex_list(image.environment);
+            std::printf("%-12llu\t%s\t%s\t%s\n", static_cast<unsigned long long>(image.step), executable.c_str(),
+                        arguments.c_str(), environment.c_str());
         }
     }
 
@@ -226,7 +270,7 @@ int main(const int argc, char** argv)
         if (args.empty())
         {
             std::fprintf(stderr,
-                         "Usage: ttd-inspect TRACE [manifest | modules | syscalls | threads | events FIRST [COUNT] | "
+                         "Usage: ttd-inspect TRACE [manifest | images | modules | syscalls | threads | events FIRST [COUNT] | "
                          "memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | calls-to ADDRESS | "
                          "branches ADDRESS SIZE [jumps]]\n");
             return 1;
@@ -244,6 +288,10 @@ int main(const int argc, char** argv)
         else if (args[1] == "manifest" && args.size() == 2)
         {
             manifest(recorded);
+        }
+        else if (args[1] == "images" && args.size() == 2)
+        {
+            images(recorded);
         }
         else if (args[1] == "modules" && args.size() == 2)
         {

@@ -53,6 +53,13 @@ namespace sogen::ttd
         std::string name{};
     };
 
+    struct native_process_image_info
+    {
+        std::string executable{};
+        std::vector<std::string> arguments{};
+        std::vector<std::string> environment{};
+    };
+
     struct native_recorder_settings
     {
         uint64_t access_mask{all_access_kinds};
@@ -93,6 +100,7 @@ namespace sogen::ttd
         void remove_module(uint64_t base);
         void memory_changed(const native_memory_region& region);
         void add_initial_memory_region(const native_memory_region& region);
+        void add_process_image(native_process_image_info image);
 
       private:
         static constexpr size_t events_per_chunk = 65536;
@@ -158,6 +166,7 @@ namespace sogen::ttd
         std::optional<std::pair<syscall_entry, syscall_register_entry>> open_syscall_{};
         std::vector<module_entry> modules_{};
         std::unordered_map<uint64_t, size_t> loaded_modules_{};
+        std::vector<process_image_entry> process_images_{};
         thread_table threads_{};
         std::optional<uint32_t> running_thread_{};
         std::vector<thread_stack> thread_stacks_{};

@@ -637,6 +637,8 @@ namespace sogen
                 return status == STATUS_SUCCESS ? STATUS_CHILD_PROCESS_BLOCKED : status;
             }
 
+            const auto child_application = request.application;
+            const auto child_command_line = request.command_line;
             const auto image = pe_architecture_detector::detect_from_file(c.win_emu.file_sys, application_path);
             const auto child_is_wow64 = image.is_valid() && image.architecture == winpe::pe_arch::pe32;
 
@@ -721,6 +723,13 @@ namespace sogen
                         }
                     }
                 }
+            }
+
+            if (c.win_emu.callbacks.on_process_create)
+            {
+                c.win_emu.callbacks.on_process_create(
+                    process_id, thread_id, child_application, child_command_line,
+                    (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0);
             }
 
             return STATUS_SUCCESS;

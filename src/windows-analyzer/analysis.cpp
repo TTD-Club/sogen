@@ -359,6 +359,19 @@ namespace sogen
             }
         }
 
+        void handle_process_create(const analysis_context& c, const uint32_t process_id, const uint32_t thread_id,
+                                   const std::string_view image_path, const std::string_view command_line,
+                                   const bool suspended)
+        {
+            c.emit_observation<process_create_event>([&](auto& event) {
+                event.created_process_id = process_id;
+                event.created_thread_id = thread_id;
+                event.image_path = image_path;
+                event.command_line = command_line;
+                event.suspended = suspended;
+            });
+        }
+
         void handle_thread_create(const analysis_context& c, handle, emulator_thread& t)
         {
             if (c.settings->skip_generic_activity)
@@ -1030,6 +1043,7 @@ namespace sogen
         (void)cb.on_module_unload.add(make_callback(c, handle_module_unload));
         (void)cb.on_section_first_execution.add(make_callback(c, handle_section_first_execution));
 
+        cb.on_process_create = make_callback(c, handle_process_create);
         cb.on_thread_create = make_callback(c, handle_thread_create);
         cb.on_thread_terminated = make_callback(c, handle_thread_terminated);
         cb.on_thread_switch = make_callback(c, handle_thread_switch);

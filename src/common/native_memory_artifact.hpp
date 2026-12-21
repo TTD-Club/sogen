@@ -5,10 +5,10 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
-#include <optional>
 #include <vector>
 
 namespace sogen
@@ -52,18 +52,27 @@ namespace sogen
         }
 
       private:
+        struct budget_reservation
+        {
+            std::filesystem::path path{};
+            uint64_t size{};
+        };
+
         native_memory_artifact_options options_{};
         read_callback read_{};
         uint64_t captured_bytes_{};
         size_t artifact_count_{};
         size_t next_index_{};
+        size_t next_reservation_{};
         std::map<std::pair<uint64_t, uint64_t>, std::filesystem::path> last_region_capture_{};
-        std::optional<std::filesystem::file_time_type> directory_write_time_{};
 
-        void refresh_captured_bytes(bool force = false);
-        void mark_directory_seen();
+        uint64_t accounted_bytes_locked() const;
+        std::optional<budget_reservation> reserve_bytes(uint64_t requested);
+        bool commit_reservation(const budget_reservation& reservation, const std::filesystem::path& destination);
+        static void release_reservation(const budget_reservation& reservation);
 
         bool same_content(const std::filesystem::path& path, std::span<const std::byte> data) const;
+        bool write_reservation(const budget_reservation& reservation, std::span<const std::byte> data) const;
         bool write_atomic(const std::filesystem::path& path, std::span<const std::byte> data) const;
         void write_region_metadata(const std::filesystem::path& binary, const native_memory_region& region,
                                    const std::string& trigger, uint64_t position, uint64_t trigger_address,

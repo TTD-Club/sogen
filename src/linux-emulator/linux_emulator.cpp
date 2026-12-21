@@ -826,6 +826,7 @@ namespace sogen
 
         setup_gdt(*this->emu_, this->memory);
         this->load_application(executable, std::move(argv), envp);
+        this->on_exec();
         this->last_stop_reason_ = stop_reason::none;
         this->last_stop_detail_.clear();
         this->should_stop = false;

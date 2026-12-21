@@ -35,6 +35,7 @@ namespace sogen
         {
             std::filesystem::path emulation_root{};
             std::filesystem::path executable{};
+            std::string guest_application{};
             std::vector<std::string> argv{};
             std::vector<std::string> envp{};
             bool verbose{false};
@@ -118,6 +119,7 @@ namespace sogen
                               {"parent_process_id", std::to_string(emu.process.ppid)},
                               {"process_trace_naming", "pid-sidecar-v1"},
                               {"process_creation", "fork-pid-sidecars"},
+                              {"process_images", "native-v1"},
                               {"user_id", std::to_string(emu.process.uid)},
                               {"group_id", std::to_string(emu.process.gid)},
                               {"replay", "history-only"}},
@@ -142,6 +144,16 @@ namespace sogen
                                                         .stack_base = thread->stack_base + thread->stack_size,
                                                         .stack_limit = thread->stack_base};
                      }});
+
+            const auto add_process_image = [&emu, &recorder] {
+                recorder.add_process_image({
+                    .executable = emu.process.executable_path,
+                    .arguments = emu.process.argv,
+                    .environment = emu.process.envp,
+                });
+            };
+            add_process_image();
+            const auto exec_callback = emu.on_exec.add(add_process_image);
 
             std::optional<native_memory_artifact_writer> memory_artifacts{};
             if (!options.memory_dump_directory.empty())
@@ -263,6 +275,7 @@ namespace sogen
             emu.on_fork = {};
             emu.on_module_load.remove(module_callback);
             emu.on_module_unload.remove(unload_callback);
+            emu.on_exec.remove(exec_callback);
             emu.memory.remove_memory_callback(allocate_callback);
             emu.memory.remove_memory_callback(protect_callback);
             emu.memory.remove_memory_callback(release_callback);
@@ -283,6 +296,8 @@ namespace sogen
         opts.envp = {"PATH=/usr/bin:/bin", "HOME=/root", "TERM=xterm"};
         std::vector<std::pair<std::string, std::string>> environment{};
         app.add_option("--root", opts.emulation_root, "Set emulation root directory");
+        app.add_option("--guest-application", opts.guest_application,
+                       "Path exposed to the emulated process when it differs from the host executable path");
         app.add_option("--uid", opts.uid, "Set the emulated real and effective user ID");
         app.add_option("--gid", opts.gid, "Set the emulated real and effective group ID");
         app.add_option("--env", environment, "Set an environment variable")->type_name("NAME VALUE")->allow_extra_args(false);
@@ -319,6 +334,11 @@ namespace sogen
         }
         opts.executable = application.front();
         opts.argv.assign(application.begin(), application.end());
+        if (opts.guest_application.empty())
+        {
+            opts.guest_application = opts.executable.string();
+        }
+        opts.argv.front() = opts.guest_application;
         if (!std::filesystem::exists(opts.executable))
         {
             std::fprintf(stderr, "Error: Executable not found: %s\n", opts.executable.string().c_str());
@@ -343,7 +363,7 @@ namespace sogen
             linux_emu.process.euid = opts.uid;
             linux_emu.process.gid = opts.gid;
             linux_emu.process.egid = opts.gid;
-            linux_emu.load_application(opts.executable, opts.argv, opts.envp);
+            linux_emu.load_application(opts.guest_application, opts.argv, opts.envp);
             if (!opts.verbose)
             {
                 linux_emu.log.disable_output(true);

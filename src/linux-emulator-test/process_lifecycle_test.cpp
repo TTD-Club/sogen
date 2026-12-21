@@ -156,12 +156,20 @@ namespace sogen
             emulator.log.disable_output(true);
 
             const auto replacement = root / "exit42";
-            emulator.exec_image(replacement, {replacement.generic_string()}, default_envp());
+            const std::vector<std::string> argv{replacement.generic_string(), "--check", ""};
+            const std::vector<std::string> envp{"PATH=/usr/bin:/bin", "HOME=/root"};
+            size_t exec_events{};
+            const auto callback = emulator.on_exec.add([&exec_events] { ++exec_events; });
+            emulator.exec_image(replacement, argv, envp);
             emulator.start();
 
             ASSERT_LINUX_TERMINATED_WITH_STATUS(emulator, 42);
             EXPECT_EQ(std::filesystem::path(emulator.process.executable_path).filename(), replacement.filename());
+            EXPECT_EQ(emulator.process.argv, argv);
+            EXPECT_EQ(emulator.process.envp, envp);
+            EXPECT_EQ(exec_events, 1);
             EXPECT_EQ(emulator.process.threads.size(), 1U);
+            emulator.on_exec.remove(callback);
         }
     } // namespace linux_test
 } // namespace sogen

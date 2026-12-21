@@ -570,6 +570,17 @@ namespace sogen::ttd
         syscalls_.registers.push_back(registers);
     }
 
+    void native_recorder::add_process_image(native_process_image_info image)
+    {
+        process_images_.push_back({
+            .step = position_,
+            .event_number = header_.event_count,
+            .executable = std::move(image.executable),
+            .arguments = std::move(image.arguments),
+            .environment = std::move(image.environment),
+        });
+    }
+
     void native_recorder::add_module(const native_module_info& module)
     {
         auto exports = std::make_shared<std::vector<module_export>>(module.exports);
@@ -712,6 +723,7 @@ namespace sogen::ttd
         const auto mappings = encode_mapping_changes(mapping_changes_);
         const auto stacks = encode_thread_stacks(thread_stacks_);
         const auto regions = encode_memory_regions(memory_regions_);
+        const auto process_images = encode_process_images(process_images_);
 
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
@@ -734,6 +746,9 @@ namespace sogen::ttd
             section_entry{.type = section_type::syscall_registers,
                           .offset = append_to_file(syscall_registers),
                           .size = syscall_registers.size()},
+            section_entry{.type = section_type::process_images,
+                          .offset = append_to_file(process_images),
+                          .size = process_images.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

@@ -476,6 +476,14 @@ namespace sogen::ttd
                 }
                 syscall_register_bytes = read_bytes(section.offset, section.size);
             }
+            else if (section.type == section_type::process_images)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                process_images_ = decode_process_images(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::register_snapshots)
             {
                 if (!fits(section.offset, section.size, 1))

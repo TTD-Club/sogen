@@ -1,13 +1,23 @@
 #include "native_memory_artifact.hpp"
 
+#include <platform/compiler.hpp>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 
+#ifdef OS_WINDOWS
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 namespace sogen
 {
     namespace
@@ -65,6 +75,73 @@ namespace sogen
             output << "0x" << std::hex << value;
             return output.str();
         }
+
+        class capture_budget_lock
+        {
+          public:
+            explicit capture_budget_lock(const std::filesystem::path& path)
+            {
+#ifdef OS_WINDOWS
+                this->handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (this->handle_ == INVALID_HANDLE_VALUE)
+                {
+                    throw std::runtime_error("Cannot open native memory budget lock");
+                }
+                OVERLAPPED overlapped{};
+                if (!LockFileEx(this->handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped))
+                {
+                    CloseHandle(this->handle_);
+                    this->handle_ = INVALID_HANDLE_VALUE;
+                    throw std::runtime_error("Cannot lock native memory budget");
+                }
+#else
+                this->fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+                if (this->fd_ < 0)
+                {
+                    throw std::runtime_error("Cannot open native memory budget lock");
+                }
+                while (::flock(this->fd_, LOCK_EX) != 0)
+                {
+                    if (errno != EINTR)
+                    {
+                        ::close(this->fd_);
+                        this->fd_ = -1;
+                        throw std::runtime_error("Cannot lock native memory budget");
+                    }
+                }
+#endif
+            }
+
+            capture_budget_lock(const capture_budget_lock&) = delete;
+            capture_budget_lock& operator=(const capture_budget_lock&) = delete;
+
+            ~capture_budget_lock()
+            {
+#ifdef OS_WINDOWS
+                if (this->handle_ != INVALID_HANDLE_VALUE)
+                {
+                    OVERLAPPED overlapped{};
+                    UnlockFileEx(this->handle_, 0, MAXDWORD, MAXDWORD, &overlapped);
+                    CloseHandle(this->handle_);
+                }
+#else
+                if (this->fd_ >= 0)
+                {
+                    ::flock(this->fd_, LOCK_UN);
+                    ::close(this->fd_);
+                }
+#endif
+            }
+
+          private:
+#ifdef OS_WINDOWS
+            HANDLE handle_{INVALID_HANDLE_VALUE};
+#else
+            int fd_{-1};
+#endif
+        };
     } // namespace
 
     native_memory_artifact_writer::native_memory_artifact_writer(native_memory_artifact_options options, read_callback read)
@@ -76,24 +153,19 @@ namespace sogen
             throw std::invalid_argument("Native memory capture needs an output directory and memory reader");
         }
         std::filesystem::create_directories(this->options_.output_directory);
-        this->refresh_captured_bytes();
-        this->mark_directory_seen();
+        capture_budget_lock lock(this->options_.output_directory / ".capture-budget.lock");
+        this->captured_bytes_ = this->accounted_bytes_locked();
     }
 
-    void native_memory_artifact_writer::refresh_captured_bytes(const bool force)
+    uint64_t native_memory_artifact_writer::accounted_bytes_locked() const
     {
-        std::error_code error{};
-        const auto write_time = std::filesystem::last_write_time(this->options_.output_directory, error);
-        if (!force && !error && this->directory_write_time_ && write_time == *this->directory_write_time_)
-        {
-            return;
-        }
-
         uint64_t total{};
+        std::error_code error{};
         for (std::filesystem::directory_iterator it(this->options_.output_directory, error), end; !error && it != end;
              it.increment(error))
         {
-            if (!it->is_regular_file(error) || error || it->path().extension() != ".bin")
+            const auto extension = it->path().extension();
+            if (!it->is_regular_file(error) || error || (extension != ".bin" && extension != ".reserve"))
             {
                 continue;
             }
@@ -105,21 +177,63 @@ namespace sogen
             total = size > std::numeric_limits<uint64_t>::max() - total ? std::numeric_limits<uint64_t>::max()
                                                                         : total + size;
         }
-        if (!error)
-        {
-            this->captured_bytes_ = total;
-            this->directory_write_time_ = write_time;
-        }
+        return error ? std::numeric_limits<uint64_t>::max() : total;
     }
 
-    void native_memory_artifact_writer::mark_directory_seen()
+    std::optional<native_memory_artifact_writer::budget_reservation>
+    native_memory_artifact_writer::reserve_bytes(const uint64_t requested)
     {
-        std::error_code error{};
-        const auto write_time = std::filesystem::last_write_time(this->options_.output_directory, error);
-        if (!error)
+        capture_budget_lock lock(this->options_.output_directory / ".capture-budget.lock");
+        const auto accounted = this->accounted_bytes_locked();
+        if (!requested || accounted >= this->options_.max_total_bytes)
         {
-            this->directory_write_time_ = write_time;
+            this->captured_bytes_ = accounted;
+            return std::nullopt;
         }
+        const auto size = std::min(requested, this->options_.max_total_bytes - accounted);
+        std::filesystem::path path{};
+        std::error_code error{};
+        do
+        {
+            path = this->options_.output_directory /
+                   (".memory-pid" + std::to_string(this->options_.process_id) + "-" +
+                    std::to_string(this->next_reservation_++) + ".reserve");
+        } while (std::filesystem::exists(path, error) && !error);
+        if (error)
+        {
+            return std::nullopt;
+        }
+        {
+            std::ofstream reservation(path, std::ios::binary | std::ios::trunc);
+            if (!reservation)
+            {
+                return std::nullopt;
+            }
+        }
+        std::filesystem::resize_file(path, size, error);
+        if (error)
+        {
+            std::filesystem::remove(path, error);
+            return std::nullopt;
+        }
+        this->captured_bytes_ = accounted + size;
+        return budget_reservation{.path = std::move(path), .size = size};
+    }
+
+    bool native_memory_artifact_writer::commit_reservation(const budget_reservation& reservation,
+                                                            const std::filesystem::path& destination)
+    {
+        capture_budget_lock lock(this->options_.output_directory / ".capture-budget.lock");
+        std::error_code error{};
+        std::filesystem::rename(reservation.path, destination, error);
+        this->captured_bytes_ = this->accounted_bytes_locked();
+        return !error;
+    }
+
+    void native_memory_artifact_writer::release_reservation(const budget_reservation& reservation)
+    {
+        std::error_code ignored{};
+        std::filesystem::remove(reservation.path, ignored);
     }
 
     bool native_memory_artifact_writer::same_content(const std::filesystem::path& path, const std::span<const std::byte> data) const
@@ -144,6 +258,18 @@ namespace sogen
             offset += size;
         }
         return offset == data.size();
+    }
+
+    bool native_memory_artifact_writer::write_reservation(const budget_reservation& reservation,
+                                                           const std::span<const std::byte> data) const
+    {
+        if (data.size() != reservation.size)
+        {
+            return false;
+        }
+        std::fstream output(reservation.path, std::ios::binary | std::ios::in | std::ios::out);
+        output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        return static_cast<bool>(output);
     }
 
     bool native_memory_artifact_writer::write_atomic(const std::filesystem::path& path, const std::span<const std::byte> data) const
@@ -176,9 +302,7 @@ namespace sogen
                                                                const uint64_t trigger_address, const uint64_t trigger_size,
                                                                const uint64_t original_size) const
     {
-        auto metadata = binary;
-        metadata.replace_extension(".json");
-        std::ofstream output(metadata, std::ios::trunc);
+        std::ostringstream output{};
         output << "{\n"
                << "  \"schema\": 1,\n"
                << "  \"producer\": \"sogen\",\n"
@@ -196,33 +320,34 @@ namespace sogen
                << "  \"trigger_size\": " << trigger_size << ",\n"
                << "  \"dump_file\": " << json_string(binary.filename().string()) << "\n"
                << "}\n";
+        auto metadata = binary;
+        metadata.replace_extension(".json");
+        const auto text = output.str();
+        (void)this->write_atomic(metadata, std::as_bytes(std::span(text)));
     }
 
     bool native_memory_artifact_writer::capture_region(const native_memory_region& source_region, std::string trigger,
                                                         const uint64_t position, const uint64_t trigger_address,
                                                         const uint64_t trigger_size)
     {
-        this->refresh_captured_bytes();
-        if (!source_region.size || this->captured_bytes_ >= this->options_.max_total_bytes)
+        const auto requested = std::min(
+            {source_region.size, this->options_.max_dump_bytes, static_cast<uint64_t>(std::numeric_limits<size_t>::max())});
+        auto reservation = this->reserve_bytes(requested);
+        if (!reservation)
         {
             return false;
         }
-        const auto available = this->options_.max_total_bytes - this->captured_bytes_;
-        const auto size = std::min({source_region.size, this->options_.max_dump_bytes, available,
-                                   static_cast<uint64_t>(std::numeric_limits<size_t>::max())});
-        if (!size)
-        {
-            return false;
-        }
-        std::vector<std::byte> data(static_cast<size_t>(size));
+        std::vector<std::byte> data(static_cast<size_t>(reservation->size));
         if (!this->read_(source_region.address, data.data(), data.size()))
         {
+            this->release_reservation(*reservation);
             return false;
         }
         const auto key = std::pair{source_region.address, source_region.size};
         if (const auto previous = this->last_region_capture_.find(key);
             previous != this->last_region_capture_.end() && this->same_content(previous->second, data))
         {
+            this->release_reservation(*reservation);
             return false;
         }
 
@@ -230,34 +355,38 @@ namespace sogen
         name << "unpack_" << std::setw(4) << std::setfill('0') << this->next_index_++ << "_pid" << this->options_.process_id
              << '_' << std::hex << std::setw(16) << std::setfill('0') << source_region.address << ".bin";
         const auto path = this->options_.output_directory / name.str();
-        if (!this->write_atomic(path, data))
+        if (!this->write_reservation(*reservation, data) || !this->commit_reservation(*reservation, path))
         {
+            this->release_reservation(*reservation);
             return false;
         }
-        this->captured_bytes_ += size;
         ++this->artifact_count_;
         this->last_region_capture_[key] = path;
         auto captured = source_region;
-        captured.size = size;
+        captured.size = reservation->size;
         this->write_region_metadata(path, captured, trigger, position, trigger_address, trigger_size, source_region.size);
-        this->mark_directory_seen();
         return true;
     }
 
     bool native_memory_artifact_writer::capture_process(const std::span<const native_memory_region> regions, std::string trigger,
                                                          const uint64_t position)
     {
-        this->refresh_captured_bytes(true);
-        if (regions.empty() || this->captured_bytes_ >= this->options_.max_total_bytes)
+        uint64_t requested{};
+        for (const auto& region : regions)
+        {
+            requested = region.size > std::numeric_limits<uint64_t>::max() - requested
+                            ? std::numeric_limits<uint64_t>::max()
+                            : requested + region.size;
+        }
+        auto reservation = this->reserve_bytes(std::min(requested, this->options_.max_process_bytes));
+        if (!reservation)
         {
             return false;
         }
-        const auto binary = this->options_.output_directory / ("memdump_pid" + std::to_string(this->options_.process_id) + ".bin");
-        auto temporary = binary;
-        temporary += ".part";
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        std::fstream output(reservation->path, std::ios::binary | std::ios::in | std::ios::out);
         if (!output)
         {
+            this->release_reservation(*reservation);
             return false;
         }
 
@@ -270,15 +399,14 @@ namespace sogen
         std::vector<captured_range> captured{};
         uint64_t written{};
         std::vector<std::byte> buffer(io_chunk_size);
-        const auto limit = std::min(this->options_.max_process_bytes, this->options_.max_total_bytes - this->captured_bytes_);
         for (const auto& region : regions)
         {
-            if (!region.size || written >= limit)
+            if (!region.size || written >= reservation->size)
             {
                 continue;
             }
             captured_range range{.region = region, .file_offset = written};
-            const auto region_limit = std::min(region.size, limit - written);
+            const auto region_limit = std::min(region.size, reservation->size - written);
             while (range.captured < region_limit)
             {
                 const auto size = static_cast<size_t>(std::min<uint64_t>(buffer.size(), region_limit - range.captured));
@@ -302,21 +430,25 @@ namespace sogen
         output.close();
         if (!written || !output)
         {
-            std::error_code ignored{};
-            std::filesystem::remove(temporary, ignored);
+            this->release_reservation(*reservation);
             return false;
         }
         std::error_code error{};
-        std::filesystem::rename(temporary, binary, error);
+        std::filesystem::resize_file(reservation->path, written, error);
         if (error)
         {
-            std::filesystem::remove(temporary, error);
+            this->release_reservation(*reservation);
+            return false;
+        }
+        reservation->size = written;
+        const auto binary = this->options_.output_directory / ("memdump_pid" + std::to_string(this->options_.process_id) + ".bin");
+        if (!this->commit_reservation(*reservation, binary))
+        {
+            this->release_reservation(*reservation);
             return false;
         }
 
-        auto metadata = binary;
-        metadata.replace_extension(".json");
-        std::ofstream manifest(metadata, std::ios::trunc);
+        std::ostringstream manifest{};
         manifest << "{\n"
                  << "  \"schema\": 1,\n"
                  << "  \"producer\": \"sogen\",\n"
@@ -326,7 +458,7 @@ namespace sogen
                  << "  \"position\": " << position << ",\n"
                  << "  \"trigger_reason\": " << json_string(trigger) << ",\n"
                  << "  \"bytes_captured\": " << written << ",\n"
-                 << "  \"truncated\": " << (written == limit ? "true" : "false") << ",\n"
+                 << "  \"truncated\": " << (written < requested ? "true" : "false") << ",\n"
                  << "  \"dump_file\": " << json_string(binary.filename().string()) << ",\n"
                  << "  \"regions\": [\n";
         for (size_t index = 0; index < captured.size(); ++index)
@@ -338,9 +470,11 @@ namespace sogen
                      << (index + 1 == captured.size() ? "\n" : ",\n");
         }
         manifest << "  ]\n}\n";
-        this->captured_bytes_ += written;
+        auto metadata = binary;
+        metadata.replace_extension(".json");
+        const auto text = manifest.str();
+        (void)this->write_atomic(metadata, std::as_bytes(std::span(text)));
         ++this->artifact_count_;
-        this->mark_directory_seen();
         return true;
     }
 } // namespace sogen

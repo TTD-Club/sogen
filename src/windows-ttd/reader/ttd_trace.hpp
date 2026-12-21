@@ -271,6 +271,12 @@ namespace sogen::ttd
         // The name the recording emulator gave a syscall id, or nothing when the trace does not know it.
         std::optional<std::string_view> syscall_name(uint32_t id) const;
 
+        // The image at trace start and every successful exec transition. Empty for traces without process metadata.
+        std::span<const process_image_entry> process_images() const
+        {
+            return process_images_;
+        }
+
         // Every module mapped while recording, in load order (those mapped before the start first); empty for traces
         // recorded before modules were recorded.
         std::span<const module_entry> modules() const
@@ -501,6 +507,7 @@ namespace sogen::ttd
         std::vector<ui_input_entry> ui_inputs_{};
         std::optional<syscall_table> syscalls_{};
         std::vector<module_entry> modules_{};
+        std::vector<process_image_entry> process_images_{};
         thread_table threads_{};
         std::vector<register_snapshot_entry> register_snapshots_{};
         // Empty for traces recorded before mapping changes were, whose memory_at cannot notice remapped memory.

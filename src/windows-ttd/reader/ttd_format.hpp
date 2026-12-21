@@ -130,6 +130,9 @@ namespace sogen::ttd
         // Per entry of the syscalls section, the registers its instruction ran with and the rax its thread resumed with
         // (see syscall_register_entry), encoded as described at encode_syscall_registers; size = compressed bytes.
         syscall_registers = 22,
+        // Process image transitions with exact executable, argv, and environment bytes; encoded as described at
+        // encode_process_images. Native POSIX recorders use this instead of reconstructing execve from module loads.
+        process_images = 23,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -292,6 +295,17 @@ namespace sogen::ttd
         // (STATUS_TIMEOUT for an expired wait), where the entry's result is the one the handler left at once. Nothing
         // when the thread ran no further instruction or the trace has no execute events.
         std::optional<uint64_t> resume_result{};
+    };
+
+    // A process image from `step` and `event_number` onward. The first entry is the image at trace start; later entries
+    // are successful exec transitions. Strings are the exact bytes supplied by the guest, excluding NUL terminators.
+    struct process_image_entry
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        std::string executable{};
+        std::vector<std::string> arguments{};
+        std::vector<std::string> environment{};
     };
 
     // A window event the host UI delivered between instruction slices. It reached the guest after `event_number`
