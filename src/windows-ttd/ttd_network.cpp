@@ -7,6 +7,9 @@
 #include <vector>
 
 #include <network/address.hpp>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 namespace sogen::ttd
 {

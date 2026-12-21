@@ -12,6 +12,9 @@
 
 #include <utils/finally.hpp>
 #include <utils/time.hpp>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 namespace sogen::network
 {

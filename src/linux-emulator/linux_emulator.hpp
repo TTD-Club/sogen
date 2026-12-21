@@ -16,6 +16,7 @@
 #include "signal_dispatch.hpp"
 #include "procfs.hpp"
 #include <posix_child_processes.hpp>
+#include <posix_network.hpp>
 
 #include "vdso.hpp"
 #include "module/linux_module_manager.hpp"
@@ -90,6 +91,7 @@ namespace sogen
         procfs proc_fs{};
         linux_vdso vdso{};
         linux_port_mapper port_mapper{};
+        posix_network network{};
         posix_child_processes children{};
 
 

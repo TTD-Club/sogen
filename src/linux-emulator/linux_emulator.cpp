@@ -257,6 +257,7 @@ namespace sogen
           signals(parent.signals),
           vdso(parent.vdso),
           port_mapper(parent.port_mapper),
+          network(parent.network.settings()),
           on_stdout(parent.on_stdout),
           on_stderr(parent.on_stderr),
           on_fork(parent.on_fork)

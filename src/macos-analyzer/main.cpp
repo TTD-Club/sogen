@@ -12,6 +12,9 @@
 #include <macos_emulator.hpp>
 #include <native_ttd_recorder.hpp>
 #include <native_memory_artifact.hpp>
+#include <network/address.hpp>
+#include <network/native_network.hpp>
+#include <network/native_pcap.hpp>
 #include <serialization.hpp>
 #include <utils/interupt_handler.hpp>
 
@@ -41,6 +44,10 @@ namespace sogen
             uint64_t memory_dump_process_max_bytes{256ULL << 20};
             uint64_t memory_dump_total_max_bytes{512ULL << 20};
             bool process_memory_dump{false};
+            network::native_network_mode network_mode{network::native_network_mode::offline};
+            std::optional<network::address> dns_proxy{};
+            std::filesystem::path network_report{};
+            std::filesystem::path network_pcap{};
         };
 
         uint64_t recorded_kinds(const cli_options& options)
@@ -80,7 +87,9 @@ namespace sogen
             return root_trace.parent_path() / name;
         }
 
-        void run_recording(macos_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path)
+        void run_recording(macos_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path,
+                           const std::shared_ptr<network::native_network_reporter>& network_reporter,
+                           const std::shared_ptr<network::native_pcap_writer>& network_pcap)
         {
             ttd::native_recorder recorder(
                 emu.emu(), trace_path,
@@ -99,6 +108,7 @@ namespace sogen
                               {"asynchronous_workqueues", "deterministic-sequential-v1"},
                               {"process_images", "native-v1"},
                               {"parent_process_id", std::to_string(emu.identity.parent_process_id)},
+                              {"network", std::string(network::to_string(options.network_mode))},
                               {"replay", "history-only"}},
                  .save_state =
                      [&emu] {
@@ -131,6 +141,18 @@ namespace sogen
             };
             add_process_image();
             const auto exec_callback = emu.on_exec.add(add_process_image);
+            emu.network.on_event = [&emu, &recorder, network_reporter, network_pcap](const network::native_network_event& event) {
+                auto scoped_event = event;
+                scoped_event.socket_id ^= static_cast<uint64_t>(emu.identity.process_id) << 32U;
+                if (network_reporter)
+                {
+                    network_reporter->append(emu.identity.process_id, recorder.position(), scoped_event);
+                }
+                if (network_pcap)
+                {
+                    network_pcap->append(scoped_event);
+                }
+            };
             std::optional<native_memory_artifact_writer> memory_artifacts{};
             if (!options.memory_dump_directory.empty())
             {
@@ -222,8 +244,9 @@ namespace sogen
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
             };
-            emu.on_fork = [&options](macos_emulator& child) {
-                run_recording(child, options, process_trace_path(options.ttd_record, child.identity.process_id));
+            emu.on_fork = [&options, network_reporter, network_pcap](macos_emulator& child) {
+                run_recording(child, options, process_trace_path(options.ttd_record, child.identity.process_id),
+                              network_reporter, network_pcap);
             };
 
             if (!options.ttd_checkpoint_interval)
@@ -256,6 +279,7 @@ namespace sogen
             }
 
             emu.on_syscall = {};
+            emu.network.on_event = {};
             emu.on_syscall_return = {};
             emu.on_fork = {};
             emu.on_module_load.remove(load_callback);
@@ -300,8 +324,20 @@ namespace sogen
         app.add_option("--memory-dump-total-max-bytes", options.memory_dump_total_max_bytes,
                        "Maximum memory-capture bytes for one process");
         app.add_flag("--process-memory-dump", options.process_memory_dump, "Capture mapped process memory at analysis end");
+        std::string network_mode{network::to_string(options.network_mode)};
+        std::string dns_proxy{};
+        app.add_option("--network", network_mode, "Guest network access: offline, egress-only, or live")
+            ->check(CLI::IsMember({"offline", "egress", "live"}));
+        app.add_option("--dns-proxy", dns_proxy, "Optional host DNS proxy address as IP:port");
+        app.add_option("--network-report", options.network_report, "Write structured native network events as JSONL");
+        app.add_option("--network-pcap", options.network_pcap, "Write synthetic guest socket frames as a raw-IP PCAP");
 
         CLI11_PARSE(app, argc, argv);
+        options.network_mode = network::parse_native_network_mode(network_mode);
+        if (!dns_proxy.empty())
+        {
+            options.dns_proxy.emplace(dns_proxy);
+        }
         const auto application = app.remaining();
         if (application.empty())
         {
@@ -339,6 +375,7 @@ namespace sogen
         {
             macos_emulator macos_emu([] { return create_x86_64_emulator_from_environment(); }, options.emulation_root,
                                      options.executable, options.guest_application, options.argv, options.envp);
+            macos_emu.network.configure({.mode = options.network_mode, .dns_proxy = options.dns_proxy});
             for (const auto& [guest_path, host_path] : options.writable_paths)
             {
                 const auto absolute_host_path = std::filesystem::absolute(host_path);
@@ -356,7 +393,13 @@ namespace sogen
             }
             else
             {
-                run_recording(macos_emu, options, options.ttd_record);
+                const auto network_reporter = options.network_report.empty()
+                                                  ? std::shared_ptr<network::native_network_reporter>{}
+                                                  : std::make_shared<network::native_network_reporter>(options.network_report);
+                const auto network_pcap = options.network_pcap.empty()
+                                              ? std::shared_ptr<network::native_pcap_writer>{}
+                                              : std::make_shared<network::native_pcap_writer>(options.network_pcap);
+                run_recording(macos_emu, options, options.ttd_record, network_reporter, network_pcap);
             }
 
             const auto exit_status = macos_emu.exit_status.value_or(-1);

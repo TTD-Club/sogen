@@ -89,6 +89,7 @@ namespace sogen
         this->register_unix_handler(MACOS_SYS_socket, sys_socket);
         this->register_unix_handler(MACOS_SYS_connect, sys_connect);
         this->register_unix_handler(MACOS_SYS_sendto, sys_sendto);
+        this->register_unix_handler(MACOS_SYS_recvfrom, sys_recvfrom);
         this->register_unix_handler(MACOS_SYS_gettimeofday, sys_gettimeofday);
         this->register_unix_handler(MACOS_SYS_csops, sys_csops);
         this->register_unix_handler(MACOS_SYS_csops_audittoken, sys_csops_audittoken);

@@ -44,7 +44,14 @@ namespace sogen
         constexpr uint64_t MACOS_ENOPROTOOPT = 42;
         constexpr uint64_t MACOS_ENOTSUP = 45;
         constexpr uint64_t MACOS_EAFNOSUPPORT = 47;
+        constexpr uint64_t MACOS_EADDRNOTAVAIL = 49;
+        constexpr uint64_t MACOS_ENETUNREACH = 51;
+        constexpr uint64_t MACOS_ECONNRESET = 54;
+        constexpr uint64_t MACOS_EISCONN = 56;
         constexpr uint64_t MACOS_ENOTCONN = 57;
+        constexpr uint64_t MACOS_ETIMEDOUT = 60;
+        constexpr uint64_t MACOS_ECONNREFUSED = 61;
+        constexpr uint64_t MACOS_EHOSTUNREACH = 65;
         constexpr uint64_t MACOS_ENOSPC = 28;
         constexpr uint64_t MACOS_EROFS = 30;
         constexpr uint64_t MACOS_ERANGE = 34;

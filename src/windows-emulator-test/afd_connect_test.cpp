@@ -2,6 +2,9 @@
 
 #include <devices/afd_types.hpp>
 #include <network/tcp_client_socket.hpp>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 #include <set>
 
