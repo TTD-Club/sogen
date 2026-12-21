@@ -289,6 +289,15 @@ table SuspendThreadResponse {
     previous_count: uint;
 }
 
+table QueueUserApcRequest {
+    thread_id: uint;
+    flags: uint;
+    routine: ulong;
+    argument1: ulong;
+    argument2: ulong;
+    argument3: ulong;
+}
+
 table QueryMemoryRequest {
     address: ulong;
 }
@@ -359,6 +368,7 @@ union MessagePayload {
     SetThreadContextRequest,
     SuspendThreadRequest,
     SuspendThreadResponse,
+    QueueUserApcRequest,
     QueryMemoryRequest,
     QueryMemoryResponse,
     ThreadInformationRequest,

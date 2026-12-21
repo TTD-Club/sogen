@@ -197,6 +197,10 @@ namespace sogen
                 buffer.write(fd.memory_file->content);
                 buffer.write<uint64_t>(fd.memory_file->offset);
             }
+            else if (fd.type == fd_type::eventfd)
+            {
+                buffer.write(fd.eventfd_counter);
+            }
             else
             {
                 buffer.write<int64_t>(tell_or_zero(fd.handle, fd.host_path));
@@ -254,6 +258,10 @@ namespace sogen
                 {
                     throw std::runtime_error("fd snapshot has an invalid memory file offset");
                 }
+            }
+            else if (fd.type == fd_type::eventfd)
+            {
+                buffer.read(fd.eventfd_counter);
             }
             else
             {

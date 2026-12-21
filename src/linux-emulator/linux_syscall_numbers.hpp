@@ -330,6 +330,8 @@ namespace sogen
         constexpr uint64_t LINUX_SYS_statx = 332;
         constexpr uint64_t LINUX_SYS_io_pgetevents = 333;
         constexpr uint64_t LINUX_SYS_rseq = 334;
+        constexpr uint64_t LINUX_SYS_clone3 = 435;
+
 
     } // namespace linux_syscalls
 

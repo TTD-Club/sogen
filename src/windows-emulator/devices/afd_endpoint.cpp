@@ -120,6 +120,11 @@ namespace sogen
             socket_mapping{.win_value = 255, .host_value = IPPROTO_RAW},
         };
 
+        struct unsupported_guest_address_family : std::runtime_error
+        {
+            using std::runtime_error::runtime_error;
+        };
+
         int16_t translate_host_to_win_address_family(const int host_af)
         {
             for (const auto& entry : address_family_map)
@@ -143,7 +148,12 @@ namespace sogen
                 }
             }
 
-            throw std::runtime_error("Unknown address family: " + std::to_string(win_af));
+            throw unsupported_guest_address_family("Unknown address family: " + std::to_string(win_af));
+        }
+
+        bool is_supported_win_address_family(const int win_af)
+        {
+            return std::ranges::any_of(address_family_map, [win_af](const auto& entry) { return entry.win_value == win_af; });
         }
 
         int translate_win_to_host_type(const int win_type)
@@ -482,6 +492,7 @@ namespace sogen
             };
 
             std::unique_ptr<network::i_socket> s_{};
+            bool unsupported_address_family_{};
 
             bool executing_delayed_ioctl_{};
             std::optional<transfer_request> delayed_request_{};
@@ -786,6 +797,11 @@ namespace sogen
                 }
 
                 const auto& data = *this->creation_data;
+                this->unsupported_address_family_ = !is_supported_win_address_family(data.address_family);
+                if (this->unsupported_address_family_)
+                {
+                    return;
+                }
 
                 const auto af = translate_win_to_host_address_family(data.address_family);
                 const auto type = translate_win_to_host_type(data.type);
@@ -1062,12 +1078,16 @@ namespace sogen
                 if (this->creation_data)
                 {
                     const auto& data = *this->creation_data;
-                    this->set_socket(factory.restore_socket(stream, translate_win_to_host_address_family(data.address_family),
-                                                            translate_win_to_host_type(data.type),
-                                                            translate_win_to_host_protocol(data.protocol)));
-                    if (!this->s_)
+                    this->unsupported_address_family_ = !is_supported_win_address_family(data.address_family);
+                    if (!this->unsupported_address_family_)
                     {
-                        throw std::runtime_error("Failed to create socket!");
+                        this->set_socket(factory.restore_socket(stream, translate_win_to_host_address_family(data.address_family),
+                                                                translate_win_to_host_type(data.type),
+                                                                translate_win_to_host_protocol(data.protocol)));
+                        if (!this->s_)
+                        {
+                            throw std::runtime_error("Failed to create socket!");
+                        }
                     }
                 }
 
@@ -1306,7 +1326,13 @@ namespace sogen
                 }
 
                 const auto request = _AFD_REQUEST(c.io_control_code);
+                if (this->unsupported_address_family_)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
 
+                try
+                {
                 switch (request)
                 {
                 case AFD_BIND:
@@ -1356,6 +1382,13 @@ namespace sogen
                 default:
                     win_emu.log.error("Unsupported AFD IOCTL: 0x%X (%u)\n", static_cast<uint32_t>(c.io_control_code),
                                       static_cast<uint32_t>(request));
+                    return STATUS_NOT_SUPPORTED;
+                }
+                }
+                catch (const unsupported_guest_address_family& error)
+                {
+                    win_emu.log.warn("Unsupported guest address family in AFD IOCTL 0x%X: %s\n",
+                                     static_cast<uint32_t>(c.io_control_code), error.what());
                     return STATUS_NOT_SUPPORTED;
                 }
             }

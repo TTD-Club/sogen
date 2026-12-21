@@ -617,6 +617,17 @@ namespace sogen
                 }
                 break;
             }
+            case ProcessProtocol::MessagePayload_QueueUserApcRequest: {
+                const auto& request = *message->payload.AsQueueUserApcRequest();
+                ProcessProtocol::ProcessErrorResponseT response{};
+                response.error = encode_error(target.queue_user_apc(request.thread_id, request.flags, request.routine,
+                                                                    request.argument1, request.argument2, request.argument3));
+                if (!this->send(response))
+                {
+                    return false;
+                }
+                break;
+            }
             case ProcessProtocol::MessagePayload_InstallObjectRequest: {
                 const auto result = target.install_object(decode_shared_object(*message->payload.AsInstallObjectRequest()->object));
                 ProcessProtocol::InstallObjectResponseT response{};
@@ -1313,6 +1324,22 @@ namespace sogen
         }
         const auto& result = *response->payload.AsSuspendThreadResponse();
         return {.previous_count = result.previous_count, .error = decode_error(result.error)};
+    }
+
+    process_error subprocess_process_manager::queue_user_apc(const managed_process process, const uint32_t thread_id,
+                                                             const uint32_t flags, const uint64_t routine,
+                                                             const uint64_t argument1, const uint64_t argument2,
+                                                             const uint64_t argument3)
+    {
+        ProcessProtocol::QueueUserApcRequestT request{};
+        request.thread_id = thread_id;
+        request.flags = flags;
+        request.routine = routine;
+        request.argument1 = argument1;
+        request.argument2 = argument2;
+        request.argument3 = argument3;
+        const auto response = this->exchange(process, request, ProcessProtocol::MessagePayload_ProcessErrorResponse);
+        return response ? decode_error(response->payload.AsProcessErrorResponse()->error) : response.error;
     }
 
     process_object_install_result subprocess_process_manager::install_object(const managed_process process,

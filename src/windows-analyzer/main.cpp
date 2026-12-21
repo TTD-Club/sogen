@@ -17,6 +17,7 @@
 #include "analysis_reporter.hpp"
 #include "jsonl_reporter.hpp"
 #include "stdout_file_reporter.hpp"
+#include "memory_artifact_reporter.hpp"
 #include <windows-symbols/symbol_loader.hpp>
 #include "tenet_tracer.hpp"
 #include "ttd_cli.hpp"
@@ -153,6 +154,11 @@ namespace sogen
             std::filesystem::path minidump_path{};
             std::filesystem::path report_path{};
             std::filesystem::path stdout_path{};
+            std::filesystem::path memory_dump_directory{};
+            uint64_t memory_dump_max_bytes{32ULL << 20};
+            uint64_t memory_dump_process_max_bytes{256ULL << 20};
+            uint64_t memory_dump_total_max_bytes{512ULL << 20};
+            bool process_memory_dump{false};
             std::string report_format{"jsonl"};
             std::string whp_execution_hook_mode{"auto"};
             std::optional<backend_type> backend{};
@@ -340,6 +346,20 @@ namespace sogen
                 arguments.emplace_back("--reg-file");
                 arguments.push_back(registry_file.string());
             }
+            const auto add_number = [&](const std::string_view option, const auto& value) {
+                if (value)
+                {
+                    arguments.emplace_back(option);
+                    arguments.push_back(std::to_string(*value));
+                }
+            };
+            add_number("--guest-processors", options.guest_processors);
+            add_number("--guest-memory-mib", options.guest_memory_mib);
+            add_number("--guest-volume-total-bytes", options.guest_volume_total_bytes);
+            add_number("--guest-volume-free-bytes", options.guest_volume_free_bytes);
+            add_number("--guest-volume-sector-bytes", options.guest_volume_sector_bytes);
+            add_number("--guest-volume-cluster-bytes", options.guest_volume_cluster_bytes);
+            add_number("--guest-process-count", options.guest_process_count);
             arguments.emplace_back("--root-mode");
             arguments.emplace_back(to_string(options.root_mode));
             for (const auto& mount : options.mounts)
@@ -355,9 +375,23 @@ namespace sogen
                                                            const uint64_t child_id)
         {
             auto arguments = create_sandbox_arguments(options, port, token);
+            const auto add_backend = [&] {
+                if (!options.backend)
+                {
+                    return;
+                }
+                const auto& names = get_backend_names();
+                const auto name = std::ranges::find(names, *options.backend, [](const auto& entry) { return entry.second; });
+                if (name != names.end())
+                {
+                    arguments.emplace_back("--backend");
+                    arguments.push_back(name->first);
+                }
+            };
             if (options.trace_children)
             {
-                arguments.insert(arguments.end(), {"--trace-children", "--backend", "whp"});
+                arguments.emplace_back("--trace-children");
+                add_backend();
                 const auto add_flag = [&](const std::string_view flag, const bool enabled) {
                     if (enabled)
                     {
@@ -368,17 +402,37 @@ namespace sogen
                 add_flag("--concise", options.concise_logging);
                 add_flag("--verbose", options.verbose_logging);
                 add_flag("--watch-rdtsc", options.watch_rdtsc);
+                const auto suffix = ".child-" + std::to_string(child_id) + "-" + token.substr(0, std::min<size_t>(8, token.size()));
                 const auto add_output = [&](const std::string_view option, std::filesystem::path path) {
                     if (!path.empty())
                     {
-                        path.replace_filename(path.stem().string() + ".child-" + std::to_string(child_id) + path.extension().string());
+                        path.replace_filename(path.stem().string() + suffix + path.extension().string());
                         arguments.emplace_back(option);
                         arguments.push_back(path.string());
                     }
                 };
                 add_output("--report", options.report_path);
                 add_output("--stdout", options.stdout_path);
-                arguments.insert(arguments.end(), {"--report-format", options.report_format});
+                add_output("--ttd-record", options.ttd.record);
+                arguments.insert(arguments.end(), {"--report-format", options.report_format,
+                                                   "--ttd-checkpoint-interval",
+                                                   std::to_string(options.ttd.checkpoint_interval)});
+                if (options.ttd.max_instructions)
+                {
+                    arguments.insert(arguments.end(), {"--ttd-max-instructions", std::to_string(options.ttd.max_instructions)});
+                }
+                add_flag("--ttd-no-read-trace", options.ttd.no_read_trace);
+                add_flag("--ttd-no-write-trace", options.ttd.no_write_trace);
+                add_flag("--ttd-no-execute-trace", options.ttd.no_execute_trace);
+                if (!options.memory_dump_directory.empty())
+                {
+                    arguments.insert(arguments.end(),
+                                     {"--memory-dump-dir", options.memory_dump_directory.string(),
+                                      "--memory-dump-max-bytes", std::to_string(options.memory_dump_max_bytes),
+                                      "--memory-dump-process-max-bytes", std::to_string(options.memory_dump_process_max_bytes),
+                                      "--memory-dump-total-max-bytes", std::to_string(options.memory_dump_total_max_bytes)});
+                    add_flag("--process-memory-dump", options.process_memory_dump);
+                }
                 for (const auto& module : options.modules)
                 {
                     arguments.insert(arguments.end(), {"--module", module});
@@ -388,15 +442,9 @@ namespace sogen
                     arguments.insert(arguments.end(), {"--ignore", function});
                 }
             }
-            else if (options.backend)
+            else
             {
-                const auto& names = get_backend_names();
-                const auto name = std::ranges::find(names, *options.backend, [](const auto& entry) { return entry.second; });
-                if (name != names.end())
-                {
-                    arguments.emplace_back("--backend");
-                    arguments.push_back(name->first);
-                }
+                add_backend();
             }
             if (options.reproducible)
             {
@@ -848,6 +896,16 @@ namespace sogen
 
                 if (signals_received > 0)
                 {
+                    if (options.ttd.records())
+                    {
+                        do_post_emulation_work(c);
+                        c.emit_summary<run_finished_event>([&](auto& event) {
+                            event.success = true;
+                            event.exit_status = std::nullopt;
+                        });
+                        flush_reporters(c);
+                        return true;
+                    }
                     options.use_gdb = false;
 
                     win_emu.log.log("Do you want to create a snapshot? (y/n)\n");
@@ -1214,10 +1272,8 @@ namespace sogen
             const auto is_x86_64_target = get_target_machine(options, args) != PEMachineType::ARM64;
             const auto use_sandbox =
                 is_x86_64_target && options.backend.value_or(get_x86_64_emulator_backend_from_environment()) == backend_type::whp;
-            if (options.trace_children && !use_sandbox)
-            {
-                throw std::runtime_error("--trace-children requires an x86 or x64 target with the WHP backend");
-            }
+            // A traced child is another analyzer process. This works with portable software backends as well as WHP;
+            // the sandbox executable remains the untraced WHP fast path.
             const auto sandboxed_children = use_sandbox && !options.trace_children;
             manager = std::make_unique<subprocess_process_manager>(
                 get_managed_process_executable(sandboxed_children),
@@ -1297,6 +1353,17 @@ namespace sogen
                                                                              .buffer_stdout = options.buffer_stdout,
                                                                              .prepend_call_count = options.prepend_call_count,
                                                                          }));
+
+            if (!options.memory_dump_directory.empty())
+            {
+                reporters.emplace_back(create_memory_artifact_reporter(
+                    *win_emu,
+                    {.output_directory = options.memory_dump_directory,
+                     .max_dump_bytes = options.memory_dump_max_bytes,
+                     .max_process_bytes = options.memory_dump_process_max_bytes,
+                     .max_total_bytes = options.memory_dump_total_max_bytes,
+                     .capture_process = options.process_memory_dump}));
+            }
 
             if (!options.report_path.empty())
             {
@@ -1628,6 +1695,16 @@ namespace sogen
             app.add_option("--report", options.report_path, "Write machine-readable analysis events to a file");
             app.add_option("--report-format", options.report_format, "Report format (supported: jsonl)")->capture_default_str();
             app.add_option("--stdout", options.stdout_path, "Write guest console output to a file");
+            app.add_option("--memory-dump-dir", options.memory_dump_directory,
+                           "Write live memory-capture artifacts to this directory");
+            app.add_option("--memory-dump-max-bytes", options.memory_dump_max_bytes,
+                           "Maximum bytes in one allocation capture");
+            app.add_option("--memory-dump-process-max-bytes", options.memory_dump_process_max_bytes,
+                           "Maximum bytes in one process-memory capture");
+            app.add_option("--memory-dump-total-max-bytes", options.memory_dump_total_max_bytes,
+                           "Maximum memory-capture bytes for one process");
+            app.add_flag("--process-memory-dump", options.process_memory_dump,
+                         "Capture committed process memory at analysis end");
             app.add_option("--whp-exec-hook", options.whp_execution_hook_mode, "WHP memory execution hook mode")
                 ->capture_default_str()
                 ->check(CLI::IsMember({"auto", "int3"}));

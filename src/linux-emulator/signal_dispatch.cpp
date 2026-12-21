@@ -222,6 +222,19 @@ namespace sogen
         return true;
     }
 
+    void signal_dispatcher::reset_on_exec()
+    {
+        for (auto& action : this->actions)
+        {
+            if (action.linux_sa_handler != linux_signals::LINUX_SIG_IGN)
+            {
+                action = {};
+            }
+        }
+        this->sigreturn_trampoline_addr = 0;
+        this->trampoline_ready = false;
+    }
+
     void signal_dispatcher::serialize(utils::buffer_serializer& buffer) const
     {
         static_assert(std::is_trivially_copyable_v<linux_kernel_sigaction>);

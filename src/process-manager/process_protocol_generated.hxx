@@ -173,6 +173,10 @@ struct SuspendThreadResponse;
 struct SuspendThreadResponseBuilder;
 struct SuspendThreadResponseT;
 
+struct QueueUserApcRequest;
+struct QueueUserApcRequestBuilder;
+struct QueueUserApcRequestT;
+
 struct QueryMemoryRequest;
 struct QueryMemoryRequestBuilder;
 struct QueryMemoryRequestT;
@@ -461,28 +465,29 @@ enum MessagePayload : uint8_t {
   MessagePayload_SetThreadContextRequest = 20,
   MessagePayload_SuspendThreadRequest = 21,
   MessagePayload_SuspendThreadResponse = 22,
-  MessagePayload_QueryMemoryRequest = 23,
-  MessagePayload_QueryMemoryResponse = 24,
-  MessagePayload_ThreadInformationRequest = 25,
-  MessagePayload_ThreadInformationResponse = 26,
-  MessagePayload_DebugDetachRequest = 27,
-  MessagePayload_InstallObjectRequest = 28,
-  MessagePayload_InstallObjectResponse = 29,
-  MessagePayload_ExportObjectRequest = 30,
-  MessagePayload_ExportObjectResponse = 31,
-  MessagePayload_CloseHandleRequest = 32,
-  MessagePayload_SetThreadTokenRequest = 33,
-  MessagePayload_ThreadTokenRequest = 34,
-  MessagePayload_ThreadTokenResponse = 35,
-  MessagePayload_CycleTimeRequest = 36,
-  MessagePayload_CycleTimeResponse = 37,
-  MessagePayload_SessionRequest = 38,
-  MessagePayload_SessionResponse = 39,
+  MessagePayload_QueueUserApcRequest = 23,
+  MessagePayload_QueryMemoryRequest = 24,
+  MessagePayload_QueryMemoryResponse = 25,
+  MessagePayload_ThreadInformationRequest = 26,
+  MessagePayload_ThreadInformationResponse = 27,
+  MessagePayload_DebugDetachRequest = 28,
+  MessagePayload_InstallObjectRequest = 29,
+  MessagePayload_InstallObjectResponse = 30,
+  MessagePayload_ExportObjectRequest = 31,
+  MessagePayload_ExportObjectResponse = 32,
+  MessagePayload_CloseHandleRequest = 33,
+  MessagePayload_SetThreadTokenRequest = 34,
+  MessagePayload_ThreadTokenRequest = 35,
+  MessagePayload_ThreadTokenResponse = 36,
+  MessagePayload_CycleTimeRequest = 37,
+  MessagePayload_CycleTimeResponse = 38,
+  MessagePayload_SessionRequest = 39,
+  MessagePayload_SessionResponse = 40,
   MessagePayload_MIN = MessagePayload_NONE,
   MessagePayload_MAX = MessagePayload_SessionResponse
 };
 
-inline const MessagePayload (&EnumValuesMessagePayload())[40] {
+inline const MessagePayload (&EnumValuesMessagePayload())[41] {
   static const MessagePayload values[] = {
     MessagePayload_NONE,
     MessagePayload_Hello,
@@ -507,6 +512,7 @@ inline const MessagePayload (&EnumValuesMessagePayload())[40] {
     MessagePayload_SetThreadContextRequest,
     MessagePayload_SuspendThreadRequest,
     MessagePayload_SuspendThreadResponse,
+    MessagePayload_QueueUserApcRequest,
     MessagePayload_QueryMemoryRequest,
     MessagePayload_QueryMemoryResponse,
     MessagePayload_ThreadInformationRequest,
@@ -529,7 +535,7 @@ inline const MessagePayload (&EnumValuesMessagePayload())[40] {
 }
 
 inline const char * const *EnumNamesMessagePayload() {
-  static const char * const names[41] = {
+  static const char * const names[42] = {
     "NONE",
     "Hello",
     "ProcessCreateRequest",
@@ -553,6 +559,7 @@ inline const char * const *EnumNamesMessagePayload() {
     "SetThreadContextRequest",
     "SuspendThreadRequest",
     "SuspendThreadResponse",
+    "QueueUserApcRequest",
     "QueryMemoryRequest",
     "QueryMemoryResponse",
     "ThreadInformationRequest",
@@ -671,6 +678,10 @@ template<> struct MessagePayloadTraits<ProcessProtocol::SuspendThreadRequest> {
 
 template<> struct MessagePayloadTraits<ProcessProtocol::SuspendThreadResponse> {
   static const MessagePayload enum_value = MessagePayload_SuspendThreadResponse;
+};
+
+template<> struct MessagePayloadTraits<ProcessProtocol::QueueUserApcRequest> {
+  static const MessagePayload enum_value = MessagePayload_QueueUserApcRequest;
 };
 
 template<> struct MessagePayloadTraits<ProcessProtocol::QueryMemoryRequest> {
@@ -831,6 +842,10 @@ template<> struct MessagePayloadUnionTraits<ProcessProtocol::SuspendThreadReques
 
 template<> struct MessagePayloadUnionTraits<ProcessProtocol::SuspendThreadResponseT> {
   static const MessagePayload enum_value = MessagePayload_SuspendThreadResponse;
+};
+
+template<> struct MessagePayloadUnionTraits<ProcessProtocol::QueueUserApcRequestT> {
+  static const MessagePayload enum_value = MessagePayload_QueueUserApcRequest;
 };
 
 template<> struct MessagePayloadUnionTraits<ProcessProtocol::QueryMemoryRequestT> {
@@ -1106,6 +1121,14 @@ struct MessagePayloadUnion {
   const ProcessProtocol::SuspendThreadResponseT *AsSuspendThreadResponse() const {
     return type == MessagePayload_SuspendThreadResponse ?
       reinterpret_cast<const ProcessProtocol::SuspendThreadResponseT *>(value) : nullptr;
+  }
+  ProcessProtocol::QueueUserApcRequestT *AsQueueUserApcRequest() {
+    return type == MessagePayload_QueueUserApcRequest ?
+      reinterpret_cast<ProcessProtocol::QueueUserApcRequestT *>(value) : nullptr;
+  }
+  const ProcessProtocol::QueueUserApcRequestT *AsQueueUserApcRequest() const {
+    return type == MessagePayload_QueueUserApcRequest ?
+      reinterpret_cast<const ProcessProtocol::QueueUserApcRequestT *>(value) : nullptr;
   }
   ProcessProtocol::QueryMemoryRequestT *AsQueryMemoryRequest() {
     return type == MessagePayload_QueryMemoryRequest ?
@@ -4518,6 +4541,114 @@ inline ::flatbuffers::Offset<SuspendThreadResponse> CreateSuspendThreadResponse(
 
 ::flatbuffers::Offset<SuspendThreadResponse> CreateSuspendThreadResponse(::flatbuffers::FlatBufferBuilder &_fbb, const SuspendThreadResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
 
+struct QueueUserApcRequestT : public ::flatbuffers::NativeTable {
+  typedef QueueUserApcRequest TableType;
+  uint32_t thread_id = 0;
+  uint32_t flags = 0;
+  uint64_t routine = 0;
+  uint64_t argument1 = 0;
+  uint64_t argument2 = 0;
+  uint64_t argument3 = 0;
+};
+
+struct QueueUserApcRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef QueueUserApcRequestT NativeTableType;
+  typedef QueueUserApcRequestBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_THREAD_ID = 4,
+    VT_FLAGS = 6,
+    VT_ROUTINE = 8,
+    VT_ARGUMENT1 = 10,
+    VT_ARGUMENT2 = 12,
+    VT_ARGUMENT3 = 14
+  };
+  uint32_t thread_id() const {
+    return GetField<uint32_t>(VT_THREAD_ID, 0);
+  }
+  uint32_t flags() const {
+    return GetField<uint32_t>(VT_FLAGS, 0);
+  }
+  uint64_t routine() const {
+    return GetField<uint64_t>(VT_ROUTINE, 0);
+  }
+  uint64_t argument1() const {
+    return GetField<uint64_t>(VT_ARGUMENT1, 0);
+  }
+  uint64_t argument2() const {
+    return GetField<uint64_t>(VT_ARGUMENT2, 0);
+  }
+  uint64_t argument3() const {
+    return GetField<uint64_t>(VT_ARGUMENT3, 0);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint32_t>(verifier, VT_THREAD_ID, 4) &&
+           VerifyField<uint32_t>(verifier, VT_FLAGS, 4) &&
+           VerifyField<uint64_t>(verifier, VT_ROUTINE, 8) &&
+           VerifyField<uint64_t>(verifier, VT_ARGUMENT1, 8) &&
+           VerifyField<uint64_t>(verifier, VT_ARGUMENT2, 8) &&
+           VerifyField<uint64_t>(verifier, VT_ARGUMENT3, 8) &&
+           verifier.EndTable();
+  }
+  QueueUserApcRequestT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(QueueUserApcRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<QueueUserApcRequest> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const QueueUserApcRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct QueueUserApcRequestBuilder {
+  typedef QueueUserApcRequest Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_thread_id(uint32_t thread_id) {
+    fbb_.AddElement<uint32_t>(QueueUserApcRequest::VT_THREAD_ID, thread_id, 0);
+  }
+  void add_flags(uint32_t flags) {
+    fbb_.AddElement<uint32_t>(QueueUserApcRequest::VT_FLAGS, flags, 0);
+  }
+  void add_routine(uint64_t routine) {
+    fbb_.AddElement<uint64_t>(QueueUserApcRequest::VT_ROUTINE, routine, 0);
+  }
+  void add_argument1(uint64_t argument1) {
+    fbb_.AddElement<uint64_t>(QueueUserApcRequest::VT_ARGUMENT1, argument1, 0);
+  }
+  void add_argument2(uint64_t argument2) {
+    fbb_.AddElement<uint64_t>(QueueUserApcRequest::VT_ARGUMENT2, argument2, 0);
+  }
+  void add_argument3(uint64_t argument3) {
+    fbb_.AddElement<uint64_t>(QueueUserApcRequest::VT_ARGUMENT3, argument3, 0);
+  }
+  explicit QueueUserApcRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<QueueUserApcRequest> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<QueueUserApcRequest>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<QueueUserApcRequest> CreateQueueUserApcRequest(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t thread_id = 0,
+    uint32_t flags = 0,
+    uint64_t routine = 0,
+    uint64_t argument1 = 0,
+    uint64_t argument2 = 0,
+    uint64_t argument3 = 0) {
+  QueueUserApcRequestBuilder builder_(_fbb);
+  builder_.add_argument3(argument3);
+  builder_.add_argument2(argument2);
+  builder_.add_argument1(argument1);
+  builder_.add_routine(routine);
+  builder_.add_flags(flags);
+  builder_.add_thread_id(thread_id);
+  return builder_.Finish();
+}
+
+::flatbuffers::Offset<QueueUserApcRequest> CreateQueueUserApcRequest(::flatbuffers::FlatBufferBuilder &_fbb, const QueueUserApcRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
 struct QueryMemoryRequestT : public ::flatbuffers::NativeTable {
   typedef QueryMemoryRequest TableType;
   uint64_t address = 0;
@@ -5225,6 +5356,9 @@ struct Message FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   const ProcessProtocol::SuspendThreadResponse *payload_as_SuspendThreadResponse() const {
     return payload_type() == ProcessProtocol::MessagePayload_SuspendThreadResponse ? static_cast<const ProcessProtocol::SuspendThreadResponse *>(payload()) : nullptr;
   }
+  const ProcessProtocol::QueueUserApcRequest *payload_as_QueueUserApcRequest() const {
+    return payload_type() == ProcessProtocol::MessagePayload_QueueUserApcRequest ? static_cast<const ProcessProtocol::QueueUserApcRequest *>(payload()) : nullptr;
+  }
   const ProcessProtocol::QueryMemoryRequest *payload_as_QueryMemoryRequest() const {
     return payload_type() == ProcessProtocol::MessagePayload_QueryMemoryRequest ? static_cast<const ProcessProtocol::QueryMemoryRequest *>(payload()) : nullptr;
   }
@@ -5375,6 +5509,10 @@ template<> inline const ProcessProtocol::SuspendThreadRequest *Message::payload_
 
 template<> inline const ProcessProtocol::SuspendThreadResponse *Message::payload_as<ProcessProtocol::SuspendThreadResponse>() const {
   return payload_as_SuspendThreadResponse();
+}
+
+template<> inline const ProcessProtocol::QueueUserApcRequest *Message::payload_as<ProcessProtocol::QueueUserApcRequest>() const {
+  return payload_as_QueueUserApcRequest();
 }
 
 template<> inline const ProcessProtocol::QueryMemoryRequest *Message::payload_as<ProcessProtocol::QueryMemoryRequest>() const {
@@ -6812,6 +6950,47 @@ inline ::flatbuffers::Offset<SuspendThreadResponse> SuspendThreadResponse::Pack(
       _previous_count);
 }
 
+inline QueueUserApcRequestT *QueueUserApcRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<QueueUserApcRequestT>(new QueueUserApcRequestT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void QueueUserApcRequest::UnPackTo(QueueUserApcRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = thread_id(); _o->thread_id = _e; }
+  { auto _e = flags(); _o->flags = _e; }
+  { auto _e = routine(); _o->routine = _e; }
+  { auto _e = argument1(); _o->argument1 = _e; }
+  { auto _e = argument2(); _o->argument2 = _e; }
+  { auto _e = argument3(); _o->argument3 = _e; }
+}
+
+inline ::flatbuffers::Offset<QueueUserApcRequest> CreateQueueUserApcRequest(::flatbuffers::FlatBufferBuilder &_fbb, const QueueUserApcRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return QueueUserApcRequest::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<QueueUserApcRequest> QueueUserApcRequest::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const QueueUserApcRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const QueueUserApcRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _thread_id = _o->thread_id;
+  auto _flags = _o->flags;
+  auto _routine = _o->routine;
+  auto _argument1 = _o->argument1;
+  auto _argument2 = _o->argument2;
+  auto _argument3 = _o->argument3;
+  return ProcessProtocol::CreateQueueUserApcRequest(
+      _fbb,
+      _thread_id,
+      _flags,
+      _routine,
+      _argument1,
+      _argument2,
+      _argument3);
+}
+
 inline QueryMemoryRequestT *QueryMemoryRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
   auto _o = std::unique_ptr<QueryMemoryRequestT>(new QueryMemoryRequestT());
   UnPackTo(_o.get(), _resolver);
@@ -7179,6 +7358,10 @@ inline bool VerifyMessagePayload(::flatbuffers::VerifierTemplate<B> &verifier, c
       auto ptr = reinterpret_cast<const ProcessProtocol::SuspendThreadResponse *>(obj);
       return verifier.VerifyTable(ptr);
     }
+    case MessagePayload_QueueUserApcRequest: {
+      auto ptr = reinterpret_cast<const ProcessProtocol::QueueUserApcRequest *>(obj);
+      return verifier.VerifyTable(ptr);
+    }
     case MessagePayload_QueryMemoryRequest: {
       auto ptr = reinterpret_cast<const ProcessProtocol::QueryMemoryRequest *>(obj);
       return verifier.VerifyTable(ptr);
@@ -7355,6 +7538,10 @@ inline void *MessagePayloadUnion::UnPack(const void *obj, MessagePayload type, c
       auto ptr = reinterpret_cast<const ProcessProtocol::SuspendThreadResponse *>(obj);
       return ptr->UnPack(resolver);
     }
+    case MessagePayload_QueueUserApcRequest: {
+      auto ptr = reinterpret_cast<const ProcessProtocol::QueueUserApcRequest *>(obj);
+      return ptr->UnPack(resolver);
+    }
     case MessagePayload_QueryMemoryRequest: {
       auto ptr = reinterpret_cast<const ProcessProtocol::QueryMemoryRequest *>(obj);
       return ptr->UnPack(resolver);
@@ -7518,6 +7705,10 @@ inline ::flatbuffers::Offset<void> MessagePayloadUnion::Pack(::flatbuffers::Flat
       auto ptr = reinterpret_cast<const ProcessProtocol::SuspendThreadResponseT *>(value);
       return CreateSuspendThreadResponse(_fbb, ptr, _rehasher).Union();
     }
+    case MessagePayload_QueueUserApcRequest: {
+      auto ptr = reinterpret_cast<const ProcessProtocol::QueueUserApcRequestT *>(value);
+      return CreateQueueUserApcRequest(_fbb, ptr, _rehasher).Union();
+    }
     case MessagePayload_QueryMemoryRequest: {
       auto ptr = reinterpret_cast<const ProcessProtocol::QueryMemoryRequestT *>(value);
       return CreateQueryMemoryRequest(_fbb, ptr, _rehasher).Union();
@@ -7678,6 +7869,10 @@ inline MessagePayloadUnion::MessagePayloadUnion(const MessagePayloadUnion &u) : 
     }
     case MessagePayload_SuspendThreadResponse: {
       value = new ProcessProtocol::SuspendThreadResponseT(*reinterpret_cast<ProcessProtocol::SuspendThreadResponseT *>(u.value));
+      break;
+    }
+    case MessagePayload_QueueUserApcRequest: {
+      value = new ProcessProtocol::QueueUserApcRequestT(*reinterpret_cast<ProcessProtocol::QueueUserApcRequestT *>(u.value));
       break;
     }
     case MessagePayload_QueryMemoryRequest: {
@@ -7862,6 +8057,11 @@ inline void MessagePayloadUnion::Reset() {
     }
     case MessagePayload_SuspendThreadResponse: {
       auto ptr = reinterpret_cast<ProcessProtocol::SuspendThreadResponseT *>(value);
+      delete ptr;
+      break;
+    }
+    case MessagePayload_QueueUserApcRequest: {
+      auto ptr = reinterpret_cast<ProcessProtocol::QueueUserApcRequestT *>(value);
       delete ptr;
       break;
     }

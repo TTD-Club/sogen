@@ -15,6 +15,7 @@ namespace sogen
         linux_emulator& emu_ref;
         x86_64_emulator& emu;
         linux_process_context& proc;
+        uint64_t return_instruction_pointer{};
         mutable instruction_hook_continuation continuation{instruction_hook_continuation::skip_instruction};
 
         void mark_instruction_pointer_finalized() const

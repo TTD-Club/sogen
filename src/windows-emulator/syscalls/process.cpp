@@ -414,7 +414,7 @@ namespace sogen
                                             const ACCESS_MASK /*thread_desired_access*/,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> process_object_attributes,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> thread_object_attributes,
-                                            const ULONG process_flags, const ULONG /*thread_flags*/,
+                                            const ULONG process_flags, const ULONG thread_flags,
                                             const emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_parameters,
                                             const emulator_object<PS_CREATE_INFO<EmulatorTraits<Emu64>>> create_info,
                                             const emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list)
@@ -665,6 +665,14 @@ namespace sogen
             initial_thread.thread_id = thread_id;
             const auto child_thread_handle = c.proc.managed_threads.store(std::move(initial_thread));
             (void)c.proc.managed_threads.set_attributes(child_thread_handle, get_handle_attributes(thread_object_attributes));
+            if (!(thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
+            {
+                if (const auto error = manager->resume_process(result.process.handle); error != process_error::none)
+                {
+                    return map_process_error(error);
+                }
+                c.proc.managed_threads.get(child_thread_handle)->resume_observed = true;
+            }
 
             process_handle.write(child_process_handle);
             thread_handle.write(child_thread_handle);

@@ -11,7 +11,9 @@
 #include <backend_selection.hpp>
 #include <macos_emulator.hpp>
 #include <native_ttd_recorder.hpp>
+#include <native_memory_artifact.hpp>
 #include <serialization.hpp>
+#include <utils/interupt_handler.hpp>
 
 #include <CLI/CLI.hpp>
 
@@ -32,6 +34,11 @@ namespace sogen
             bool ttd_no_writes{false};
             bool ttd_no_execute{false};
             std::vector<std::pair<std::string, std::filesystem::path>> writable_paths{};
+            std::filesystem::path memory_dump_directory{};
+            uint64_t memory_dump_max_bytes{32ULL << 20};
+            uint64_t memory_dump_process_max_bytes{256ULL << 20};
+            uint64_t memory_dump_total_max_bytes{512ULL << 20};
+            bool process_memory_dump{false};
         };
 
         uint64_t recorded_kinds(const cli_options& options)
@@ -51,6 +58,18 @@ namespace sogen
         ttd::native_module_info module_info(const macos_loaded_module& module)
         {
             return {.base = module.base, .size = module.size, .name = module.name, .path = module.path, .machine = 0x8664};
+        }
+
+        std::vector<native_memory_region> memory_regions(const posix_memory_manager& memory)
+        {
+            std::vector<native_memory_region> regions{};
+            for (const auto& region : memory.get_mapped_region_infos())
+            {
+                regions.push_back({.address = region.start,
+                                   .size = region.length,
+                                   .protection = protection(region.permissions)});
+            }
+            return regions;
         }
 
         std::filesystem::path process_trace_path(const std::filesystem::path& root_trace, const uint32_t process_id)
@@ -99,6 +118,54 @@ namespace sogen
                          };
                      }});
 
+            std::optional<native_memory_artifact_writer> memory_artifacts{};
+            if (!options.memory_dump_directory.empty())
+            {
+                memory_artifacts.emplace(
+                    native_memory_artifact_options{
+                        .output_directory = options.memory_dump_directory,
+                        .platform = "macos",
+                        .process_id = emu.identity.process_id,
+                        .max_dump_bytes = options.memory_dump_max_bytes,
+                        .max_process_bytes = options.memory_dump_process_max_bytes,
+                        .max_total_bytes = options.memory_dump_total_max_bytes,
+                    },
+                    [&emu](const uint64_t address, void* data, const size_t size) {
+                        return emu.memory.try_read_memory(address, data, size);
+                    });
+            }
+            const auto capture_executable_region =
+                [&emu, &recorder, &memory_artifacts](const uint64_t address, const size_t size,
+                                                    const memory_permission permissions, const std::string& trigger) {
+                    if (!memory_artifacts || !is_executable(permissions))
+                    {
+                        return;
+                    }
+                    const auto end = address + size;
+                    for (const auto& region : emu.memory.get_mapped_region_infos())
+                    {
+                        if (region.start >= end || address >= region.start + region.length || !is_executable(region.permissions))
+                        {
+                            continue;
+                        }
+                        const auto shared_cache_page = std::ranges::any_of(
+                            emu.loaded_modules, [&region](const macos_loaded_module& module) {
+                                return module.name.starts_with("dyld_shared_cache_") &&
+                                       region.start < module.base + module.size &&
+                                       module.base < region.start + region.length;
+                            });
+                        if (shared_cache_page)
+                        {
+                            continue;
+                        }
+                        memory_artifacts->capture_region(
+                            {.address = region.start,
+                             .size = region.length,
+                             .protection = protection(region.permissions)},
+                            trigger, recorder.position(), address, size);
+                    }
+                };
+
             for (const auto& module : emu.loaded_modules)
             {
                 recorder.add_module(module_info(module));
@@ -113,14 +180,18 @@ namespace sogen
                     {.address = region.start, .size = region.length, .protection = protection(region.permissions)});
             }
             const auto allocate_callback = emu.memory.add_memory_allocate_callback(
-                [&recorder](const uint64_t address, const size_t size, const memory_permission permissions, bool) {
+                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
+                                                       const memory_permission permissions, bool) {
                     recorder.memory_changed(
                         {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    capture_executable_region(address, size, permissions, "executable_allocation");
                 });
             const auto protect_callback = emu.memory.add_memory_protect_callback(
-                [&recorder](const uint64_t address, const size_t size, const memory_permission permissions) {
+                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
+                                                       const memory_permission permissions) {
                     recorder.memory_changed(
                         {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    capture_executable_region(address, size, permissions, "executable_protection");
                 });
             const auto release_callback = emu.memory.add_memory_release_callback(
                 [&recorder](const uint64_t address, const size_t size) {
@@ -154,7 +225,7 @@ namespace sogen
                     const auto before = emu.get_executed_instructions();
                     const auto budget = std::min(options.ttd_checkpoint_interval, end - before);
                     emu.start(static_cast<size_t>(budget));
-                    if (emu.exit_status || emu.get_executed_instructions() - before < budget)
+                    if (emu.exit_status || emu.stop_requested())
                     {
                         break;
                     }
@@ -163,6 +234,12 @@ namespace sogen
                         recorder.checkpoint();
                     }
                 }
+            }
+
+            if (memory_artifacts && options.process_memory_dump)
+            {
+                const auto regions = memory_regions(emu.memory);
+                memory_artifacts->capture_process(regions, "analysis_end", recorder.position());
             }
 
             emu.on_syscall = {};
@@ -198,6 +275,13 @@ namespace sogen
         app.add_flag("--ttd-no-read-trace", options.ttd_no_reads, "Do not record memory reads");
         app.add_flag("--ttd-no-write-trace", options.ttd_no_writes, "Do not record memory writes");
         app.add_flag("--ttd-no-execute-trace", options.ttd_no_execute, "Do not record instruction execution");
+        app.add_option("--memory-dump-dir", options.memory_dump_directory, "Write live memory-capture artifacts to this directory");
+        app.add_option("--memory-dump-max-bytes", options.memory_dump_max_bytes, "Maximum bytes in one allocation capture");
+        app.add_option("--memory-dump-process-max-bytes", options.memory_dump_process_max_bytes,
+                       "Maximum bytes in one process-memory capture");
+        app.add_option("--memory-dump-total-max-bytes", options.memory_dump_total_max_bytes,
+                       "Maximum memory-capture bytes for one process");
+        app.add_flag("--process-memory-dump", options.process_memory_dump, "Capture mapped process memory at analysis end");
 
         CLI11_PARSE(app, argc, argv);
         const auto application = app.remaining();
@@ -234,6 +318,7 @@ namespace sogen
             {
                 macos_emu.log.disable_output(true);
             }
+            utils::interupt_handler interrupt_guard{[&] { macos_emu.stop(); }};
             if (options.ttd_record.empty())
             {
                 macos_emu.start();
@@ -244,10 +329,11 @@ namespace sogen
             }
 
             const auto exit_status = macos_emu.exit_status.value_or(-1);
+            const auto stopped_without_exit = macos_emu.stop_requested() && !macos_emu.exit_status;
             std::printf("\n--- Emulation finished ---\n");
             std::printf("Exit status: %d\n", exit_status);
             std::printf("Instructions executed: %" PRIu64 "\n", macos_emu.get_executed_instructions());
-            return exit_status;
+            return options.ttd_record.empty() ? exit_status : (stopped_without_exit ? 1 : 0);
         }
         catch (const std::exception& e)
         {

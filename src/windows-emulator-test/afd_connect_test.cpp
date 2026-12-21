@@ -558,6 +558,11 @@ namespace sogen::test
         };
     }
 
+    TEST_F(AfdConnectTest, UnsupportedBindAddressFamilyReturnsGuestError)
+    {
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->bind({.family = 1}));
+    }
+
     TEST_F(AfdConnectTest, SuperConnectSendsTheConnectDataAndReportsItsLength)
     {
         constexpr std::string_view request = "SOGEN-CONNECTEX";

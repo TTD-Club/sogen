@@ -14,9 +14,11 @@
 #include <gdb_stub.hpp>
 #include <linux_emulator.hpp>
 #include <linux_x64_gdb_stub_handler.hpp>
+#include <native_memory_artifact.hpp>
 #include <native_ttd_recorder.hpp>
 #include <network/address.hpp>
 #include <serialization.hpp>
+#include <utils/interupt_handler.hpp>
 
 #include <CLI/CLI.hpp>
 
@@ -44,6 +46,13 @@ namespace sogen
             bool ttd_no_reads{false};
             bool ttd_no_writes{false};
             bool ttd_no_execute{false};
+            std::filesystem::path memory_dump_directory{};
+            uint64_t memory_dump_max_bytes{32ULL << 20};
+            uint64_t memory_dump_process_max_bytes{256ULL << 20};
+            uint64_t memory_dump_total_max_bytes{512ULL << 20};
+            bool process_memory_dump{false};
+            uint32_t uid{1000};
+            uint32_t gid{1000};
         };
 
         uint64_t recorded_kinds(const cli_options& options)
@@ -75,21 +84,42 @@ namespace sogen
             return result;
         }
 
-        void run_recording(linux_emulator& emu, const cli_options& options)
+        std::vector<native_memory_region> memory_regions(const posix_memory_manager& memory)
+        {
+            std::vector<native_memory_region> regions{};
+            for (const auto& region : memory.get_mapped_region_infos())
+            {
+                regions.push_back({.address = region.start,
+                                   .size = region.length,
+                                   .protection = protection(region.permissions)});
+            }
+            return regions;
+        }
+        std::filesystem::path process_trace_path(const std::filesystem::path& root_trace, const uint32_t process_id)
+        {
+            auto name = root_trace.stem().string() + ".pid-" + std::to_string(process_id) + root_trace.extension().string();
+            return root_trace.parent_path() / name;
+        }
+
+
+        void run_recording(linux_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path)
         {
             ttd::native_recorder recorder(
-                emu.emu(), options.ttd_record,
+                emu.emu(), trace_path,
                 {.access_mask = recorded_kinds(options),
                  .manifest = {{"platform", "linux"},
                               {"architecture", "x86_64"},
                               {"syscall_abi", "linux-x86_64"},
-                              {"executable", options.executable.string()},
+                              {"executable", emu.process.executable_path},
                               {"emulation_root", options.emulation_root.string()},
                               {"memory_protection", "posix-rwx-bits"},
                               {"trace_scope", "process"},
                               {"process_id", std::to_string(emu.process.pid)},
                               {"parent_process_id", std::to_string(emu.process.ppid)},
-                              {"process_creation", "thread-clone-only"},
+                              {"process_trace_naming", "pid-sidecar-v1"},
+                              {"process_creation", "fork-pid-sidecars"},
+                              {"user_id", std::to_string(emu.process.uid)},
+                              {"group_id", std::to_string(emu.process.gid)},
                               {"replay", "history-only"}},
                  .save_state =
                      [&emu] {
@@ -113,26 +143,70 @@ namespace sogen
                                                         .stack_limit = thread->stack_base};
                      }});
 
+            std::optional<native_memory_artifact_writer> memory_artifacts{};
+            if (!options.memory_dump_directory.empty())
+            {
+                memory_artifacts.emplace(
+                    native_memory_artifact_options{
+                        .output_directory = options.memory_dump_directory,
+                        .platform = "linux",
+                        .process_id = emu.process.pid,
+                        .max_dump_bytes = options.memory_dump_max_bytes,
+                        .max_process_bytes = options.memory_dump_process_max_bytes,
+                        .max_total_bytes = options.memory_dump_total_max_bytes,
+                    },
+                    [&emu](const uint64_t address, void* data, const size_t size) {
+                        return emu.memory.try_read_memory(address, data, size);
+                    });
+            }
+            const auto capture_executable_region =
+                [&emu, &recorder, &memory_artifacts](const uint64_t address, const size_t size,
+                                                    const memory_permission permissions, const std::string& trigger) {
+                    if (!memory_artifacts || !is_executable(permissions))
+                    {
+                        return;
+                    }
+                    const auto end = address + size;
+                    for (const auto& region : emu.memory.get_mapped_region_infos())
+                    {
+                        if (region.start >= end || address >= region.start + region.length || !is_executable(region.permissions))
+                        {
+                            continue;
+                        }
+                        memory_artifacts->capture_region(
+                            {.address = region.start,
+                             .size = region.length,
+                             .protection = protection(region.permissions)},
+                            trigger, recorder.position(), address, size);
+                    }
+                };
+
             for (const auto& module : emu.mod_manager.get_modules() | std::views::values)
             {
                 recorder.add_module(module_info(module));
             }
             const auto module_callback = emu.on_module_load.add(
                 [&recorder](linux_mapped_module& module) { recorder.add_module(module_info(module)); });
+            const auto unload_callback =
+                emu.on_module_unload.add([&recorder](linux_mapped_module& module) { recorder.remove_module(module.image_base); });
             for (const auto& region : emu.memory.get_mapped_region_infos())
             {
                 recorder.add_initial_memory_region(
                     {.address = region.start, .size = region.length, .protection = protection(region.permissions)});
             }
             const auto allocate_callback = emu.memory.add_memory_allocate_callback(
-                [&recorder](const uint64_t address, const size_t size, const memory_permission permissions, bool) {
+                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
+                                                       const memory_permission permissions, bool) {
                     recorder.memory_changed(
                         {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    capture_executable_region(address, size, permissions, "executable_allocation");
                 });
             const auto protect_callback = emu.memory.add_memory_protect_callback(
-                [&recorder](const uint64_t address, const size_t size, const memory_permission permissions) {
+                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
+                                                       const memory_permission permissions) {
                     recorder.memory_changed(
                         {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+                    capture_executable_region(address, size, permissions, "executable_protection");
                 });
             const auto release_callback = emu.memory.add_memory_release_callback(
                 [&recorder](const uint64_t address, const size_t size) {
@@ -150,6 +224,10 @@ namespace sogen
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
             };
+            emu.on_fork = [&options](linux_emulator& child) {
+                run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid));
+            };
+
 
             if (!options.ttd_checkpoint_interval)
             {
@@ -163,7 +241,7 @@ namespace sogen
                     const auto before = emu.get_executed_instructions();
                     const auto budget = std::min(options.ttd_checkpoint_interval, end - before);
                     emu.start(static_cast<size_t>(budget));
-                    if (emu.process.exit_status || emu.get_executed_instructions() - before < budget)
+                    if (emu.process.exit_status || emu.stop_requested())
                     {
                         break;
                     }
@@ -174,15 +252,23 @@ namespace sogen
                 }
             }
 
+            if (memory_artifacts && options.process_memory_dump)
+            {
+                const auto regions = memory_regions(emu.memory);
+                memory_artifacts->capture_process(regions, "analysis_end", recorder.position());
+            }
+
             emu.on_syscall = {};
             emu.on_syscall_return = {};
+            emu.on_fork = {};
             emu.on_module_load.remove(module_callback);
+            emu.on_module_unload.remove(unload_callback);
             emu.memory.remove_memory_callback(allocate_callback);
             emu.memory.remove_memory_callback(protect_callback);
             emu.memory.remove_memory_callback(release_callback);
             recorder.finish();
             std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
-                        recorder.event_count(), options.ttd_record.string().c_str());
+                        recorder.event_count(), trace_path.string().c_str());
             std::printf("Process %u exit status: %d\n", emu.process.pid, emu.process.exit_status.value_or(-1));
         }
     }
@@ -195,7 +281,11 @@ namespace sogen
 
         cli_options opts{};
         opts.envp = {"PATH=/usr/bin:/bin", "HOME=/root", "TERM=xterm"};
+        std::vector<std::pair<std::string, std::string>> environment{};
         app.add_option("--root", opts.emulation_root, "Set emulation root directory");
+        app.add_option("--uid", opts.uid, "Set the emulated real and effective user ID");
+        app.add_option("--gid", opts.gid, "Set the emulated real and effective group ID");
+        app.add_option("--env", environment, "Set an environment variable")->type_name("NAME VALUE")->allow_extra_args(false);
         app.add_flag("--verbose", opts.verbose, "Enable verbose logging");
         app.add_flag("-d,--gdb", opts.use_gdb, "Wait for GDB connection on 127.0.0.1:28960");
         app.add_flag("--break-start", opts.pause_before_start, "Pause before executing the first instruction");
@@ -205,8 +295,21 @@ namespace sogen
         app.add_flag("--ttd-no-read-trace", opts.ttd_no_reads, "Do not record memory reads");
         app.add_flag("--ttd-no-write-trace", opts.ttd_no_writes, "Do not record memory writes");
         app.add_flag("--ttd-no-execute-trace", opts.ttd_no_execute, "Do not record instruction execution");
+        app.add_option("--memory-dump-dir", opts.memory_dump_directory, "Write live memory-capture artifacts to this directory");
+        app.add_option("--memory-dump-max-bytes", opts.memory_dump_max_bytes, "Maximum bytes in one allocation capture");
+        app.add_option("--memory-dump-process-max-bytes", opts.memory_dump_process_max_bytes,
+                       "Maximum bytes in one process-memory capture");
+        app.add_option("--memory-dump-total-max-bytes", opts.memory_dump_total_max_bytes,
+                       "Maximum memory-capture bytes for one process");
+        app.add_flag("--process-memory-dump", opts.process_memory_dump, "Capture mapped process memory at analysis end");
 
         CLI11_PARSE(app, argc, argv);
+        for (const auto& [name, value] : environment)
+        {
+            const auto prefix = name + "=";
+            std::erase_if(opts.envp, [&prefix](const std::string& entry) { return entry.starts_with(prefix); });
+            opts.envp.push_back(prefix + value);
+        }
         const auto application = app.remaining();
         if (application.empty())
         {
@@ -234,8 +337,13 @@ namespace sogen
 
         try
         {
-            auto emu = create_x86_64_emulator();
-            linux_emulator linux_emu(std::move(emu), opts.emulation_root, opts.executable, opts.argv, opts.envp);
+            auto create_backend = [] { return create_x86_64_emulator_from_environment(); };
+            linux_emulator linux_emu(create_backend, opts.emulation_root);
+            linux_emu.process.uid = opts.uid;
+            linux_emu.process.euid = opts.uid;
+            linux_emu.process.gid = opts.gid;
+            linux_emu.process.egid = opts.gid;
+            linux_emu.load_application(opts.executable, opts.argv, opts.envp);
             if (!opts.verbose)
             {
                 linux_emu.log.disable_output(true);
@@ -247,6 +355,10 @@ namespace sogen
             linux_debugger::event_context ec{.linux_emu = linux_emu};
             linux_emu.on_periodic_event = [&ec] { linux_debugger::handle_events(ec); };
 #endif
+#if !defined(OS_EMSCRIPTEN)
+            utils::interupt_handler interrupt_guard{[&] { linux_emu.stop(); }};
+#endif
+
 
             if (opts.use_gdb)
             {
@@ -257,7 +369,17 @@ namespace sogen
             }
             else if (!opts.ttd_record.empty())
             {
-                run_recording(linux_emu, opts);
+                try
+                {
+                    run_recording(linux_emu, opts, opts.ttd_record);
+                }
+                catch (...)
+                {
+                    std::fprintf(stderr, "Emulation stopped at RIP 0x%" PRIx64 " on TID %u (%s)\n",
+                                 linux_emu.emu().reg<uint64_t>(x86_register::rip),
+                                 linux_emu.current_thread_id().value_or(0), linux_emu.last_stop_detail().c_str());
+                    throw;
+                }
             }
             else
             {
@@ -275,10 +397,17 @@ namespace sogen
             exit_status = linux_emu.process.exit_status;
 #endif
             const auto final_exit_status = linux_emu.process.exit_status.value_or(-1);
+            const auto stopped_without_exit = linux_emu.stop_requested() && !linux_emu.process.exit_status;
             std::printf("\n--- Emulation finished ---\n");
             std::printf("Exit status: %d\n", final_exit_status);
             std::printf("Instructions executed: %" PRIu64 "\n", linux_emu.get_executed_instructions());
-            return final_exit_status;
+            if (stopped_without_exit)
+            {
+                std::fprintf(stderr, "Emulation stopped before process exit at RIP 0x%" PRIx64 " on TID %u (reason=%u, %s)\n",
+                             linux_emu.emu().reg<uint64_t>(x86_register::rip), linux_emu.current_thread_id().value_or(0),
+                             static_cast<unsigned>(linux_emu.last_stop_reason()), linux_emu.last_stop_detail().c_str());
+            }
+            return opts.ttd_record.empty() ? final_exit_status : (stopped_without_exit ? 1 : 0);
         }
         catch (const std::exception& e)
         {
