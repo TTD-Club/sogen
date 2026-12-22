@@ -498,6 +498,10 @@ namespace sogen::ttd
                        "Guest instructions per virtual second")->capture_default_str();
         app.add_option("--ttd-max-virtual-seconds", options.max_virtual_seconds,
                        "Stop recording at this virtual time");
+        app.add_option("--ttd-virtual-deadline-ticks", options.virtual_deadline_ticks,
+                       "Internal local virtual-clock deadline inherited by a managed child");
+        app.add_option("--ttd-virtual-clock-origin-ticks", options.virtual_clock_origin_ticks,
+                       "Internal process-tree virtual-clock origin inherited by a managed child");
         app.add_option("--ttd-dump-image", options.dump_image, "Dump mapped executable image at replay position");
         app.add_option("--ttd-dump-address", options.dump_address, "Guest base address for a replay memory dump");
         app.add_option("--ttd-dump-size", options.dump_size, "Guest byte length for a replay memory dump");
@@ -569,9 +573,10 @@ namespace sogen::ttd
         {
             throw std::runtime_error("TTD instruction limit requires --ttd-record");
         }
-        if (!options.records() && options.max_virtual_seconds)
+        if (!options.records() &&
+            (options.max_virtual_seconds || options.virtual_deadline_ticks.has_value() || options.virtual_clock_origin_ticks))
         {
-            throw std::runtime_error("TTD virtual-time limit requires --ttd-record");
+            throw std::runtime_error("TTD virtual-time limits require --ttd-record");
         }
         if (options.virtual_clock_rate == 0 || options.virtual_clock_rate > 1'000'000'000)
         {
@@ -695,10 +700,17 @@ namespace sogen::ttd
 
     void record(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted)
     {
-        const auto virtual_deadline_ticks =
-            options.max_virtual_seconds && options.virtual_clock_rate > UINT64_MAX / options.max_virtual_seconds
-                ? throw std::runtime_error("TTD virtual-time limit overflows the clock")
-                : options.max_virtual_seconds * options.virtual_clock_rate;
+        auto virtual_deadline_ticks = options.virtual_deadline_ticks;
+        if (!virtual_deadline_ticks.has_value() && options.max_virtual_seconds)
+        {
+            virtual_deadline_ticks = options.virtual_clock_rate > UINT64_MAX / options.max_virtual_seconds
+                                         ? throw std::runtime_error("TTD virtual-time limit overflows the clock")
+                                         : options.max_virtual_seconds * options.virtual_clock_rate;
+        }
+        const auto local_start_ticks = win_emu.virtual_time_ticks();
+        const auto global_start_ticks =
+            options.virtual_clock_origin_ticks +
+            std::min(local_start_ticks, UINT64_MAX - options.virtual_clock_origin_ticks);
         ttd::record(win_emu,
                     {
                         .path = options.record,
@@ -706,6 +718,7 @@ namespace sogen::ttd
                         .checkpoint_interval = options.no_checkpoints ? 0 : options.checkpoint_interval,
                         .max_instructions = options.max_instructions,
                         .virtual_deadline_ticks = virtual_deadline_ticks,
+                        .virtual_clock_origin_ticks = options.virtual_clock_origin_ticks,
                         .manifest = {{"tool", "analyzer"},
                                      {"platform", "windows"},
                                      {"architecture", "x86_64"},
@@ -718,7 +731,7 @@ namespace sogen::ttd
                                      {"clock", "instruction-virtual-v1"},
                                      {"virtual_clock_rate", std::to_string(options.virtual_clock_rate)},
                                      {"virtual_clock_limit_seconds", std::to_string(options.max_virtual_seconds)},
-                                     {"virtual_clock_start_ticks", std::to_string(win_emu.virtual_time_ticks())}},
+                                     {"virtual_clock_start_ticks", std::to_string(global_start_ticks)}},
                     },
                     interrupted);
         win_emu.log.log("TTD recorded %llu instructions\n", static_cast<unsigned long long>(win_emu.get_executed_instructions()));

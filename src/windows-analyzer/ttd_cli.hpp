@@ -29,6 +29,8 @@ namespace sogen::ttd
         uint64_t max_instructions{};
         uint64_t virtual_clock_rate{100'000'000};
         uint64_t max_virtual_seconds{};
+        std::optional<uint64_t> virtual_deadline_ticks{};
+        uint64_t virtual_clock_origin_ticks{};
         std::string network{"offline"};
         std::filesystem::path dump_image{};
         std::optional<uint64_t> dump_address{};

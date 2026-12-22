@@ -377,7 +377,9 @@ namespace sogen
         }
 
         std::vector<std::string> create_analyzer_arguments(const analysis_options& options, const uint16_t port, const std::string& token,
-                                                           const uint64_t child_id)
+                                                           const uint64_t child_id,
+                                                           const std::optional<uint64_t> virtual_deadline_ticks,
+                                                           const uint64_t virtual_clock_origin_ticks)
         {
             auto arguments = create_sandbox_arguments(options, port, token);
             if (options.dns_proxy)
@@ -437,6 +439,16 @@ namespace sogen
                 {
                     arguments.insert(arguments.end(),
                                      {"--ttd-max-virtual-seconds", std::to_string(options.ttd.max_virtual_seconds)});
+                }
+                if (virtual_deadline_ticks.has_value())
+                {
+                    arguments.insert(arguments.end(),
+                                     {"--ttd-virtual-deadline-ticks", std::to_string(*virtual_deadline_ticks)});
+                }
+                if (virtual_clock_origin_ticks)
+                {
+                    arguments.insert(arguments.end(),
+                                     {"--ttd-virtual-clock-origin-ticks", std::to_string(virtual_clock_origin_ticks)});
                 }
                 add_flag("--ttd-no-read-trace", options.ttd.no_read_trace);
                 add_flag("--ttd-no-write-trace", options.ttd.no_write_trace);
@@ -952,11 +964,14 @@ namespace sogen
             exit_status = win_emu.process.exit_status;
             if (!exit_status.has_value())
             {
-                const auto virtual_limit = options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate;
+                const auto virtual_limit = options.ttd.virtual_deadline_ticks.value_or(
+                    options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate);
+                const auto has_virtual_limit =
+                    options.ttd.virtual_deadline_ticks.has_value() || options.ttd.max_virtual_seconds;
                 if (options.ttd.records() &&
                     ((options.ttd.max_instructions &&
                       win_emu.get_executed_instructions() >= options.ttd.max_instructions) ||
-                     (virtual_limit && win_emu.virtual_time_ticks() >= virtual_limit)))
+                     (has_virtual_limit && win_emu.virtual_time_ticks() >= virtual_limit)))
                 {
                     do_post_emulation_work(c);
                     c.emit_summary<run_finished_event>([&](auto& event) {
@@ -1286,6 +1301,7 @@ namespace sogen
 
 #ifndef OS_EMSCRIPTEN
             std::atomic<uint64_t> child_counter{};
+            windows_emulator* running_emulator{};
 #endif
             std::unique_ptr<process_manager> manager{};
 
@@ -1299,8 +1315,30 @@ namespace sogen
             manager = std::make_unique<subprocess_process_manager>(
                 get_managed_process_executable(sandboxed_children),
                 [&, sandboxed_children](const auto port, const auto& token) {
-                    return sandboxed_children ? create_sandbox_arguments(options, port, token)
-                                              : create_analyzer_arguments(options, port, token, ++child_counter);
+                    if (sandboxed_children)
+                    {
+                        return create_sandbox_arguments(options, port, token);
+                    }
+                    std::optional<uint64_t> child_deadline_ticks{};
+                    auto child_origin_ticks = options.ttd.virtual_clock_origin_ticks;
+                    if (running_emulator && options.ttd.records())
+                    {
+                        auto local_deadline_ticks = options.ttd.virtual_deadline_ticks;
+                        if (!local_deadline_ticks.has_value() && options.ttd.max_virtual_seconds)
+                        {
+                            local_deadline_ticks = options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate;
+                        }
+                        if (local_deadline_ticks.has_value())
+                        {
+                            const auto current_ticks = running_emulator->virtual_time_ticks();
+                            child_deadline_ticks =
+                                current_ticks >= *local_deadline_ticks ? 0 : *local_deadline_ticks - current_ticks;
+                            child_origin_ticks +=
+                                std::min(current_ticks, UINT64_MAX - child_origin_ticks);
+                        }
+                    }
+                    return create_analyzer_arguments(options, port, token, ++child_counter, child_deadline_ticks,
+                                                     child_origin_ticks);
                 },
                 create_subprocess_launcher(),
                 options.managed_process ? options.managed_process->request().session : process_session_endpoint{});
@@ -1349,6 +1387,7 @@ namespace sogen
                     .ui = std::move(ui),
                     .processes = manager.get(),
                 });
+            running_emulator = win_emu.get();
             const auto network_reporter = options.network_report_path.empty()
                                               ? std::shared_ptr<network::native_network_reporter>{}
                                               : std::make_shared<network::native_network_reporter>(options.network_report_path);
