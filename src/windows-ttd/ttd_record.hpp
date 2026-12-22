@@ -242,6 +242,9 @@ namespace sogen::ttd
         std::vector<uint64_t> checkpoint_memory_offsets_{};
         // Exact event and memory-map progress captured in each checkpoint state.
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
+        external_states external_states_{};
+        size_t external_state_size_{};
+        void record_external_state();
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
@@ -400,6 +403,8 @@ namespace sogen::ttd
         uint64_t layout_epoch_{};
         std::span<const mapping_change> pending_mapping_changes_{};
         std::span<const memory_region> pending_memory_regions_{};
+        std::span<const external_state_entry> pending_external_states_{};
+        bool apply_external_states(uint64_t step, uint64_t through_event);
         bool apply_memory_regions(uint64_t step, uint64_t through_event);
         bool apply_memory_region(const memory_region& region);
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);

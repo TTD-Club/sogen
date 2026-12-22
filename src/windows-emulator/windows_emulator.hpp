@@ -321,6 +321,7 @@ namespace sogen
         std::vector<system_process> system_process_inventory_{};
 
         void initialize_process_manager();
+        std::function<void()> external_state_change_callback_{};
 
         // Host threads owned by the process, such as audio streams, signal the guest through these, so they have to
         // outlive it.
@@ -702,6 +703,21 @@ namespace sogen
         {
             this->setup_completed_ = true;
             this->initialize_process_manager();
+
+        }
+        // Process-manager/debugger requests can mutate registers and kernel objects outside guest execution. A recorder
+        // installs this callback to preserve those inputs for standalone replay.
+        void set_external_state_change_callback(std::function<void()> callback)
+        {
+            this->external_state_change_callback_ = std::move(callback);
+        }
+
+        void note_external_state_change()
+        {
+            if (this->external_state_change_callback_)
+            {
+                this->external_state_change_callback_();
+            }
         }
 
         void wake_idle_vcpu();

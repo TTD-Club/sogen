@@ -234,6 +234,12 @@ namespace sogen::ttd
             return native_replay_inputs_;
         }
 
+        // Complete non-memory states after process-manager mutations. Empty for native and legacy Windows traces.
+        const external_states& recorded_external_states() const
+        {
+            return external_states_;
+        }
+
         const native_network_records& native_network_events() const
         {
             return native_network_events_;
@@ -542,6 +548,7 @@ namespace sogen::ttd
         // The network inputs section, decoded; null for traces without it.
         std::shared_ptr<const network_inputs> network_inputs_{};
         native_replay_inputs native_replay_inputs_{};
+        external_states external_states_{};
         native_network_records native_network_events_{};
 
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.

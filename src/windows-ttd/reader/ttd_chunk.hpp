@@ -334,6 +334,11 @@ namespace sogen::ttd
     std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs);
     native_replay_inputs decode_native_replay_inputs(std::span<const std::byte> compressed);
 
+    // The external_states section: zstd over an entry count, monotonic step and event-number deltas, and each opaque
+    // non-memory emulator state.
+    std::vector<std::byte> encode_external_states(const external_states& states);
+    external_states decode_external_states(std::span<const std::byte> compressed);
+
     // The native network events section: zstd over an event count and monotonic step deltas, followed by process/socket
     // identity, text fields, byte/error/outcome fields and complete guest-visible payload bytes.
     std::vector<std::byte> encode_native_network_records(const native_network_records& records);

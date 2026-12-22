@@ -143,6 +143,9 @@ namespace sogen::ttd
         // Per checkpoint, the exact event and memory-map boundaries captured in its state (see checkpoint_state_boundary);
         // size = entry count. Traces without this section use the legacy position-only approximation.
         checkpoint_state_boundaries = 26,
+        // Complete non-memory emulator state after process-manager mutations that a standalone replay cannot repeat;
+        // encoded as described at encode_external_states.
+        external_states = 27,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -233,6 +236,20 @@ namespace sogen::ttd
     struct native_replay_inputs
     {
         std::vector<native_replay_input> inputs{};
+    };
+
+    // A process manager or debugger changed non-memory emulator state between guest instructions. Memory writes and
+    // mappings remain in their ordinary event streams; `state` preserves registers, dispatcher and process objects.
+    struct external_state_entry
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        std::vector<std::byte> state{};
+    };
+
+    struct external_states
+    {
+        std::vector<external_state_entry> entries{};
     };
 
     struct native_network_record
