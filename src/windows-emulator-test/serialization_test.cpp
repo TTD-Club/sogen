@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include "page_memory.hpp"
+
 #include <snapshot.hpp>
 #include <utils/io.hpp>
 
@@ -102,6 +104,35 @@ namespace sogen::test
         restored.serialize(second);
 
         EXPECT_EQ(first.get_buffer(), second.get_buffer());
+    }
+
+    TEST(SerializationTest, MemoryLayoutAndContentsUseSameRegionBoundaries)
+    {
+        page_memory source_memory{};
+        memory_manager source{source_memory};
+        constexpr uint64_t base = 0x100000;
+        constexpr uint64_t half = 0x10000;
+        ASSERT_TRUE(source.allocate_memory(base, half * 2, memory_permission::read_write));
+        ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read));
+
+        std::array<std::byte, 16> marker{};
+        marker.fill(std::byte{0x5a});
+        source.write_memory(base + half, marker.data(), marker.size());
+
+        source_memory.before_read = [&] { ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read_write)); };
+        utils::buffer_serializer serialized{};
+        source.serialize_memory_state(serialized, false);
+
+        page_memory restored_memory{};
+        memory_manager restored{restored_memory};
+        utils::buffer_deserializer input{serialized.get_buffer()};
+        EXPECT_NO_THROW(restored.deserialize_memory_state(input, false));
+        EXPECT_EQ(input.get_remaining_size(), 0u);
+
+        std::array<std::byte, marker.size()> observed{};
+        restored.read_memory(base + half, observed.data(), observed.size());
+        EXPECT_EQ(observed, marker);
+        EXPECT_EQ(restored.get_committed_regions(base).size(), 2u);
     }
 
     TEST(SerializationTest, EmulationIsReproducible)
