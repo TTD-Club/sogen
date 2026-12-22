@@ -1249,6 +1249,12 @@ namespace sogen::ttd
         network_events_.events.push_back(std::move(event));
     }
 
+    void recorder::set_manifest(std::string key, std::string value)
+    {
+        std::erase_if(manifest_, [&](const auto& entry) { return entry.first == key; });
+        manifest_.emplace_back(std::move(key), std::move(value));
+    }
+
     void recorder::finish()
     {
         if (finished_)

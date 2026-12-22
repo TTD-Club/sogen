@@ -432,6 +432,12 @@ namespace sogen
                 {
                     arguments.insert(arguments.end(), {"--ttd-max-instructions", std::to_string(options.ttd.max_instructions)});
                 }
+                arguments.insert(arguments.end(), {"--virtual-clock-rate", std::to_string(options.ttd.virtual_clock_rate)});
+                if (options.ttd.max_virtual_seconds)
+                {
+                    arguments.insert(arguments.end(),
+                                     {"--ttd-max-virtual-seconds", std::to_string(options.ttd.max_virtual_seconds)});
+                }
                 add_flag("--ttd-no-read-trace", options.ttd.no_read_trace);
                 add_flag("--ttd-no-write-trace", options.ttd.no_write_trace);
                 add_flag("--ttd-no-execute-trace", options.ttd.no_execute_trace);
@@ -946,8 +952,11 @@ namespace sogen
             exit_status = win_emu.process.exit_status;
             if (!exit_status.has_value())
             {
-                if (options.ttd.records() && options.ttd.max_instructions &&
-                    win_emu.get_executed_instructions() >= options.ttd.max_instructions)
+                const auto virtual_limit = options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate;
+                if (options.ttd.records() &&
+                    ((options.ttd.max_instructions &&
+                      win_emu.get_executed_instructions() >= options.ttd.max_instructions) ||
+                     (virtual_limit && win_emu.virtual_time_ticks() >= virtual_limit)))
                 {
                     do_post_emulation_work(c);
                     c.emit_summary<run_finished_event>([&](auto& event) {
@@ -1091,6 +1100,7 @@ namespace sogen
             return {
                 .use_relative_time = options.reproducible,
                 .relative_time_start = options.start_time,
+                .relative_time_frequency = options.ttd.virtual_clock_rate,
                 .use_instruction_precision = uses_instruction_precision(options, machine),
                 .keep_kernel_lock_between_instructions = keeps_kernel_lock && !options.use_gdb,
                 .intercept_rdtsc = options.native_timing ? std::optional{false} : std::nullopt,
@@ -1907,6 +1917,7 @@ namespace sogen
                                                .instruction_precision = options.instruction_precision.value_or(true),
                                                .backend_name = backend_name,
                                            });
+                ttd::apply_recorded_clock_contract(options.ttd);
                 if (options.ttd.records() || options.ttd.replays())
                 {
                     options.backend = backend_type::unicorn;

@@ -28,10 +28,8 @@ namespace sogen
 
     constexpr auto MAX_INSTRUCTIONS_PER_TIME_SLICE = 0x20000;
 
-    // The relative clock ticks once per instruction (and per idle tick). At a rate near what the emulator runs, the guest's
-    // timeouts last about as long as they do in real time: work another thread does meanwhile doesn't use them up.
-    constexpr uint64_t RELATIVE_TICKS_PER_SECOND = 100'000'000;
-    using relative_tick = std::chrono::duration<int64_t, std::ratio<1, RELATIVE_TICKS_PER_SECOND>>;
+    // The relative clock ticks once per instruction (and per idle tick). Its configured rate defines guest time.
+    constexpr uint64_t MAX_RELATIVE_TICKS_PER_SECOND = 1'000'000'000;
     constexpr auto MAX_BASIC_BLOCKS_PER_TIME_SLICE = 0x8000;
 
     namespace
@@ -800,8 +798,9 @@ namespace sogen
             const uint64_t* idle_ticks_{};
             const system_time_point* system_start_{};
 
-            instruction_tick_clock(const uint64_t& instructions, const uint64_t& idle_ticks, const system_time_point& system_start)
-                : tick_clock(RELATIVE_TICKS_PER_SECOND),
+            instruction_tick_clock(const uint64_t frequency, const uint64_t& instructions, const uint64_t& idle_ticks,
+                                   const system_time_point& system_start)
+                : tick_clock(frequency),
                   instructions_(&instructions),
                   idle_ticks_(&idle_ticks),
                   system_start_(&system_start)
@@ -819,7 +818,8 @@ namespace sogen
             }
         };
 
-        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t& instructions, const uint64_t& idle_ticks,
+        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency,
+                                                const uint64_t& instructions, const uint64_t& idle_ticks,
                                                 const utils::clock::system_time_point& relative_time_start, const bool use_relative_time)
         {
             if (interfaces.clock)
@@ -829,10 +829,22 @@ namespace sogen
 
             if (use_relative_time)
             {
-                return std::make_unique<instruction_tick_clock>(instructions, idle_ticks, relative_time_start);
+                return std::make_unique<instruction_tick_clock>(frequency, instructions, idle_ticks, relative_time_start);
             }
 
             return std::make_unique<utils::clock>();
+        }
+
+        uint64_t duration_ticks(const std::chrono::steady_clock::duration duration, const uint64_t frequency)
+        {
+            if (duration <= std::chrono::steady_clock::duration::zero())
+            {
+                return 0;
+            }
+            const auto nanoseconds = static_cast<uint64_t>(std::chrono::ceil<std::chrono::nanoseconds>(duration).count());
+            const auto whole = nanoseconds / 1'000'000'000;
+            const auto fraction = nanoseconds % 1'000'000'000;
+            return whole * frequency + (fraction * frequency + 999'999'999) / 1'000'000'000;
         }
 
         std::unique_ptr<network::dns_lookup> get_dns_lookup(emulator_interfaces& interfaces, const network::network_mode mode)
@@ -964,10 +976,12 @@ namespace sogen
     windows_emulator::windows_emulator(std::unique_ptr<guest_machine> emu, const emulator_settings& settings, emulator_callbacks callbacks,
                                        emulator_interfaces interfaces)
         : relative_time_start_(settings.relative_time_start),
+          relative_time_frequency_(settings.relative_time_frequency),
           emu_(std::move(emu)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
-          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->executed_instructions_, this->idle_ticks_,
+          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->relative_time_frequency_,
+                                                             this->executed_instructions_, this->idle_ticks_,
                                                              this->relative_time_start_, settings.use_relative_time))),
           network_mode_(settings.network),
           dns_lookup_(get_dns_lookup(interfaces, settings.network)),
@@ -1020,6 +1034,11 @@ namespace sogen
         if (this->vcpu_count_ == 0)
         {
             throw std::invalid_argument("At least one vCPU is required");
+        }
+        if (this->use_relative_time_ &&
+            (this->relative_time_frequency_ == 0 || this->relative_time_frequency_ > MAX_RELATIVE_TICKS_PER_SECOND))
+        {
+            throw std::invalid_argument("Relative clock frequency must be between 1 and 1000000000 ticks per second");
         }
 
         this->set_fake_environment(this->fake_env);
@@ -1304,7 +1323,7 @@ namespace sogen
 
             // Under relative time, idling skips to the next deadline (at most about two minutes ahead), so that waits and
             // timers wake in the order of their due times.
-            constexpr auto max_idle_advance = static_cast<uint64_t>(std::chrono::ceil<relative_tick>(std::chrono::seconds(131)).count());
+            const auto max_idle_advance = duration_ticks(std::chrono::seconds(131), this->relative_time_frequency_);
             uint64_t idle_advance = max_idle_advance;
             if (this->use_relative_time_)
             {
@@ -1312,9 +1331,16 @@ namespace sogen
                 if (const auto deadline = next_deadline(this->process, now))
                 {
                     // One tick past it: timed-out waits compare strictly.
-                    const auto until = std::chrono::ceil<relative_tick>(*deadline - now).count();
-                    idle_advance = std::clamp<uint64_t>(static_cast<uint64_t>(until) + 1, 1, max_idle_advance);
+                    const auto until = duration_ticks(*deadline - now, this->relative_time_frequency_);
+                    idle_advance = std::clamp<uint64_t>(until + 1, 1, max_idle_advance);
                 }
+            }
+            if (this->virtual_time_limit_ticks_)
+            {
+                const auto elapsed = this->virtual_time_ticks();
+                idle_advance = elapsed >= this->virtual_time_limit_ticks_
+                                   ? 0
+                                   : std::min(idle_advance, this->virtual_time_limit_ticks_ - elapsed);
             }
 
             ++this->idle_vcpus_;
@@ -1333,6 +1359,10 @@ namespace sogen
             if (this->use_relative_time_)
             {
                 this->idle_ticks_ += idle_advance;
+                if (this->virtual_time_limit_ticks_ && this->virtual_time_ticks() >= this->virtual_time_limit_ticks_)
+                {
+                    this->should_stop = true;
+                }
             }
             else
             {

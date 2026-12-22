@@ -23,7 +23,8 @@ namespace sogen
     namespace
     {
         constexpr std::string_view MACOS_TTD_CHECKPOINT_VERSION = "macos-ttd-checkpoint-v1";
-        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION = "macos-ttd-replay-state-v1";
+        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION = "macos-ttd-replay-state-v2";
+        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION_V1 = "macos-ttd-replay-state-v1";
         // MACH_VM_MAX_ADDRESS for x86-64; the commpage starts right above it.
         constexpr memory_layout MACOS_MEMORY_LAYOUT{
             .allocation_granularity = 0x1000,
@@ -487,6 +488,7 @@ namespace sogen
     // descriptions, signal dispositions and working directory, and starts with a fresh Mach IPC space.
     macos_emulator::macos_emulator(forked_tag, macos_emulator& parent)
         : system_(parent.system_),
+          clock_(parent.clock_),
           emu_(this->system_->create_backend()),
           memory(*this->emu_, MACOS_MEMORY_LAYOUT),
           file_system(parent.file_system),
@@ -663,6 +665,9 @@ namespace sogen
         buffer.write(std::string{MACOS_TTD_REPLAY_STATE_VERSION});
         buffer.write(this->emu().save_registers());
         buffer.write(this->executed_instructions_);
+        buffer.write(this->clock().frequency());
+        buffer.write(this->clock().ticks());
+        buffer.write(this->clock().limit_ticks());
         this->workqueue_.serialize(buffer);
         this->fds.serialize(buffer);
         this->file_ids.serialize(buffer);
@@ -700,12 +705,20 @@ namespace sogen
     void macos_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
     {
         const auto version = buffer.read<std::string>();
-        if (version != MACOS_TTD_REPLAY_STATE_VERSION)
+        const auto has_virtual_clock = version == MACOS_TTD_REPLAY_STATE_VERSION;
+        if (!has_virtual_clock && version != MACOS_TTD_REPLAY_STATE_VERSION_V1)
         {
             throw std::runtime_error("Unsupported macOS TTD replay state version: " + version);
         }
         this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
         buffer.read(this->executed_instructions_);
+        if (has_virtual_clock)
+        {
+            const auto frequency = buffer.read<uint64_t>();
+            const auto ticks = buffer.read<uint64_t>();
+            const auto limit_ticks = buffer.read<uint64_t>();
+            this->clock().restore(frequency, ticks, limit_ticks);
+        }
         this->workqueue_.deserialize(buffer);
         this->fds.deserialize(buffer, false);
         this->file_ids.deserialize(buffer);
@@ -853,8 +866,10 @@ namespace sogen
         this->emu().hook_instruction(x86_hookable_instructions::syscall,
                                      [this](cpu_interface&, uint64_t) { return this->dispatcher.dispatch(*this); });
 
-        this->emu().hook_memory_execution(
-            [this](cpu_interface&, uint64_t) { ++this->executed_instructions_; });
+        this->emu().hook_memory_execution([this](cpu_interface&, uint64_t) {
+            ++this->executed_instructions_;
+            this->clock().count_instruction();
+        });
 
         this->emu().hook_memory_violation(
             [this](cpu_interface&, const uint64_t address, const size_t size, memory_operation, const memory_violation_type type) {

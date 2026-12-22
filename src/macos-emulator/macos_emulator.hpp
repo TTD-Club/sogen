@@ -7,6 +7,7 @@
 #include <posix_fd_table.hpp>
 #include <posix_file_system.hpp>
 #include <posix_memory_manager.hpp>
+#include <posix_emulation_clock.hpp>
 #include <utils/function.hpp>
 #include <posix_network.hpp>
 
@@ -94,6 +95,7 @@ namespace sogen
         };
 
         std::shared_ptr<macos_system> system_{};
+        std::shared_ptr<posix_emulation_clock> clock_{std::make_shared<posix_emulation_clock>()};
         std::unique_ptr<x86_64_emulator> emu_{};
         uint64_t executed_instructions_{};
         macos_workqueue_state workqueue_{};
@@ -189,6 +191,20 @@ namespace sogen
         uint64_t get_executed_instructions() const
         {
             return this->executed_instructions_;
+        }
+        void configure_virtual_clock(const uint64_t ticks_per_second, const uint64_t limit_seconds)
+        {
+            this->clock_->configure(ticks_per_second, limit_seconds);
+        }
+
+        posix_emulation_clock& clock()
+        {
+            return *this->clock_;
+        }
+
+        const posix_emulation_clock& clock() const
+        {
+            return *this->clock_;
         }
         bool stop_requested() const
         {

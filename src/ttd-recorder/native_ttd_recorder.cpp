@@ -752,6 +752,12 @@ namespace sogen::ttd
         return offset;
     }
 
+    void native_recorder::set_manifest(std::string key, std::string value)
+    {
+        std::erase_if(settings_.manifest, [&](const auto& entry) { return entry.first == key; });
+        settings_.manifest.emplace_back(std::move(key), std::move(value));
+    }
+
     void native_recorder::finish()
     {
         if (finished_)

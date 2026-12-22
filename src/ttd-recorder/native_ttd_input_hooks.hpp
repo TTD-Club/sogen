@@ -30,6 +30,7 @@ namespace sogen::ttd
 
     // RDTSC/RDTSCP are host inputs on hardware-backed engines. Native deterministic recording must intercept both;
     // engines without both hooks fail closed instead of silently producing a non-replayable trace.
+    void write_timestamp_counter(x86_64_emulator& cpu, bool rdtscp, uint64_t value);
     void write_host_timestamp_counter(x86_64_emulator& cpu, bool rdtscp);
     scoped_hook hook_timestamp_inputs(x86_64_emulator& cpu, timestamp_input_callback callback);
 }

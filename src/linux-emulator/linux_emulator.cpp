@@ -11,7 +11,8 @@ namespace sogen
     {
         constexpr std::string_view LINUX_EMULATOR_STATE_VERSION = "linux-emulator-state-v5";
         constexpr std::string_view LINUX_TTD_CHECKPOINT_VERSION = "linux-ttd-checkpoint-v1";
-        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION = "linux-ttd-replay-state-v1";
+        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION = "linux-ttd-replay-state-v2";
+        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION_V1 = "linux-ttd-replay-state-v1";
 
         // GDT constants — same as Windows emulator
         constexpr uint64_t GDT_ADDR = 0x35000;
@@ -113,11 +114,6 @@ namespace sogen
             return std::nullopt;
         }
 
-        uint64_t current_time_ns()
-        {
-            const auto now = std::chrono::system_clock::now().time_since_epoch();
-            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        }
 
         constexpr uint8_t X86_INT3_OPCODE = 0xCC;
 
@@ -251,6 +247,7 @@ namespace sogen
 
     linux_emulator::linux_emulator(forked_tag, linux_emulator& parent)
         : system_(parent.system_),
+          clock_(parent.clock_),
           emu_(this->system_->create_backend()),
           emulation_root(parent.emulation_root),
           file_sys(parent.file_sys),
@@ -502,7 +499,7 @@ namespace sogen
         }
 
         const auto old_tid = this->process.active_thread ? this->process.active_thread->tid : 0;
-        const auto now = current_time_ns();
+        const auto now = this->clock().realtime_nanoseconds();
         auto start = this->process.threads.upper_bound(old_tid);
         for (size_t checked = 0; checked < this->process.threads.size(); ++checked)
         {
@@ -614,6 +611,9 @@ namespace sogen
         buffer.write(std::string{LINUX_TTD_REPLAY_STATE_VERSION});
         buffer.write(this->emu().save_registers());
         buffer.write(this->executed_instructions_);
+        buffer.write(this->clock().frequency());
+        buffer.write(this->clock().ticks());
+        buffer.write(this->clock().limit_ticks());
         buffer.write(this->current_instruction_address_);
         buffer.write(this->last_stop_reason_);
         buffer.write(this->last_stop_detail_);
@@ -629,12 +629,20 @@ namespace sogen
     void linux_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
     {
         const auto version = buffer.read<std::string>();
-        if (version != LINUX_TTD_REPLAY_STATE_VERSION)
+        const auto has_virtual_clock = version == LINUX_TTD_REPLAY_STATE_VERSION;
+        if (!has_virtual_clock && version != LINUX_TTD_REPLAY_STATE_VERSION_V1)
         {
             throw std::runtime_error("Unsupported Linux TTD replay state version: " + version);
         }
         this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
         buffer.read(this->executed_instructions_);
+        if (has_virtual_clock)
+        {
+            const auto frequency = buffer.read<uint64_t>();
+            const auto ticks = buffer.read<uint64_t>();
+            const auto limit_ticks = buffer.read<uint64_t>();
+            this->clock().restore(frequency, ticks, limit_ticks);
+        }
         buffer.read(this->current_instruction_address_);
         buffer.read(this->last_stop_reason_);
         buffer.read(this->last_stop_detail_);
@@ -867,6 +875,7 @@ namespace sogen
     {
         this->current_instruction_address_ = address;
         ++this->executed_instructions_;
+        this->clock().count_instruction();
 
         if (this->process.active_thread)
         {

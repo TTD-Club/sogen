@@ -50,6 +50,8 @@ namespace sogen
             std::filesystem::path ttd_replay{};
             uint64_t ttd_checkpoint_interval{500000};
             uint64_t ttd_max_instructions{};
+            uint64_t virtual_clock_rate{};
+            uint64_t max_virtual_seconds{};
             bool ttd_no_reads{false};
             bool ttd_no_writes{false};
             bool ttd_no_execute{false};
@@ -254,7 +256,11 @@ namespace sogen
                               {"input_fingerprint", "native-x64-v2"},
                               {"replay", "deterministic-v1"},
                               {"nondeterministic_inputs", "native-inputs-v1"},
-                              {"checkpoint_state", "linux-complete-v1"}},
+                              {"checkpoint_state", "linux-complete-v1"},
+                              {"clock", options.virtual_clock_rate ? "instruction-virtual-v1" : "host"},
+                              {"virtual_clock_rate", std::to_string(options.virtual_clock_rate)},
+                              {"virtual_clock_limit_seconds", std::to_string(options.max_virtual_seconds)},
+                              {"virtual_clock_start_ticks", std::to_string(emu.clock().ticks())}},
                  .save_state = [&emu] { return save_checkpoint(emu); },
                  .current_thread =
                      [&emu]() -> std::optional<ttd::native_thread_info> {
@@ -421,7 +427,9 @@ namespace sogen
                     const auto call = static_cast<uint64_t>(rdtscp);
                     recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call,
                                          ttd::native_input_hasher{cpu, call}.value());
-                    ttd::write_host_timestamp_counter(cpu, rdtscp);
+                    ttd::write_timestamp_counter(cpu, rdtscp,
+                                                 emu.clock().is_virtual() ? emu.clock().elapsed_nanoseconds()
+                                                                          : emu.clock().monotonic_nanoseconds());
                     recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
                                           save_replay_state(emu));
                     return instruction_hook_continuation::skip_instruction;
@@ -431,23 +439,32 @@ namespace sogen
                               network_reporter, network_pcap);
             };
 
-            if (!options.ttd_checkpoint_interval)
+            if (!options.ttd_checkpoint_interval && !emu.clock().is_virtual())
             {
                 emu.start(static_cast<size_t>(options.ttd_max_instructions));
             }
             else
             {
                 const auto end = options.ttd_max_instructions ? options.ttd_max_instructions : UINT64_MAX;
-                while (!emu.process.exit_status && emu.get_executed_instructions() < end)
+                const auto interval = options.ttd_checkpoint_interval ? options.ttd_checkpoint_interval : 1'000'000;
+                while (!emu.process.exit_status && emu.get_executed_instructions() < end && !emu.clock().expired())
                 {
                     const auto before = emu.get_executed_instructions();
-                    const auto budget = std::min(options.ttd_checkpoint_interval, end - before);
-                    emu.start(static_cast<size_t>(budget));
-                    if (emu.process.exit_status || emu.stop_requested())
+                    auto budget = std::min(interval, end - before);
+                    if (emu.clock().is_virtual() && emu.clock().limit_ticks())
+                    {
+                        budget = std::min(budget, emu.clock().limit_ticks() - emu.clock().ticks());
+                    }
+                    if (!budget)
                     {
                         break;
                     }
-                    if (emu.get_executed_instructions() < end)
+                    emu.start(static_cast<size_t>(budget));
+                    if (emu.process.exit_status || emu.stop_requested() || emu.clock().expired())
+                    {
+                        break;
+                    }
+                    if (options.ttd_checkpoint_interval && emu.get_executed_instructions() < end)
                     {
                         recorder.checkpoint();
                     }
@@ -472,6 +489,8 @@ namespace sogen
             emu.memory.remove_memory_callback(allocate_callback);
             emu.memory.remove_memory_callback(protect_callback);
             emu.memory.remove_memory_callback(release_callback);
+            recorder.set_manifest("virtual_clock_end_ticks", std::to_string(emu.clock().ticks()));
+            recorder.set_manifest("virtual_clock_elapsed_ns", std::to_string(emu.clock().elapsed_nanoseconds()));
             recorder.finish();
             std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
                         recorder.event_count(), trace_path.string().c_str());
@@ -608,6 +627,10 @@ namespace sogen
         app.add_option("--ttd-replay", opts.ttd_replay, "Deterministically replay a native Sogen TTD trace");
         app.add_option("--ttd-checkpoint-interval", opts.ttd_checkpoint_interval, "Instructions between TTD checkpoints");
         app.add_option("--ttd-max-instructions", opts.ttd_max_instructions, "Stop TTD recording after this many instructions");
+        app.add_option("--virtual-clock-rate", opts.virtual_clock_rate,
+                       "Guest instructions per virtual second; zero uses host clocks");
+        app.add_option("--ttd-max-virtual-seconds", opts.max_virtual_seconds,
+                       "Stop TTD recording at this virtual process-tree time");
         app.add_flag("--ttd-no-read-trace", opts.ttd_no_reads, "Do not record memory reads");
         app.add_flag("--ttd-no-write-trace", opts.ttd_no_writes, "Do not record memory writes");
         app.add_flag("--ttd-no-execute-trace", opts.ttd_no_execute, "Do not record instruction execution");
@@ -675,11 +698,24 @@ namespace sogen
             std::fprintf(stderr, "Error: TTD recording needs at least one access kind\n");
             return 1;
         }
+        if ((opts.virtual_clock_rate == 0) != (opts.max_virtual_seconds == 0))
+        {
+            std::fprintf(stderr, "Error: --virtual-clock-rate and --ttd-max-virtual-seconds must be used together\n");
+            return 1;
+        }
 
         try
         {
             auto create_backend = [] { return create_x86_64_emulator_from_environment(); };
             linux_emulator linux_emu(create_backend, opts.emulation_root);
+            if (!opts.ttd_replay.empty())
+            {
+                // Replay restores the recorded clock from the initial checkpoint.
+            }
+            else if (opts.virtual_clock_rate)
+            {
+                linux_emu.configure_virtual_clock(opts.virtual_clock_rate, opts.max_virtual_seconds);
+            }
             linux_emu.network.configure({.mode = opts.ttd_replay.empty() ? opts.network_mode : network::native_network_mode::offline,
                                          .dns_proxy = opts.ttd_replay.empty() ? opts.dns_proxy : std::nullopt});
             for (const auto& [guest_port, host_port] : opts.port_mappings)

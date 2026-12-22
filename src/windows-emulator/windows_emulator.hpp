@@ -145,6 +145,7 @@ namespace sogen
         bool use_relative_time{false};
         // The system time a relative-time run starts at. A restored snapshot keeps the one it was saved with.
         std::chrono::system_clock::time_point relative_time_start{};
+        uint64_t relative_time_frequency{100'000'000};
         bool use_instruction_precision{true};
 
         // With instruction precision and one vCPU, the instruction hook keeps the kernel lock between instructions
@@ -299,6 +300,8 @@ namespace sogen
         uint64_t executed_instructions_{0};
         uint64_t idle_ticks_{0};
         std::chrono::system_clock::time_point relative_time_start_{};
+        uint64_t relative_time_frequency_{100'000'000};
+        uint64_t virtual_time_limit_ticks_{};
         application_settings application_settings_{};
 
         std::unique_ptr<guest_machine> emu_{};
@@ -732,6 +735,21 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+        uint64_t virtual_time_ticks() const
+        {
+            return this->executed_instructions_ + this->idle_ticks_;
+        }
+
+        uint64_t virtual_time_frequency() const
+        {
+            return this->use_relative_time_ ? this->relative_time_frequency_ : 0;
+        }
+
+        void set_virtual_time_limit(const uint64_t ticks)
+        {
+            this->virtual_time_limit_ticks_ = ticks;
+        }
+
 
         bool uses_instruction_precision() const
         {

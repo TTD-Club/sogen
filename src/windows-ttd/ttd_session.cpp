@@ -483,7 +483,15 @@ namespace sogen::ttd
     void record(windows_emulator& win_emu, const record_settings& settings, const std::function<bool()>& interrupted)
     {
         require_deterministic(win_emu);
-        const auto stop_requested = [&] { return interrupted && interrupted(); };
+        const auto start_ticks = win_emu.virtual_time_ticks();
+        const auto end_ticks =
+            settings.max_virtual_ticks ? start_ticks + std::min(settings.max_virtual_ticks, UINT64_MAX - start_ticks) : UINT64_MAX;
+        const auto stop_requested = [&] {
+            return (interrupted && interrupted()) ||
+                   (settings.max_virtual_ticks && win_emu.virtual_time_ticks() >= end_ticks);
+        };
+        win_emu.set_virtual_time_limit(settings.max_virtual_ticks ? end_ticks : 0);
+        const auto time_limit_guard = utils::finally([&] { win_emu.set_virtual_time_limit(0); });
         win_emu.settle_initial_debugger_state();
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
         auto* previous_emulator = active_recording_emulator;
@@ -494,7 +502,7 @@ namespace sogen::ttd
             active_recording_emulator = previous_emulator;
             active_recording = previous_recorder;
         });
-        if (!settings.checkpoint_interval)
+        if (!settings.checkpoint_interval && !settings.max_virtual_ticks)
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
         }
@@ -502,6 +510,7 @@ namespace sogen::ttd
         {
             const auto start = win_emu.get_executed_instructions();
             const auto end = settings.max_instructions ? start + std::min(settings.max_instructions, UINT64_MAX - start) : UINT64_MAX;
+            const auto interval = settings.checkpoint_interval ? settings.checkpoint_interval : 1'000'000;
             while (!win_emu.process.exit_status && !stop_requested())
             {
                 const auto before = win_emu.get_executed_instructions();
@@ -509,18 +518,33 @@ namespace sogen::ttd
                 {
                     break;
                 }
-                const auto budget = std::min(settings.checkpoint_interval, end - before);
+                auto budget = std::min(interval, end - before);
+                if (settings.max_virtual_ticks)
+                {
+                    budget = std::min(budget, end_ticks - win_emu.virtual_time_ticks());
+                }
+                if (!budget)
+                {
+                    break;
+                }
                 win_emu.start(static_cast<size_t>(budget));
                 if (win_emu.process.exit_status || stop_requested() || win_emu.get_executed_instructions() - before < budget)
                 {
                     break;
                 }
-                if (win_emu.get_executed_instructions() < end)
+                if (settings.checkpoint_interval && win_emu.get_executed_instructions() < end)
                 {
                     trace_recorder.checkpoint();
                 }
             }
         }
+        trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(win_emu.virtual_time_ticks()));
+        const auto elapsed_ticks = win_emu.virtual_time_ticks() - start_ticks;
+        const auto frequency = win_emu.virtual_time_frequency();
+        trace_recorder.set_manifest("virtual_clock_elapsed_ns",
+                                    std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 +
+                                                                   (elapsed_ticks % frequency) * 1'000'000'000 / frequency
+                                                             : 0));
         trace_recorder.finish();
     }
 

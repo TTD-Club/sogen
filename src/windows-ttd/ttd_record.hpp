@@ -95,6 +95,7 @@ namespace sogen::ttd
         void checkpoint();
         void finish();
         void add_network_event(native_network_record event);
+        void set_manifest(std::string key, std::string value);
 
       private:
         static constexpr size_t events_per_chunk = 65536;
