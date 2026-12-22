@@ -1342,6 +1342,14 @@ namespace sogen::macos_test
         const auto initial = make_test_image(EXIT_WITH_ARGC_CODE).serialize();
         macos_emulator emu{create_backend, {}, initial, "/initial", {"initial"}, {"HOME=/initial"}};
         const auto replacement = emu.prepare_process_image(make_test_image(EXIT_WITH_ARGC_CODE).serialize());
+        std::vector<std::pair<uint64_t, size_t>> expected_releases{};
+        for (const auto& [address, region] : emu.memory.get_mapped_regions())
+        {
+            expected_releases.emplace_back(address, region.length);
+        }
+        std::vector<std::pair<uint64_t, size_t>> releases{};
+        const auto release_callback = emu.memory.add_memory_release_callback(
+            [&releases](const uint64_t address, const size_t size) { releases.emplace_back(address, size); });
         size_t exec_events{};
         const auto callback = emu.on_exec.add([&exec_events] { ++exec_events; });
 
@@ -1351,7 +1359,9 @@ namespace sogen::macos_test
         EXPECT_EQ(emu.argv, (std::vector<std::string>{"next", "--check", ""}));
         EXPECT_EQ(emu.envp, (std::vector<std::string>{"PATH=/usr/bin:/bin", "HOME=/next"}));
         EXPECT_EQ(exec_events, 1);
+        EXPECT_EQ(releases, expected_releases);
         emu.on_exec.remove(callback);
+        emu.memory.remove_memory_callback(release_callback);
     }
 
     TEST(MacosEmulationTest, StopsOnUnknownMachTrap)

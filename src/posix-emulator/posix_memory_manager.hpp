@@ -87,6 +87,9 @@ namespace sogen
         // Unmap everything and drop every reservation, as a fresh address space
         void unmap_all_memory();
 
+        // Unmap everything as an observable address-space replacement.
+        void release_all_memory();
+
         // Find a free region of the given size
         uint64_t find_free_allocation_base(size_t size, uint64_t start = 0) const;
 

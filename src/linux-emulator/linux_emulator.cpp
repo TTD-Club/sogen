@@ -884,7 +884,7 @@ namespace sogen
                                     const std::vector<std::string>& envp)
     {
         this->mod_manager.clear();
-        this->memory.unmap_all_memory();
+        this->memory.release_all_memory();
         this->signals.reset_on_exec();
         this->process.fds.close_descriptors_on_exec();
         this->vdso = {};

@@ -158,6 +158,14 @@ namespace sogen
             const auto replacement = root / "exit42";
             const std::vector<std::string> argv{replacement.generic_string(), "--check", ""};
             const std::vector<std::string> envp{"PATH=/usr/bin:/bin", "HOME=/root"};
+            std::vector<std::pair<uint64_t, size_t>> expected_releases{};
+            for (const auto& [address, region] : emulator.memory.get_mapped_regions())
+            {
+                expected_releases.emplace_back(address, region.length);
+            }
+            std::vector<std::pair<uint64_t, size_t>> releases{};
+            const auto release_callback = emulator.memory.add_memory_release_callback(
+                [&releases](const uint64_t address, const size_t size) { releases.emplace_back(address, size); });
             size_t exec_events{};
             const auto callback = emulator.on_exec.add([&exec_events] { ++exec_events; });
             emulator.exec_image(replacement, argv, envp);
@@ -168,8 +176,10 @@ namespace sogen
             EXPECT_EQ(emulator.process.argv, argv);
             EXPECT_EQ(emulator.process.envp, envp);
             EXPECT_EQ(exec_events, 1);
+            EXPECT_EQ(releases, expected_releases);
             EXPECT_EQ(emulator.process.threads.size(), 1U);
             emulator.on_exec.remove(callback);
+            emulator.memory.remove_memory_callback(release_callback);
         }
     } // namespace linux_test
 } // namespace sogen

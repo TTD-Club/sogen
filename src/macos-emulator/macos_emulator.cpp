@@ -618,7 +618,7 @@ namespace sogen
     void macos_emulator::exec_image(const macos_process_image& process_image, const std::string& executable_path,
                                     const std::vector<std::string>& argv, const std::vector<std::string>& envp)
     {
-        this->memory.unmap_all_memory();
+        this->memory.release_all_memory();
         this->mach_ports = this->mach_ports.for_new_task();
         this->signals.reset_on_exec();
         this->fds.close_descriptors_on_exec();
