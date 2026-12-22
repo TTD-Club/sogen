@@ -101,7 +101,8 @@ namespace sogen
         {
             if (is_virtual())
             {
-                return elapsed_nanoseconds();
+                return saturating_add(saturating_multiply(virtual_realtime_epoch_seconds, nanoseconds_per_second),
+                                      elapsed_nanoseconds());
             }
             const auto now = std::chrono::system_clock::now().time_since_epoch();
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
@@ -126,6 +127,8 @@ namespace sogen
 
       private:
         static constexpr uint64_t nanoseconds_per_second = 1'000'000'000;
+        // Stable, plausible wall-clock epoch; elapsed virtual time is added to it.
+        static constexpr uint64_t virtual_realtime_epoch_seconds = 1'700'000'000;
         uint64_t frequency_{};
         uint64_t ticks_{};
         uint64_t limit_ticks_{};

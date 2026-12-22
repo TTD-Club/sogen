@@ -1158,6 +1158,20 @@ namespace sogen::macos_test
         EXPECT_EQ(result.exit_status, 0);
     }
 
+    TEST(MacosEmulationTest, StopsAtVirtualClockLimitWithinBackendBudget)
+    {
+        const auto binary = make_test_image(HELLO_CODE).serialize();
+        macos_emulator emu{create_backend, {}, binary, "/test", {"test"}, {}};
+        emu.log.disable_output(true);
+        emu.configure_virtual_clock(1, 1);
+
+        emu.start(1000);
+
+        EXPECT_EQ(emu.get_executed_instructions(), 1);
+        EXPECT_TRUE(emu.clock().expired());
+        EXPECT_FALSE(emu.exit_status.has_value());
+    }
+
     TEST(MacosEmulationTest, ReapsForkedChildWithItsExitStatus)
     {
         const auto result = run_image(make_test_image(FORK_AND_WAIT_CODE));

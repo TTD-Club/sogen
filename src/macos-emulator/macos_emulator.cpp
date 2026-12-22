@@ -867,6 +867,12 @@ namespace sogen
                                      [this](cpu_interface&, uint64_t) { return this->dispatcher.dispatch(*this); });
 
         this->emu().hook_memory_execution([this](cpu_interface&, uint64_t) {
+            if (this->clock().expired())
+            {
+                // A patched wait can consume the remaining observation window inside one backend run.
+                this->emu().stop();
+                return;
+            }
             ++this->executed_instructions_;
             this->clock().count_instruction();
         });

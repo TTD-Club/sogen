@@ -10,6 +10,7 @@ namespace sogen
     {
         posix_emulation_clock clock{};
         clock.configure(10, 2);
+        EXPECT_EQ(clock.realtime_nanoseconds(), 1'700'000'000'000'000'000ULL);
 
         for (size_t i = 0; i < 5; ++i)
         {
@@ -22,6 +23,7 @@ namespace sogen
         clock.wait_for(std::chrono::milliseconds(750));
         EXPECT_EQ(clock.ticks(), 13);
         EXPECT_EQ(clock.elapsed_nanoseconds(), 1'300'000'000);
+        EXPECT_EQ(clock.realtime_nanoseconds(), 1'700'000'001'300'000'000ULL);
 
         clock.wait_for(std::chrono::seconds(10));
         EXPECT_EQ(clock.ticks(), 20);
