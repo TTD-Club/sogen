@@ -484,13 +484,12 @@ namespace sogen::ttd
     {
         require_deterministic(win_emu);
         const auto start_ticks = win_emu.virtual_time_ticks();
-        const auto end_ticks =
-            settings.max_virtual_ticks ? start_ticks + std::min(settings.max_virtual_ticks, UINT64_MAX - start_ticks) : UINT64_MAX;
+        const auto end_ticks = settings.virtual_deadline_ticks ? settings.virtual_deadline_ticks : UINT64_MAX;
         const auto stop_requested = [&] {
             return (interrupted && interrupted()) ||
-                   (settings.max_virtual_ticks && win_emu.virtual_time_ticks() >= end_ticks);
+                   (settings.virtual_deadline_ticks && win_emu.virtual_time_ticks() >= end_ticks);
         };
-        win_emu.set_virtual_time_limit(settings.max_virtual_ticks ? end_ticks : 0);
+        win_emu.set_virtual_time_limit(settings.virtual_deadline_ticks ? end_ticks : 0);
         const auto time_limit_guard = utils::finally([&] { win_emu.set_virtual_time_limit(0); });
         win_emu.settle_initial_debugger_state();
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
@@ -502,7 +501,7 @@ namespace sogen::ttd
             active_recording_emulator = previous_emulator;
             active_recording = previous_recorder;
         });
-        if (!settings.checkpoint_interval && !settings.max_virtual_ticks)
+        if (!settings.checkpoint_interval && !settings.virtual_deadline_ticks)
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
         }
@@ -519,7 +518,7 @@ namespace sogen::ttd
                     break;
                 }
                 auto budget = std::min(interval, end - before);
-                if (settings.max_virtual_ticks)
+                if (settings.virtual_deadline_ticks)
                 {
                     budget = std::min(budget, end_ticks - win_emu.virtual_time_ticks());
                 }

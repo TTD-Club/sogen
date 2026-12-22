@@ -1091,6 +1091,10 @@ namespace sogen
             {
                 process->output_thread.join();
             }
+            if (process->exit_thread.joinable())
+            {
+                process->exit_thread.join();
+            }
         }
     }
 
