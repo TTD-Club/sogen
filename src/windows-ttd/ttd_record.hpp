@@ -240,6 +240,8 @@ namespace sogen::ttd
         std::vector<thread_stack> thread_stacks_{};
         // Per checkpoint, where the memory manager's state begins in it (the checkpoint memory section).
         std::vector<uint64_t> checkpoint_memory_offsets_{};
+        // Exact event and memory-map progress captured in each checkpoint state.
+        std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
@@ -316,9 +318,11 @@ namespace sogen::ttd
     // the trace records syscalls, each one is checked as a unit: its id, its events (host writes), and the result it
     // leaves in RAX. Unless `strict`, a syscall whose live events or result differ (a live network answer, a file that is gone)
     // has its live writes undone and the recorded writes and result applied, so the guest sees what it saw while
-    // recording; emulator state outside guest memory and registers keeps the live outcome. A host write outside a
+    // recording; emulator state outside guest memory and registers keeps the live outcome. A live host write outside a
     // syscall (or in a trace without syscalls) that matches its recorded event in position, address, and size but
-    // carries other bytes takes the recorded bytes. substituted_inputs() counts both. Strict replays report them as
+    // carries other bytes takes the recorded bytes. When the recording's process manager changed memory while guest
+    // code ran, a non-strict standalone replay also applies the recorded mapping changes and host writes at their
+    // positions. substituted_inputs() counts all such substitutions. Strict replays report differing live inputs as
     // divergences instead, which also exposes emulator bugs such as uninitialized host bytes copied into the guest.
     class replay_verifier
     {
@@ -395,6 +399,9 @@ namespace sogen::ttd
         uint64_t write_epoch_{};
         uint64_t layout_epoch_{};
         std::span<const mapping_change> pending_mapping_changes_{};
+        std::span<const memory_region> pending_memory_regions_{};
+        bool apply_memory_regions(uint64_t step, uint64_t through_event);
+        bool apply_memory_region(const memory_region& region);
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);
         uint64_t page_epoch(uint64_t address, size_t size) const;
         void note_write(uint64_t address, uint64_t size);
@@ -403,7 +410,7 @@ namespace sogen::ttd
         std::optional<std::string> error_{};
         uint64_t verified_events_{};
         bool strict_{};
-        // Set while writing recorded bytes over a host write, whose own notification is not an event.
+        // Set while writing recorded bytes, whose own host-write notification is not an event.
         bool substituting_{};
         uint64_t substituted_inputs_{};
 

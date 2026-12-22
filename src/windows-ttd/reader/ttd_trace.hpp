@@ -193,6 +193,10 @@ namespace sogen::ttd
             return std::span(checkpoints_).subspan(1);
         }
 
+        // Exact event and memory-map progress in a checkpoint state; absent in legacy traces and for non-checkpoint
+        // positions.
+        std::optional<checkpoint_state_boundary> checkpoint_boundary(uint64_t step) const;
+
         // The position of the initial state: zero unless the trace was recorded from a forked replay.
         uint64_t start_position() const
         {
@@ -482,9 +486,9 @@ namespace sogen::ttd
         access_event event_at(uint64_t number);
         size_t read_events(uint64_t first_number, std::span<access_event> output);
         uint64_t first_event_after(uint64_t step);
-        // The number of the first event after the state a replay stands in at `step`. The events recorded at a
-        // position come before that state, except at a checkpoint: window input delivered at the first pump after it
-        // (logged with its index) is recorded at its position too.
+        // The number of the first event outside the state a replay stands in at `step`. New traces record the exact
+        // checkpoint boundary; legacy traces approximate it from event positions, except for window input logged with
+        // its checkpoint index.
         uint64_t first_event_after_state(uint64_t step);
         uint64_t access_mask();
         std::vector<std::byte> access_data(const access_event& event);
@@ -514,6 +518,7 @@ namespace sogen::ttd
         uint32_t version_{};
         std::optional<uint64_t> access_mask_{};
         std::vector<checkpoint_entry> checkpoints_{};
+        std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         manifest_entries manifest_{};
         std::vector<ui_input_entry> ui_inputs_{};
         std::optional<syscall_table> syscalls_{};
