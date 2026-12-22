@@ -265,12 +265,14 @@ namespace sogen
                           const std::optional<std::chrono::nanoseconds> timeout)
         {
             auto ready = scan_poll_descriptors(c, address, count);
-            const auto deadline = timeout ? std::chrono::steady_clock::now() + *timeout
-                                          : std::chrono::steady_clock::time_point::max();
+            const auto start = c.emu_ref.clock().monotonic_nanoseconds();
+            const auto timeout_ns = timeout ? static_cast<uint64_t>(timeout->count()) : UINT64_MAX;
+            const auto deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
             while (ready == 0 && (!timeout || *timeout != std::chrono::nanoseconds::zero()) &&
-                   !c.emu_ref.stop_requested() && std::chrono::steady_clock::now() < deadline)
+                   !c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() &&
+                   c.emu_ref.clock().monotonic_nanoseconds() < deadline)
             {
-                std::this_thread::sleep_for(INFINITE_EPOLL_POLL_INTERVAL);
+                c.emu_ref.clock().wait_for(INFINITE_EPOLL_POLL_INTERVAL);
                 ready = scan_poll_descriptors(c, address, count);
             }
             return ready;
@@ -455,9 +457,7 @@ namespace sogen
         auto count = collect_ready_events();
         if (count == 0 && timeout != 0)
         {
-            const auto now = std::chrono::system_clock::now().time_since_epoch();
-            const auto now_ns =
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+            const auto now_ns = c.emu_ref.clock().realtime_nanoseconds();
             if (timeout > 0 && has_other_ready_thread(c.proc, now_ns) && c.proc.active_thread)
             {
                 c.proc.active_thread->wait_state = thread_wait_state::sleeping;
@@ -468,7 +468,7 @@ namespace sogen
             }
             else if (timeout > 0)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+                c.emu_ref.clock().wait_for(std::chrono::milliseconds(timeout));
             }
             else
             {
@@ -483,13 +483,11 @@ namespace sogen
                 }
                 else
                 {
-                    while (!c.emu_ref.stop_requested() && count == 0)
+                    while (!c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() && count == 0)
                     {
-                        std::this_thread::sleep_for(INFINITE_EPOLL_POLL_INTERVAL);
+                        c.emu_ref.clock().wait_for(INFINITE_EPOLL_POLL_INTERVAL);
                         count = collect_ready_events();
-                        const auto later = std::chrono::system_clock::now().time_since_epoch();
-                        const auto later_ns =
-                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(later).count());
+                        const auto later_ns = c.emu_ref.clock().realtime_nanoseconds();
                         if (count == 0 && has_other_ready_thread(c.proc, later_ns))
                         {
                             auto& emulator = c.emu_ref;

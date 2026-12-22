@@ -49,6 +49,8 @@ namespace sogen::ttd
         uint64_t checkpoint_interval{500000};
         // Instructions to record from the current position; zero runs until the process exits.
         uint64_t max_instructions{};
+        // Relative-clock ticks to record from the current guest time; zero does not add a virtual-time limit.
+        uint64_t max_virtual_ticks{};
         // Front-end entries, stored after the ones record() adds: build, backend, cpuid, emulation_root, registry,
         // system DLL fingerprints, Windows version, executable, command line, checkpoint interval, and the complete
         // guest-visible fake environment.

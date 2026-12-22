@@ -1247,13 +1247,14 @@ namespace sogen
             }
             return ready;
         };
-        const auto deadline = timeout < 0 ? std::chrono::steady_clock::time_point::max()
-                                          : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+        const auto start = c.emu_ref.clock().monotonic_nanoseconds();
+        const auto timeout_ns = timeout < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout) * 1'000'000ULL;
+        const auto deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
         auto ready = scan();
         while (ready && *ready == 0 && timeout != 0 && !c.emu_ref.stop_requested() &&
-               std::chrono::steady_clock::now() < deadline)
+               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = scan();
         }
         if (!ready)
@@ -1358,13 +1359,14 @@ namespace sogen
             }
             return ready;
         };
-        const auto deadline = timeout_us < 0 ? std::chrono::steady_clock::time_point::max()
-                                             : std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
+        const auto start = c.emu_ref.clock().monotonic_nanoseconds();
+        const auto wait_ns = timeout_us < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout_us) * 1'000ULL;
+        const auto deadline = wait_ns == UINT64_MAX || wait_ns > UINT64_MAX - start ? UINT64_MAX : start + wait_ns;
         auto ready = scan();
         while (ready && *ready == 0 && timeout_us != 0 && !c.emu_ref.stop_requested() &&
-               std::chrono::steady_clock::now() < deadline)
+               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = scan();
         }
         if (!ready)
@@ -1583,13 +1585,14 @@ namespace sogen
             write_macos_syscall_success(c, 0);
             return;
         }
-        const auto deadline = timeout_ns < 0 ? std::chrono::steady_clock::time_point::max()
-                                             : std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+        const auto start = c.emu_ref.clock().monotonic_nanoseconds();
+        const auto wait_ns = timeout_ns < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout_ns);
+        const auto deadline = wait_ns == UINT64_MAX || wait_ns > UINT64_MAX - start ? UINT64_MAX : start + wait_ns;
         auto ready = collect();
         while (ready && *ready == 0 && timeout_ns != 0 && !c.emu_ref.stop_requested() &&
-               std::chrono::steady_clock::now() < deadline)
+               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = collect();
         }
         if (!ready)

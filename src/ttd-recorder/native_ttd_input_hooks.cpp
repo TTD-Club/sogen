@@ -71,16 +71,21 @@ namespace sogen::ttd
         }
     }
 
-    void write_host_timestamp_counter(x86_64_emulator& cpu, const bool rdtscp)
+    void write_timestamp_counter(x86_64_emulator& cpu, const bool rdtscp, const uint64_t value)
     {
-        const auto value = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
         cpu.reg(x86_register::rax, static_cast<uint32_t>(value));
         cpu.reg(x86_register::rdx, static_cast<uint32_t>(value >> 32U));
         if (rdtscp)
         {
             cpu.reg(x86_register::rcx, uint64_t{0});
         }
+    }
+
+    void write_host_timestamp_counter(x86_64_emulator& cpu, const bool rdtscp)
+    {
+        const auto value = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        write_timestamp_counter(cpu, rdtscp, value);
     }
 
     scoped_hook hook_timestamp_inputs(x86_64_emulator& cpu, timestamp_input_callback callback)

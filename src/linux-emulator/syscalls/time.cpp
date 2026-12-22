@@ -28,17 +28,6 @@ namespace sogen
             int64_t tv_sec;
             int64_t tv_usec;
         };
-        uint64_t realtime_ns()
-        {
-            const auto now = std::chrono::system_clock::now().time_since_epoch();
-            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        }
-
-        uint64_t monotonic_ns()
-        {
-            const auto now = std::chrono::steady_clock::now().time_since_epoch();
-            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        }
 
         bool has_other_runnable_thread(const linux_process_context& process)
         {
@@ -66,8 +55,8 @@ namespace sogen
 
             const auto requested_ns =
                 static_cast<uint64_t>(request.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(request.tv_nsec);
-            const auto wall_now = realtime_ns();
-            const auto clock_now = clock_id == 0 ? wall_now : monotonic_ns();
+            const auto wall_now = c.emu_ref.clock().realtime_nanoseconds();
+            const auto clock_now = clock_id == 0 ? wall_now : c.emu_ref.clock().monotonic_nanoseconds();
             const auto remaining = absolute ? (requested_ns > clock_now ? requested_ns - clock_now : 0) : requested_ns;
             const auto deadline = wall_now + remaining;
 
@@ -82,7 +71,7 @@ namespace sogen
             }
             if (remaining != 0)
             {
-                std::this_thread::sleep_for(std::chrono::nanoseconds(remaining));
+                c.emu_ref.clock().wait_for(std::chrono::nanoseconds(remaining));
             }
             write_linux_syscall_result(c, 0);
         }
@@ -94,17 +83,13 @@ namespace sogen
         const auto clock_id = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
         const auto tp_addr = get_linux_syscall_argument(c.emu, 1);
 
-        (void)clock_id; // We treat all clocks the same for now
-
-        const auto now = std::chrono::system_clock::now();
-        const auto duration = now.time_since_epoch();
-        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
-        const auto nsecs =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(duration) - std::chrono::duration_cast<std::chrono::nanoseconds>(secs);
+        const auto nanoseconds = clock_id == 1 || clock_id == 4
+                                     ? c.emu_ref.clock().monotonic_nanoseconds()
+                                     : c.emu_ref.clock().realtime_nanoseconds();
 
         linux_timespec ts{};
-        ts.tv_sec = secs.count();
-        ts.tv_nsec = nsecs.count();
+        ts.tv_sec = static_cast<int64_t>(nanoseconds / 1'000'000'000ULL);
+        ts.tv_nsec = static_cast<int64_t>(nanoseconds % 1'000'000'000ULL);
 
         c.emu.write_memory(tp_addr, &ts, sizeof(ts));
         write_linux_syscall_result(c, 0);
@@ -115,15 +100,11 @@ namespace sogen
         const auto tv_addr = get_linux_syscall_argument(c.emu, 0);
         // tz_addr is arg 1, typically NULL
 
-        const auto now = std::chrono::system_clock::now();
-        const auto duration = now.time_since_epoch();
-        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
-        const auto usecs =
-            std::chrono::duration_cast<std::chrono::microseconds>(duration) - std::chrono::duration_cast<std::chrono::microseconds>(secs);
+        const auto nanoseconds = c.emu_ref.clock().realtime_nanoseconds();
 
         linux_timeval tv{};
-        tv.tv_sec = secs.count();
-        tv.tv_usec = usecs.count();
+        tv.tv_sec = static_cast<int64_t>(nanoseconds / 1'000'000'000ULL);
+        tv.tv_usec = static_cast<int64_t>((nanoseconds % 1'000'000'000ULL) / 1'000ULL);
 
         if (tv_addr != 0)
         {
@@ -137,8 +118,7 @@ namespace sogen
     {
         const auto tloc_addr = get_linux_syscall_argument(c.emu, 0);
 
-        const auto now = std::chrono::system_clock::now();
-        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+        const auto secs = static_cast<int64_t>(c.emu_ref.clock().realtime_nanoseconds() / 1'000'000'000ULL);
 
         if (tloc_addr != 0)
         {

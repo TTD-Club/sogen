@@ -97,6 +97,7 @@ namespace sogen::ttd
         void finish_input(uint8_t continuation, std::vector<std::byte> state);
         void cancel_input();
         void finish();
+        void set_manifest(std::string key, std::string value);
 
         void enter_syscall(uint32_t id, std::string_view name, std::array<uint64_t, 4> arguments, uint64_t stack_pointer);
         void leave_syscall(uint64_t result);

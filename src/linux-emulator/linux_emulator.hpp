@@ -16,6 +16,7 @@
 #include "signal_dispatch.hpp"
 #include "procfs.hpp"
 #include <posix_child_processes.hpp>
+#include <posix_emulation_clock.hpp>
 #include <posix_network.hpp>
 
 #include "vdso.hpp"
@@ -77,6 +78,7 @@ namespace sogen
         };
 
         std::shared_ptr<linux_system> system_{};
+        std::shared_ptr<posix_emulation_clock> clock_{std::make_shared<posix_emulation_clock>()};
         uint64_t executed_instructions_{0};
         std::unique_ptr<x86_64_emulator> emu_{};
       public:
@@ -164,6 +166,21 @@ namespace sogen
         uint64_t current_instruction_address() const
         {
             return this->current_instruction_address_;
+        }
+
+        void configure_virtual_clock(const uint64_t ticks_per_second, const uint64_t limit_seconds)
+        {
+            this->clock_->configure(ticks_per_second, limit_seconds);
+        }
+
+        posix_emulation_clock& clock()
+        {
+            return *this->clock_;
+        }
+
+        const posix_emulation_clock& clock() const
+        {
+            return *this->clock_;
         }
 
         bool stop_requested() const
