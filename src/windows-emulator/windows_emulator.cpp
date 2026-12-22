@@ -2258,6 +2258,13 @@ namespace sogen
             }
         }
     }
+    void windows_emulator::settle_initial_debugger_state()
+    {
+        this->setup_process_if_necessary();
+        this->debugger_.begin_emulation();
+        const auto end_debugger_emulation = utils::finally([this] { this->debugger_.end_emulation(); });
+        this->report_debugger_process_start();
+    }
 
     void windows_emulator::start(size_t count)
     {

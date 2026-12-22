@@ -795,6 +795,8 @@ namespace sogen
         }
 
         void setup_process_if_necessary();
+        // Completes create-process debugger handshakes before a recording snapshots position zero.
+        void settle_initial_debugger_state();
 
         void start(size_t count = 0);
         void stop();

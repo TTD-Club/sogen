@@ -484,6 +484,7 @@ namespace sogen::ttd
     {
         require_deterministic(win_emu);
         const auto stop_requested = [&] { return interrupted && interrupted(); };
+        win_emu.settle_initial_debugger_state();
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
         auto* previous_emulator = active_recording_emulator;
         auto* previous_recorder = active_recording;
