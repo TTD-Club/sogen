@@ -3540,6 +3540,12 @@ namespace sogen
         this->serialize_state(buffer, true, &memory_offset);
     }
 
+    void windows_emulator::serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                     std::pair<size_t, size_t>& memory_contents_range) const
+    {
+        this->serialize_state(buffer, true, &memory_offset, &memory_contents_range);
+    }
+
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer) const
     {
         this->serialize_state(buffer, false);
@@ -3560,7 +3566,8 @@ namespace sogen
         this->deserialize_state(buffer, [&] { this->memory.deserialize_memory_state(buffer, pages); });
     }
 
-    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset) const
+    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset,
+                                           std::pair<size_t, size_t>* memory_contents_range) const
     {
         this->ensure_serialization_support();
         for (uint32_t i = 1; i < this->vcpu_count_; ++i)
@@ -3590,7 +3597,11 @@ namespace sogen
         {
             *memory_offset = buffer.get_buffer().size();
         }
-        this->memory.serialize_memory_state(buffer, !memory_contents);
+        const auto contents_begin = this->memory.serialize_memory_state(buffer, !memory_contents);
+        if (memory_contents_range)
+        {
+            *memory_contents_range = {contents_begin, buffer.size()};
+        }
         this->mod_manager.serialize(buffer);
         this->dispatcher.serialize(buffer);
         this->process.serialize(buffer, this->vcpus_[0]->active_thread);

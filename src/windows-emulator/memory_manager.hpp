@@ -260,7 +260,8 @@ namespace sogen
             this->default_allocation_address_ = address;
         }
 
-        void serialize_memory_state(utils::buffer_serializer& buffer, bool is_snapshot) const;
+        // Returns the absolute buffer offset where committed-memory contents begin.
+        size_t serialize_memory_state(utils::buffer_serializer& buffer, bool is_snapshot) const;
         void deserialize_memory_state(utils::buffer_deserializer& buffer, bool is_snapshot);
         // Restores a layout written with is_snapshot and fills its committed pages from `pages`.
         void deserialize_memory_state(utils::buffer_deserializer& buffer, const restored_page_source& pages);

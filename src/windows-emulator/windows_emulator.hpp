@@ -809,6 +809,9 @@ namespace sogen
         void serialize(utils::buffer_serializer& buffer) const;
         // Also tells where in the buffer the memory manager's state (serialize_memory_state) begins.
         void serialize(utils::buffer_serializer& buffer, size_t& memory_offset) const;
+        // Also reports the half-open range holding committed-memory contents, for deriving the exact state without them.
+        void serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
+                       std::pair<size_t, size_t>& memory_contents_range) const;
         void deserialize(utils::buffer_deserializer& buffer);
 
         // The same state without the contents of committed guest memory, which a restore takes from `pages`.
@@ -1020,7 +1023,8 @@ namespace sogen
         void track_section_first_execution(uint64_t address);
 
         void register_factories(utils::buffer_deserializer& buffer);
-        void serialize_state(utils::buffer_serializer& buffer, bool memory_contents, size_t* memory_offset = nullptr) const;
+        void serialize_state(utils::buffer_serializer& buffer, bool memory_contents, size_t* memory_offset = nullptr,
+                             std::pair<size_t, size_t>* memory_contents_range = nullptr) const;
         void deserialize_state(utils::buffer_deserializer& buffer, const std::function<void()>& restore_memory);
         void ensure_serialization_support() const;
         void idle_secondary_vcpus();

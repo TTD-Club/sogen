@@ -1112,15 +1112,6 @@ namespace sogen::ttd
             write_page_checkpoint(step);
             return;
         }
-        // Capture the page-delta reference before the full state reads memory. A backend read may synchronously change
-        // region protections; the initial full checkpoint deliberately retains its pre-read layout, so its reference
-        // must retain that exact layout too.
-        std::optional<page_checkpoint_base> initial_page_base{};
-        size_t initial_page_base_memory_offset{};
-        if (page_checkpoints_)
-        {
-            initial_page_base = current_page_base(initial_page_base_memory_offset);
-        }
 
         // A little headroom over the previous state covers ordinary growth without a reallocation.
         const auto expected_size = base_states_.empty() ? 0 : base_states_.front()->size() + base_states_.front()->size() / 16;
@@ -1136,8 +1127,24 @@ namespace sogen::ttd
         // A released state returns its allocation to the pool, which keeps a couple.
         constexpr size_t kept_allocations = 2;
         size_t memory_offset{};
+        std::pair<size_t, size_t> memory_contents_range{};
         auto owned = std::make_unique<std::vector<std::byte>>(
-            snapshot::create_emulator_state(emu_, expected_size, std::move(storage), memory_offset));
+            snapshot::create_emulator_state(emu_, expected_size, std::move(storage), memory_offset, memory_contents_range));
+        std::optional<page_checkpoint_base> initial_page_base{};
+        if (page_checkpoints_)
+        {
+            const auto [contents_begin, contents_end] = memory_contents_range;
+            if (contents_begin > contents_end || contents_end > owned->size())
+            {
+                throw std::runtime_error("Initial TTD checkpoint memory range is invalid");
+            }
+            auto objects = std::make_shared<std::vector<std::byte>>();
+            objects->reserve(owned->size() - (contents_end - contents_begin));
+            objects->insert(objects->end(), owned->begin(), owned->begin() + static_cast<ptrdiff_t>(contents_begin));
+            objects->insert(objects->end(), owned->begin() + static_cast<ptrdiff_t>(contents_end), owned->end());
+            initial_page_base = {
+                .objects = std::move(objects), .pages = pages_.size(), .mapping_changes = mapping_changes_.size()};
+        }
         checkpoint_memory_offsets_.push_back(memory_offset);
         const std::shared_ptr<const std::vector<std::byte>> state(owned.release(), [pool = state_pool_](std::vector<std::byte>* released) {
             const std::unique_ptr<std::vector<std::byte>> freed(released);
@@ -1155,9 +1162,9 @@ namespace sogen::ttd
                                               [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level); });
             if (page_checkpoints_)
             {
-                if (!initial_page_base || initial_page_base_memory_offset != memory_offset)
+                if (!initial_page_base)
                 {
-                    throw std::runtime_error("Initial TTD page checkpoint layout is inconsistent");
+                    throw std::runtime_error("Initial TTD page checkpoint state is missing");
                 }
                 page_bases_.assign(checkpoint_levels, *initial_page_base);
             }
