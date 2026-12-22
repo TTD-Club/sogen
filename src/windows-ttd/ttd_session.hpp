@@ -49,8 +49,10 @@ namespace sogen::ttd
         uint64_t checkpoint_interval{500000};
         // Instructions to record from the current position; zero runs until the process exits.
         uint64_t max_instructions{};
-        // Absolute process-tree relative-clock deadline; zero does not add a virtual-time limit.
-        uint64_t virtual_deadline_ticks{};
+        // Absolute local relative-clock deadline; unset does not add a virtual-time limit.
+        std::optional<uint64_t> virtual_deadline_ticks{};
+        // Process-tree virtual-clock position corresponding to local tick zero.
+        uint64_t virtual_clock_origin_ticks{};
         // Front-end entries, stored after the ones record() adds: build, backend, cpuid, emulation_root, registry,
         // system DLL fingerprints, Windows version, executable, command line, checkpoint interval, and the complete
         // guest-visible fake environment.

@@ -484,12 +484,12 @@ namespace sogen::ttd
     {
         require_deterministic(win_emu);
         const auto start_ticks = win_emu.virtual_time_ticks();
-        const auto end_ticks = settings.virtual_deadline_ticks ? settings.virtual_deadline_ticks : UINT64_MAX;
+        const auto end_ticks = settings.virtual_deadline_ticks.value_or(UINT64_MAX);
         const auto stop_requested = [&] {
             return (interrupted && interrupted()) ||
-                   (settings.virtual_deadline_ticks && win_emu.virtual_time_ticks() >= end_ticks);
+                   (settings.virtual_deadline_ticks.has_value() && win_emu.virtual_time_ticks() >= end_ticks);
         };
-        win_emu.set_virtual_time_limit(settings.virtual_deadline_ticks ? end_ticks : 0);
+        win_emu.set_virtual_time_limit(settings.virtual_deadline_ticks.value_or(0));
         const auto time_limit_guard = utils::finally([&] { win_emu.set_virtual_time_limit(0); });
         win_emu.settle_initial_debugger_state();
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
@@ -501,7 +501,7 @@ namespace sogen::ttd
             active_recording_emulator = previous_emulator;
             active_recording = previous_recorder;
         });
-        if (!settings.checkpoint_interval && !settings.virtual_deadline_ticks)
+        if (!settings.checkpoint_interval && !settings.virtual_deadline_ticks.has_value())
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
         }
@@ -518,7 +518,7 @@ namespace sogen::ttd
                     break;
                 }
                 auto budget = std::min(interval, end - before);
-                if (settings.virtual_deadline_ticks)
+                if (settings.virtual_deadline_ticks.has_value())
                 {
                     budget = std::min(budget, end_ticks - win_emu.virtual_time_ticks());
                 }
@@ -537,8 +537,12 @@ namespace sogen::ttd
                 }
             }
         }
-        trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(win_emu.virtual_time_ticks()));
-        const auto elapsed_ticks = win_emu.virtual_time_ticks() - start_ticks;
+        const auto local_end_ticks = win_emu.virtual_time_ticks();
+        const auto global_end_ticks =
+            settings.virtual_clock_origin_ticks +
+            std::min(local_end_ticks, UINT64_MAX - settings.virtual_clock_origin_ticks);
+        trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(global_end_ticks));
+        const auto elapsed_ticks = local_end_ticks - start_ticks;
         const auto frequency = win_emu.virtual_time_frequency();
         trace_recorder.set_manifest("virtual_clock_elapsed_ns",
                                     std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 +
