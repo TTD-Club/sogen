@@ -373,13 +373,6 @@ namespace sogen::ttd
         }
         // Without execute events, instructions are still looked at for RDRAND and RDSEED.
         const auto record_execute = [this](const uint64_t address, const size_t size) {
-            // External debugger/process-manager setup can still mutate the process after the recorder is installed.
-            // Snapshot position zero only when the first guest instruction is ready to run, so those mutations are
-            // part of the initial state rather than unreplayable step-zero side effects.
-            if (checkpoints_.empty())
-            {
-                write_checkpoint(0);
-            }
             const auto length = executed_size(emu_, address, size);
             if (!tracks_instructions_)
             {
@@ -471,6 +464,7 @@ namespace sogen::ttd
             entry.unload_event_number = header_.event_count;
             loaded_modules_.erase(loaded);
         });
+        emu_.before_next_instruction([this] { write_checkpoint(0); });
     }
 
     void recorder::add_module(const mapped_module& mod)
@@ -1246,6 +1240,7 @@ namespace sogen::ttd
         {
             return;
         }
+        emu_.cancel_before_next_instruction();
         if (checkpoints_.empty())
         {
             write_checkpoint(emu_.get_executed_instructions());

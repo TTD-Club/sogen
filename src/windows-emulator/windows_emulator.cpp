@@ -1557,6 +1557,16 @@ namespace sogen
         return switch_to_thread(*this, vcpu, *thread, true);
     }
 
+    void windows_emulator::before_next_instruction(std::function<void()> callback)
+    {
+        this->before_next_instruction_ = std::move(callback);
+    }
+
+    void windows_emulator::cancel_before_next_instruction()
+    {
+        this->before_next_instruction_ = {};
+    }
+
     void windows_emulator::on_instruction_execution(vcpu_context& vcpu, const uint64_t address, const size_t size)
     {
         auto& thread = vcpu.thread();
@@ -1564,6 +1574,12 @@ namespace sogen
         if (!thread.callback_stack.empty() && address == this->process.zw_callback_return)
         {
             thread.callback_return_rax = this->abi().return_value(vcpu.cpu);
+        }
+
+        if (this->before_next_instruction_)
+        {
+            auto callback = std::exchange(this->before_next_instruction_, {});
+            callback();
         }
 
         // Yielding stops the CPU before this instruction runs; it executes (and is counted) when the thread resumes.

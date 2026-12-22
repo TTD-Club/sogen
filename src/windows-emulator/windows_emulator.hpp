@@ -797,6 +797,10 @@ namespace sogen
         void setup_process_if_necessary();
         // Completes create-process debugger handshakes before a recording snapshots position zero.
         void settle_initial_debugger_state();
+        // Runs once immediately before the next instruction is accounted or executed. Intended for snapshots that
+        // must include host-side setup completed while the process was stopped.
+        void before_next_instruction(std::function<void()> callback);
+        void cancel_before_next_instruction();
 
         void start(size_t count = 0);
         void stop();
@@ -965,6 +969,7 @@ namespace sogen
         std::atomic_bool should_stop{false};
         std::atomic_bool page_protection_check_due_{false};
         bool thread_stacks_committed_in_full_{false};
+        std::function<void()> before_next_instruction_{};
 
         // The emulator kernel lock: held by all code touching shared kernel state,
         // released while guest code executes (docs/multi-vcpu-design.md, section 7).
