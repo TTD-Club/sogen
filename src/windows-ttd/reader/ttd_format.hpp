@@ -140,6 +140,9 @@ namespace sogen::ttd
         // Platform-neutral guest-visible socket and DNS observations. Native POSIX recorders populate this independently
         // of the replay transcript so offline tools can query network intent without JSONL or PCAP sidecars.
         native_network_events = 25,
+        // Per checkpoint, the exact event and memory-map boundaries captured in its state (see checkpoint_state_boundary);
+        // size = entry count. Traces without this section use the legacy position-only approximation.
+        checkpoint_state_boundaries = 26,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -429,6 +432,15 @@ namespace sogen::ttd
         uint64_t base{no_base_checkpoint};
     };
 
+    // The recorder's exact progress when it captured one checkpoint. Changes made later at the same instruction
+    // position are outside that state and must be replayed after restoring it.
+    struct checkpoint_state_boundary
+    {
+        uint64_t event_number{};
+        uint64_t mapping_change_count{};
+        uint64_t memory_region_count{};
+    };
+
     struct page_entry
     {
         uint64_t page{};
@@ -471,6 +483,7 @@ namespace sogen::ttd
     static_assert(sizeof(section_entry) == 24);
     static_assert(sizeof(chunk_entry) == 48);
     static_assert(sizeof(checkpoint_entry) == 32);
+    static_assert(sizeof(checkpoint_state_boundary) == 24);
     static_assert(sizeof(page_entry) == 16);
     static_assert(sizeof(page_block) == 32);
     static_assert(sizeof(ui_input_entry) == 56);
