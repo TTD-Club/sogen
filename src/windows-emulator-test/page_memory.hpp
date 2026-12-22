@@ -5,6 +5,8 @@ namespace sogen::test
     class page_memory final : public memory_interface
     {
       public:
+        mutable std::function<void()> before_read{};
+
         void read_memory(const uint64_t address, void* data, const size_t size) const override
         {
             if (!this->try_read_memory(address, data, size))
@@ -15,6 +17,11 @@ namespace sogen::test
 
         bool try_read_memory(const uint64_t address, void* data, const size_t size) const override
         {
+            if (this->before_read)
+            {
+                auto callback = std::move(this->before_read);
+                callback();
+            }
             auto* destination = static_cast<std::byte*>(data);
 
             for (size_t i = 0; i < size; ++i)
