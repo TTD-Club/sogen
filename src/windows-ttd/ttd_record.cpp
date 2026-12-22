@@ -351,7 +351,6 @@ namespace sogen::ttd
         // Before the first checkpoint, whose sockets are then recorded ones.
         network_recording_.tap = install_network_tap(emu_);
         network_recording_.tap->start_recording(network_inputs_);
-        write_checkpoint(emu_.get_executed_instructions());
 
         auto& cpu = emu_.emu();
         if (access_mask & static_cast<uint64_t>(access_kind::write))
@@ -374,6 +373,13 @@ namespace sogen::ttd
         }
         // Without execute events, instructions are still looked at for RDRAND and RDSEED.
         const auto record_execute = [this](const uint64_t address, const size_t size) {
+            // External debugger/process-manager setup can still mutate the process after the recorder is installed.
+            // Snapshot position zero only when the first guest instruction is ready to run, so those mutations are
+            // part of the initial state rather than unreplayable step-zero side effects.
+            if (checkpoints_.empty())
+            {
+                write_checkpoint(emu_.get_executed_instructions());
+            }
             const auto length = executed_size(emu_, address, size);
             if (!tracks_instructions_)
             {
@@ -423,6 +429,10 @@ namespace sogen::ttd
         if (ui_)
         {
             ui_->start_recording([this](const ui_event& event) {
+                if (checkpoints_.empty())
+                {
+                    return;
+                }
                 ui_inputs_.push_back({.checkpoint = checkpoints_.size() - 1,
                                       .event_number = header_.event_count,
                                       .step = emu_.get_executed_instructions(),
@@ -1235,6 +1245,10 @@ namespace sogen::ttd
         if (finished_)
         {
             return;
+        }
+        if (checkpoints_.empty())
+        {
+            write_checkpoint(emu_.get_executed_instructions());
         }
         finished_ = true;
         if (network_recording_.tap)
