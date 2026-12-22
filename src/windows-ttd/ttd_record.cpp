@@ -378,7 +378,7 @@ namespace sogen::ttd
             // part of the initial state rather than unreplayable step-zero side effects.
             if (checkpoints_.empty())
             {
-                write_checkpoint(emu_.get_executed_instructions());
+                write_checkpoint(0);
             }
             const auto length = executed_size(emu_, address, size);
             if (!tracks_instructions_)
