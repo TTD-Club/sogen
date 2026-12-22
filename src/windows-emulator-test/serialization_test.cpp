@@ -124,7 +124,9 @@ namespace sogen::test
 
         source_memory.before_read = [&] { ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read_write)); };
         utils::buffer_serializer serialized{};
-        source.serialize_memory_state(serialized, false);
+        const auto contents_offset = source.serialize_memory_state(serialized, false);
+        EXPECT_TRUE(std::ranges::equal(original_layout.get_buffer(),
+                                       std::span(serialized.get_buffer()).first(contents_offset)));
 
         utils::buffer_serializer changed_layout{};
         source.serialize_memory_state(changed_layout, true);
