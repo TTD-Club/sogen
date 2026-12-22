@@ -873,6 +873,12 @@ namespace sogen
 
     void linux_emulator::on_instruction_execution(const uint64_t address)
     {
+        if (this->clock().expired())
+        {
+            // A patched wait can consume the remaining observation window inside one backend run.
+            this->emu().stop();
+            return;
+        }
         this->current_instruction_address_ = address;
         ++this->executed_instructions_;
         this->clock().count_instruction();
