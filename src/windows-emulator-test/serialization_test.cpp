@@ -83,6 +83,27 @@ namespace sogen::test
         dump_and_expect_equal("SerializedDataIsReproducible", serializer1.get_buffer(), serializer2.get_buffer());
     }
 
+    TEST(SerializationTest, ApplicationEnvironmentIsCanonicalAfterRoundTrip)
+    {
+        application_settings source{};
+        for (const auto* name : {u"USERNAME", u"USERPROFILE", u"APPDATA", u"LOCALAPPDATA", u"TEMP", u"TMP", u"COMPUTERNAME",
+                                 u"USERDOMAIN", u"LOGONSERVER", u"HOMEDRIVE", u"HOMEPATH"})
+        {
+            source.environment.emplace(name, u"value");
+        }
+
+        utils::buffer_serializer first{};
+        source.serialize(first);
+
+        application_settings restored{};
+        utils::buffer_deserializer deserializer{first};
+        restored.deserialize(deserializer);
+        utils::buffer_serializer second{};
+        restored.serialize(second);
+
+        EXPECT_EQ(first.get_buffer(), second.get_buffer());
+    }
+
     TEST(SerializationTest, EmulationIsReproducible)
     {
         utils::buffer_serializer serializer1{};

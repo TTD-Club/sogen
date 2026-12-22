@@ -88,7 +88,21 @@ namespace sogen
             buffer.write(this->working_directory);
             buffer.write_vector(this->arguments);
             buffer.write_optional(this->command_line);
-            buffer.write_map(this->environment);
+            std::vector<const decltype(this->environment)::value_type*> variables;
+            variables.reserve(this->environment.size());
+            for (const auto& variable : this->environment)
+            {
+                variables.push_back(&variable);
+            }
+            std::ranges::sort(variables, [](const auto* left, const auto* right) {
+                return utils::insensitive_u16string_less{}(left->first, right->first);
+            });
+            buffer.write<uint64_t>(variables.size());
+            for (const auto* variable : variables)
+            {
+                buffer.write(variable->first);
+                buffer.write(variable->second);
+            }
             buffer.write(this->process_id);
             buffer.write(this->thread_id);
         }
