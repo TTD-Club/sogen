@@ -234,6 +234,7 @@ namespace sogen
                            const std::shared_ptr<network::native_network_reporter>& network_reporter,
                            const std::shared_ptr<network::native_pcap_writer>& network_pcap)
         {
+            const auto trace_start_ticks = emu.clock().ticks();
             ttd::native_recorder recorder(
                 emu.emu(), trace_path,
                 {.access_mask = recorded_kinds(options),
@@ -260,7 +261,7 @@ namespace sogen
                               {"clock", options.virtual_clock_rate ? "instruction-virtual-v1" : "host"},
                               {"virtual_clock_rate", std::to_string(options.virtual_clock_rate)},
                               {"virtual_clock_limit_seconds", std::to_string(options.max_virtual_seconds)},
-                              {"virtual_clock_start_ticks", std::to_string(emu.clock().ticks())}},
+                              {"virtual_clock_start_ticks", std::to_string(trace_start_ticks)}},
                  .save_state = [&emu] { return save_checkpoint(emu); },
                  .current_thread =
                      [&emu]() -> std::optional<ttd::native_thread_info> {
@@ -489,8 +490,15 @@ namespace sogen
             emu.memory.remove_memory_callback(allocate_callback);
             emu.memory.remove_memory_callback(protect_callback);
             emu.memory.remove_memory_callback(release_callback);
-            recorder.set_manifest("virtual_clock_end_ticks", std::to_string(emu.clock().ticks()));
-            recorder.set_manifest("virtual_clock_elapsed_ns", std::to_string(emu.clock().elapsed_nanoseconds()));
+            const auto trace_end_ticks = emu.clock().ticks();
+            const auto trace_elapsed_ticks = trace_end_ticks - trace_start_ticks;
+            const auto clock_frequency = emu.clock().frequency();
+            const auto trace_elapsed_ns =
+                clock_frequency ? (trace_elapsed_ticks / clock_frequency) * 1'000'000'000 +
+                                      (trace_elapsed_ticks % clock_frequency) * 1'000'000'000 / clock_frequency
+                                : 0;
+            recorder.set_manifest("virtual_clock_end_ticks", std::to_string(trace_end_ticks));
+            recorder.set_manifest("virtual_clock_elapsed_ns", std::to_string(trace_elapsed_ns));
             recorder.finish();
             std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
                         recorder.event_count(), trace_path.string().c_str());

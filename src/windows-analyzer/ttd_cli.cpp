@@ -695,7 +695,7 @@ namespace sogen::ttd
 
     void record(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted)
     {
-        const auto max_virtual_ticks =
+        const auto virtual_deadline_ticks =
             options.max_virtual_seconds && options.virtual_clock_rate > UINT64_MAX / options.max_virtual_seconds
                 ? throw std::runtime_error("TTD virtual-time limit overflows the clock")
                 : options.max_virtual_seconds * options.virtual_clock_rate;
@@ -705,7 +705,7 @@ namespace sogen::ttd
                         .access_mask = recorded_kinds(options),
                         .checkpoint_interval = options.no_checkpoints ? 0 : options.checkpoint_interval,
                         .max_instructions = options.max_instructions,
-                        .max_virtual_ticks = max_virtual_ticks,
+                        .virtual_deadline_ticks = virtual_deadline_ticks,
                         .manifest = {{"tool", "analyzer"},
                                      {"platform", "windows"},
                                      {"architecture", "x86_64"},
