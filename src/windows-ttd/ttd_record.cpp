@@ -1000,10 +1000,11 @@ namespace sogen::ttd
         }
     }
 
-    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset) const
+    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset,
+                                                               const std::function<void()>& capture_memory) const
     {
         utils::buffer_serializer serializer{};
-        emu_.serialize_without_memory_contents(serializer, memory_offset);
+        emu_.serialize_without_memory_contents(serializer, memory_offset, capture_memory);
         return {.objects = std::make_shared<const std::vector<std::byte>>(serializer.move_buffer()),
                 .pages = pages_.size(),
                 .mapping_changes = mapping_changes_.size()};
@@ -1076,14 +1077,15 @@ namespace sogen::ttd
         const auto index = static_cast<uint64_t>(checkpoints_.size());
         const auto [level, distance] = checkpoint_level(index, checkpoints_per_level, checkpoint_levels);
         auto pages = changed_pages(page_bases_[level]);
-        size_t memory_offset{};
-        auto current = current_page_base(memory_offset);
-        checkpoint_memory_offsets_.push_back(memory_offset);
         std::vector<std::byte> contents(pages.size() * page_size);
-        for (size_t i = 0; i < pages.size(); ++i)
-        {
-            emu_.memory.read_memory(pages[i], contents.data() + (i * page_size), page_size);
-        }
+        size_t memory_offset{};
+        auto current = current_page_base(memory_offset, [&] {
+            for (size_t i = 0; i < pages.size(); ++i)
+            {
+                emu_.memory.read_memory(pages[i], contents.data() + (i * page_size), page_size);
+            }
+        });
+        checkpoint_memory_offsets_.push_back(memory_offset);
 
         std::vector<bulk_block> between{};
         if (distance <= bulk_reference_span)

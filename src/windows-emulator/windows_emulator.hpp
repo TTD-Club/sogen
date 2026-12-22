@@ -817,6 +817,9 @@ namespace sogen
         // The same state without the contents of committed guest memory, which a restore takes from `pages`.
         void serialize_without_memory_contents(utils::buffer_serializer& buffer) const;
         void serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset) const;
+        // Runs `capture_memory` after serializing the memory layout and before serializing later object state.
+        void serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                               const std::function<void()>& capture_memory) const;
         void deserialize_without_memory_contents(utils::buffer_deserializer& buffer, const restored_page_source& pages);
 
         void save_snapshot();
@@ -1024,7 +1027,8 @@ namespace sogen
 
         void register_factories(utils::buffer_deserializer& buffer);
         void serialize_state(utils::buffer_serializer& buffer, bool memory_contents, size_t* memory_offset = nullptr,
-                             std::pair<size_t, size_t>* memory_contents_range = nullptr) const;
+                             std::pair<size_t, size_t>* memory_contents_range = nullptr,
+                             const std::function<void()>& capture_memory = {}) const;
         void deserialize_state(utils::buffer_deserializer& buffer, const std::function<void()>& restore_memory);
         void ensure_serialization_support() const;
         void idle_secondary_vcpus();

@@ -3555,6 +3555,11 @@ namespace sogen
     {
         this->serialize_state(buffer, false, &memory_offset);
     }
+    void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                                             const std::function<void()>& capture_memory) const
+    {
+        this->serialize_state(buffer, false, &memory_offset, nullptr, capture_memory);
+    }
 
     void windows_emulator::deserialize(utils::buffer_deserializer& buffer)
     {
@@ -3567,7 +3572,8 @@ namespace sogen
     }
 
     void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset,
-                                           std::pair<size_t, size_t>* memory_contents_range) const
+                                           std::pair<size_t, size_t>* memory_contents_range,
+                                           const std::function<void()>& capture_memory) const
     {
         this->ensure_serialization_support();
         for (uint32_t i = 1; i < this->vcpu_count_; ++i)
@@ -3601,6 +3607,10 @@ namespace sogen
         if (memory_contents_range)
         {
             *memory_contents_range = {contents_begin, buffer.size()};
+        }
+        if (capture_memory)
+        {
+            capture_memory();
         }
         this->mod_manager.serialize(buffer);
         this->dispatcher.serialize(buffer);
