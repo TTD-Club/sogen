@@ -33,6 +33,16 @@ namespace sogen
             return serializer.move_buffer();
         }
 
+        std::vector<std::byte> create_emulator_state_without_memory_contents(const windows_emulator& win_emu,
+                                                                             const size_t expected_size,
+                                                                             std::vector<std::byte> storage)
+        {
+            utils::buffer_serializer serializer{std::move(storage)};
+            serializer.reserve(expected_size);
+            win_emu.serialize_without_memory_contents(serializer);
+            return serializer.move_buffer();
+        }
+
         void load_emulator_state(windows_emulator& win_emu, const std::span<const std::byte> state)
         {
             utils::buffer_deserializer deserializer{state};

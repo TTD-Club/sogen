@@ -580,6 +580,14 @@ namespace sogen::ttd
                 }
                 native_replay_inputs_ = decode_native_replay_inputs(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::external_states)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                external_states_ = decode_external_states(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::native_network_events)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -653,6 +661,12 @@ namespace sogen::ttd
             {
                 throw std::runtime_error("Invalid TTD checkpoint state boundaries");
             }
+        }
+        if (std::ranges::any_of(external_states_.entries, [&](const external_state_entry& entry) {
+                return entry.step > metadata_.instruction_count || entry.event_number > metadata_.event_count || entry.state.empty();
+            }))
+        {
+            throw std::runtime_error("Invalid TTD external states");
         }
         if (!page_checkpoint_indices.empty())
         {

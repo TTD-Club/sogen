@@ -2136,6 +2136,69 @@ namespace sogen::ttd
         return result;
     }
 
+    std::vector<std::byte> encode_external_states(const external_states& states)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, states.entries.size());
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (const auto& entry : states.entries)
+        {
+            if (entry.step < previous_step || entry.event_number < previous_event)
+            {
+                throw std::runtime_error("External states are not monotonic");
+            }
+            put_varint(raw, entry.step - previous_step);
+            put_varint(raw, entry.event_number - previous_event);
+            previous_step = entry.step;
+            previous_event = entry.event_number;
+            put_varint(raw, entry.state.size());
+            raw.insert(raw.end(), entry.state.begin(), entry.state.end());
+        }
+        return compress_table(raw, "external states");
+    }
+
+    external_states decode_external_states(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        external_states result{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD external states");
+        }
+        result.entries.reserve(static_cast<size_t>(count));
+        uint64_t step{};
+        uint64_t event_number{};
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            const auto step_delta = reader.varint();
+            if (step_delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD external state position");
+            }
+            step += step_delta;
+            const auto event_delta = reader.varint();
+            if (event_delta > UINT64_MAX - event_number)
+            {
+                throw std::runtime_error("Invalid TTD external state event number");
+            }
+            event_number += event_delta;
+            const auto state = reader.bytes(reader.varint());
+            result.entries.push_back({
+                .step = step,
+                .event_number = event_number,
+                .state = {state.begin(), state.end()},
+            });
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD external states");
+        }
+        return result;
+    }
+
     std::vector<std::byte> encode_native_network_records(const native_network_records& records)
     {
         std::vector<std::byte> raw{};
