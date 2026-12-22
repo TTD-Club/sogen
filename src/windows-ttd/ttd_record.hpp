@@ -279,7 +279,7 @@ namespace sogen::ttd
 
         // Entry k: as base_states_.
         std::vector<page_checkpoint_base> page_bases_{};
-        page_checkpoint_base current_page_base(size_t& memory_offset) const;
+        page_checkpoint_base current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory = {}) const;
         // The addresses of the committed pages that guest or host writes or mapping changes touched since `base`.
         std::vector<uint64_t> changed_pages(const page_checkpoint_base& base) const;
         void write_page_checkpoint(uint64_t step);
