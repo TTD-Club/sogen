@@ -50,9 +50,16 @@ namespace sogen::ttd
                     << "/0x" << std::hex << argument;
             throw divergence(next_, message.str());
         }
-        for (const auto& effect : input.effects)
+        for (size_t effect_index = 0; effect_index < input.effects.size(); ++effect_index)
         {
-            settings_.apply_effect(effect);
+            try
+            {
+                settings_.apply_effect(input.effects[effect_index]);
+            }
+            catch (const std::exception& error)
+            {
+                throw divergence(next_, "effect " + std::to_string(effect_index) + " failed: " + error.what());
+            }
         }
         settings_.restore_state(input.state);
         ++next_;

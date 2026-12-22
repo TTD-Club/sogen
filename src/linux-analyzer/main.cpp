@@ -504,7 +504,16 @@ namespace sogen
             }
             if (!applied)
             {
-                throw std::runtime_error("Linux TTD replay could not apply a recorded memory effect");
+                auto detail = std::string{"Linux TTD replay could not apply recorded memory effect kind "} +
+                              std::to_string(static_cast<uint8_t>(effect.kind)) + " at " +
+                              std::to_string(effect.address) + " with size " + std::to_string(effect.size);
+                if (const auto mapped = emu.memory.get_region_info(effect.address))
+                {
+                    detail += "; existing region starts at " + std::to_string(mapped->start) + " with size " +
+                              std::to_string(mapped->length) + " and protection " +
+                              std::to_string(static_cast<uint8_t>(mapped->permissions));
+                }
+                throw std::runtime_error(detail);
             }
         }
 

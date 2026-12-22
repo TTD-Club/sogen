@@ -497,6 +497,16 @@ namespace sogen
         this->mmap_base_ = this->layout_.default_mmap_base;
     }
 
+    void posix_memory_manager::release_all_memory()
+    {
+        const auto released = this->mapped_regions_;
+        this->unmap_all_memory();
+        for (const auto& [address, region] : released)
+        {
+            this->notify_memory_release(address, region.length);
+        }
+    }
+
     uint64_t posix_memory_manager::find_free_allocation_base(const size_t size, const uint64_t start) const
     {
         uint64_t start_address = std::max(this->layout_.min_mmap_address, start ? start : this->mmap_base_);
