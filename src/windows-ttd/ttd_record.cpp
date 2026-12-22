@@ -1112,6 +1112,16 @@ namespace sogen::ttd
             write_page_checkpoint(step);
             return;
         }
+        // Capture the page-delta reference before the full state reads memory. A backend read may synchronously change
+        // region protections; the initial full checkpoint deliberately retains its pre-read layout, so its reference
+        // must retain that exact layout too.
+        std::optional<page_checkpoint_base> initial_page_base{};
+        size_t initial_page_base_memory_offset{};
+        if (page_checkpoints_)
+        {
+            initial_page_base = current_page_base(initial_page_base_memory_offset);
+        }
+
         // A little headroom over the previous state covers ordinary growth without a reallocation.
         const auto expected_size = base_states_.empty() ? 0 : base_states_.front()->size() + base_states_.front()->size() / 16;
         std::vector<std::byte> storage{};
@@ -1145,8 +1155,11 @@ namespace sogen::ttd
                                               [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level); });
             if (page_checkpoints_)
             {
-                size_t objects_memory_offset{};
-                page_bases_.assign(checkpoint_levels, current_page_base(objects_memory_offset));
+                if (!initial_page_base || initial_page_base_memory_offset != memory_offset)
+                {
+                    throw std::runtime_error("Initial TTD page checkpoint layout is inconsistent");
+                }
+                page_bases_.assign(checkpoint_levels, *initial_page_base);
             }
             else
             {

@@ -119,9 +119,16 @@ namespace sogen::test
         marker.fill(std::byte{0x5a});
         source.write_memory(base + half, marker.data(), marker.size());
 
+        utils::buffer_serializer original_layout{};
+        source.serialize_memory_state(original_layout, true);
+
         source_memory.before_read = [&] { ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read_write)); };
         utils::buffer_serializer serialized{};
         source.serialize_memory_state(serialized, false);
+
+        utils::buffer_serializer changed_layout{};
+        source.serialize_memory_state(changed_layout, true);
+        EXPECT_NE(original_layout.get_buffer(), changed_layout.get_buffer());
 
         page_memory restored_memory{};
         memory_manager restored{restored_memory};
@@ -133,6 +140,9 @@ namespace sogen::test
         restored.read_memory(base + half, observed.data(), observed.size());
         EXPECT_EQ(observed, marker);
         EXPECT_EQ(restored.get_committed_regions(base).size(), 2u);
+        utils::buffer_serializer restored_layout{};
+        restored.serialize_memory_state(restored_layout, true);
+        EXPECT_EQ(restored_layout.get_buffer(), original_layout.get_buffer());
     }
 
     TEST(SerializationTest, EmulationIsReproducible)
