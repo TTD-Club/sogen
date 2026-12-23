@@ -278,6 +278,12 @@ namespace sogen
         std::optional<uint64_t> caller_rip{};
         std::optional<std::string> caller_module{};
         std::optional<std::string> caller_function{};
+        std::optional<uint32_t> hard_error_status{};
+        std::optional<uint32_t> hard_error_parameter_count{};
+        std::optional<uint32_t> hard_error_unicode_mask{};
+        std::optional<uint64_t> hard_error_parameters{};
+        std::optional<uint32_t> hard_error_response_option{};
+        std::optional<uint64_t> hard_error_response{};
     };
 
     struct foreign_module_read_event : observation_event
