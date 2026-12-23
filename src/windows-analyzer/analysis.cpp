@@ -772,6 +772,24 @@ namespace sogen
             c.emit_observation<rdtscp_event>();
         }
 
+        void populate_syscall_event(analysis_context& c, syscall_event& event, const uint32_t syscall_id,
+                                    const std::string_view syscall_name)
+        {
+            event.syscall_id = syscall_id;
+            event.syscall_name = std::string(syscall_name);
+            if (syscall_name != "NtRaiseHardError")
+            {
+                return;
+            }
+
+            event.hard_error_status = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 0));
+            event.hard_error_parameter_count = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 1));
+            event.hard_error_unicode_mask = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 2));
+            event.hard_error_parameters = get_traced_argument(*c.win_emu, 3);
+            event.hard_error_response_option = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 4));
+            event.hard_error_response = get_traced_argument(*c.win_emu, 5);
+        }
+
         emulator_callbacks::continuation handle_syscall(analysis_context& c, const uint32_t syscall_id, const std::string_view syscall_name)
         {
             if (syscall_name != "NtQuerySystemInformation" && syscall_name != "NtQueryInformationProcess" &&
@@ -814,8 +832,7 @@ namespace sogen
                 c.emit_observation<syscall_event>([&](auto& event) {
                     event.call_count = call_count;
                     event.classification = syscall_classification::inline_syscall;
-                    event.syscall_id = syscall_id;
-                    event.syscall_name = std::string(syscall_name);
+                    populate_syscall_event(c, event, syscall_id, syscall_name);
                 });
 
                 if (break_before_traced_syscall(c, call_count, address))
@@ -844,8 +861,7 @@ namespace sogen
                     c.emit_observation<syscall_event>([&](auto& event) {
                         event.call_count = call_count;
                         event.classification = syscall_classification::regular;
-                        event.syscall_id = syscall_id;
-                        event.syscall_name = std::string(syscall_name);
+                        populate_syscall_event(c, event, syscall_id, syscall_name);
                         event.caller_rip = return_address;
                         event.caller_module = caller_context.module_name;
                         event.caller_function = caller_context.function;
@@ -865,8 +881,7 @@ namespace sogen
                 c.emit_observation<syscall_event>([&](auto& event) {
                     event.call_count = call_count;
                     event.classification = syscall_classification::crafted_out_of_line;
-                    event.syscall_id = syscall_id;
-                    event.syscall_name = std::string(syscall_name);
+                    populate_syscall_event(c, event, syscall_id, syscall_name);
                     event.caller_rip = previous_ip;
                     event.caller_module = caller_context.module_name;
                     event.caller_function = caller_context.function;

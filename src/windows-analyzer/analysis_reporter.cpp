@@ -593,6 +593,15 @@ namespace sogen
                 object.optional_hex_field("callerRip", event.caller_rip);
                 object.optional_string_field("callerMod", event.caller_module);
                 object.optional_string_field("callerFn", event.caller_function);
+                if (event.hard_error_status.has_value())
+                {
+                    object.hex_field("errorStatus", *event.hard_error_status);
+                    object.field("numberOfParameters", *event.hard_error_parameter_count);
+                    object.field("unicodeStringParameterMask", *event.hard_error_unicode_mask);
+                    object.hex_field("parameters", *event.hard_error_parameters);
+                    object.field("validResponseOptions", *event.hard_error_response_option);
+                    object.hex_field("response", *event.hard_error_response);
+                }
             }
 
             static void write_fields(json_object_builder& object, const foreign_module_read_event& event)
