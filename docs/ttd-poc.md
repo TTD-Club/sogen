@@ -147,6 +147,7 @@ recorded window input.
 | Target | Headers | Needs | Provides |
 | --- | --- | --- | --- |
 | `windows-ttd-reader` | `ttd_trace.hpp`, `ttd_format.hpp`, `ttd_chunk.hpp` | `emulator-common` (zstd) | `ttd::trace` and every query that does not replay: accesses, `memory_at`, calls, `calls_to`, `indirect_branches`, `exceptions`, modules, threads, syscalls, ids |
+| `ttd-recorder` | `native_ttd_recorder.hpp` | the reader, `emulator`, `disassembler` | backend-neutral architectural recording plus optional module, thread, syscall, and memory-map observations |
 | `windows-ttd-view` | `ttd_view.hpp` | the reader, `emulator`, `unicorn-emulator` | `ttd::cpu_view` (`Trace.cpu_at`): registers at a position on a standalone Unicorn CPU; `ttd::cpu_views_at` (`Trace.cpu_at_many`) for many positions, one replay per snapshot interval |
 | `windows-ttd` | `ttd_record.hpp`, `ttd_session.hpp`, scans | both, `windows-emulator` | recording, replay (`seek`, `run_to`, `replay_to_end`), keyframes, replay scans |
 
@@ -154,8 +155,9 @@ recorded window input.
 (`ttd_keyframes.hpp`, included by `ttd_session.hpp`), so a reader-only build that calls them fails to compile; the
 reader only holds the store's pointer (`trace::keyframes_slot`). A `trace` is not thread-safe (one file stream,
 caches, the view's CPU): open one per thread or cursor, which reads only the tables (about 25 ms for a 189 MB trace).
-`src/windows-ttd/inspect` (`ttd-inspect TRACE [exceptions | calls-to ADDRESS | branches ADDRESS SIZE [jumps]]`)
-is a reader-only consumer. The long operations take a `ttd::operation_control`: `interrupted()` returning true
+`src/windows-ttd/inspect` (`ttd-inspect TRACE [manifest | modules | syscalls | threads | events FIRST [COUNT] |
+memory POSITION ADDRESS SIZE | exceptions | calls-to ADDRESS | branches ADDRESS SIZE [jumps]]`) is a reader-only consumer.
+The long operations take a `ttd::operation_control`: `interrupted()` returning true
 makes them throw `ttd::operation_cancelled`, and `progress(done, total)` reports work done; both run on the
 calling thread (`prepare_keyframes` polls them while its workers run, so they need not be thread-safe). In Python,
 `Trace.prepare_seeks(emulators, interrupted=..., progress=...)` raises `ttd.OperationCancelled`.
@@ -185,6 +187,64 @@ analyzer --ttd-replay dll.sogttd --ttd-seek 8493589 --ttd-dump-image unpacked-dl
 analyzer --ttd-replay sample.sogttd --ttd-strings strings.tsv -e root c:/sample.exe
 python3 tools/ttd_taint.py sample.sogttd --taint input:0x140002000:35 --register rax
 ```
+
+Linux and macOS analyzers can record the same indexed access container:
+
+```sh
+EMULATOR_LINUX=1 analyzer --root linux-root --ttd-record linux.sogttd \
+  --ttd-checkpoint-interval 500000 ./sample
+EMULATOR_MACOS=1 EMULATOR_UNICORN_TCG_BUFFER_MB=256 analyzer --root macos-root \
+  --writable-path /tmp ./macos-run-tmp --ttd-record macos.sogttd \
+  --ttd-checkpoint-interval 500000 ./sample
+EMULATOR_LINUX=1 analyzer --root linux-root --ttd-replay linux.sogttd ./sample
+EMULATOR_MACOS=1 EMULATOR_UNICORN_TCG_BUFFER_MB=256 analyzer --root macos-root \
+  --writable-path /tmp ./macos-run-tmp --ttd-replay macos.sogttd ./sample
+ttd-inspect linux.sogttd
+ttd-inspect linux.sogttd manifest
+ttd-inspect linux.sogttd modules
+ttd-inspect linux.sogttd syscalls
+ttd-inspect linux.sogttd threads
+ttd-inspect linux.sogttd events 0 10
+ttd-inspect linux.sogttd memory 1000 0x401000 32
+
+```
+
+These POSIX traces record exact execute/read/write/host-write events, register snapshots, memory-map changes, and the
+semantic observations supplied by each emulator. Checkpoints contain complete CPU, emulator-control, and mapped-memory
+state. An ordered native-input transcript records every syscall boundary, hardware timestamp input, and macOS lazy
+shared-cache fault, including ordered guest-memory/mapping effects and the resulting control state. `--ttd-replay`
+restores the first checkpoint, executes guest instructions between those
+boundaries without repeating host I/O, applies the recorded effects, and compares complete state at every checkpoint.
+The manifest advertises `replay=deterministic-v1`, `nondeterministic_inputs=native-inputs-v1`, and a platform-specific
+`checkpoint_state`. The shared indexed reader remains platform-neutral; Linux and macOS analyzers alone interpret
+their opaque platform state.
+
+macOS `fork` and `posix_spawn` descendants are recorded as process-scoped sidecars beside the requested trace:
+`NAME.pid-PID.sogttd`. Every sidecar identifies its process and parent in its manifest; `process_trace_naming` and
+`trace_group` make the set discoverable without merging distinct address spaces. `--writable-path GUEST HOST` maps only
+explicit scratch paths writable and leaves the shared root read-only. Process trees can hold several Unicorn backends
+while parents are suspended; `EMULATOR_UNICORN_TCG_BUFFER_MB` configures each backend's translation cache when the
+2-GiB single-process default would exceed the host address-space limit.
+
+The macOS emulator schedules libdispatch workqueue and workloop requests on one deterministic secondary-thread
+executor. It uses the registered `start_wqthread` entry point, Darwin's pthread stack/TSD layout, `kevent_qos_s`
+delivery, workloop IDs, per-thread Mach ports and `WQOPS_THREAD_*_RETURN` parking contract. Immediately runnable threads
+created through `bsdthread_create` use the same executor and return through `bsdthread_terminate`; this covers
+asynchronous resolver work without running guest threads concurrently. The executor intentionally serializes workers:
+traces retain real userspace worker execution and thread identities without introducing host scheduling nondeterminism.
+This is not a model of simultaneous CPU execution.
+
+Linux and macOS native networking accepts explicit `offline`, `egress`, and `live` policy. TCP and UDP support IPv4 and
+IPv6, semantic DNS/mDNS intent, poll plus epoll/kqueue readiness, common socket options, socket pairs, and live-mode
+bind/listen/accept. Raw sockets fail closed. Network answers and complete syscall effects are replay inputs, while
+`native-network-v1` semantic events are embedded for indexed offline queries. Unix-domain socket pairs are modeled;
+named Unix-domain services remain unavailable rather than reaching arbitrary host services. Linux and macOS forked
+processes receive separate deterministic trace sidecars.
+
+The trace manifest records only Sogen's generic `network=offline|egress|live` execution policy. Deployment-specific
+routing labels such as NAT or Tor belong to the orchestrator and are neither accepted by the analyzer nor encoded in
+the trace. A host DNS relay is supplied explicitly through the generic `--dns-proxy IP:PORT` option; Sogen does not
+read orchestrator-specific environment variables.
 
 The application and root for replay must match the recording. `--ttd-seek N`
 restores the nearest checkpoint at or before `N` and executes the remaining

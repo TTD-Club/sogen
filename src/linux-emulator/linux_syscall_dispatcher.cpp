@@ -98,6 +98,10 @@ namespace sogen
     // Tier 2 — threading
     void sys_clone(const linux_syscall_context& c);
     void sys_futex(const linux_syscall_context& c);
+    void sys_clone3(const linux_syscall_context& c);
+    void sys_fork(const linux_syscall_context& c);
+    void sys_vfork(const linux_syscall_context& c);
+
 
     // Tier 3 — file operations
     void sys_rename(const linux_syscall_context& c);
@@ -168,6 +172,27 @@ namespace sogen
     void sys_select(const linux_syscall_context& c);
     void sys_pselect6(const linux_syscall_context& c);
 
+    namespace
+    {
+        uint64_t syscall_return_instruction_pointer(linux_emulator& emulator)
+        {
+            constexpr uint16_t syscall_opcode = 0x050f;
+            auto instruction_pointer = emulator.current_instruction_address();
+            uint16_t opcode{};
+            if (emulator.memory.try_read_memory(instruction_pointer, &opcode, sizeof(opcode)) && opcode == syscall_opcode)
+            {
+                return instruction_pointer + sizeof(opcode);
+            }
+            if (instruction_pointer >= sizeof(opcode) &&
+                emulator.memory.try_read_memory(instruction_pointer - sizeof(opcode), &opcode, sizeof(opcode)) &&
+                opcode == syscall_opcode)
+            {
+                return instruction_pointer;
+            }
+            return instruction_pointer;
+        }
+    }
+
     instruction_hook_continuation linux_syscall_dispatcher::dispatch(linux_emulator& emu_ref) const
     {
         auto& e = emu_ref.emu();
@@ -175,6 +200,16 @@ namespace sogen
         const auto* entry = this->get_entry(syscall_id);
         const auto syscall_name = (entry != nullptr && !entry->name.empty()) ? std::string_view{entry->name.data(), entry->name.size()}
                                                                              : std::string_view{"<unknown>"};
+        const auto returned = [&](const instruction_hook_continuation continuation) {
+            if (emu_ref.on_syscall_return)
+            {
+                emu_ref.on_syscall_return(syscall_id, syscall_name);
+            }
+            if (emu_ref.on_syscall_complete)
+            {
+                emu_ref.on_syscall_complete(syscall_id, syscall_name, continuation);
+            }
+        };
 
         if (emu_ref.on_syscall)
         {
@@ -182,6 +217,7 @@ namespace sogen
             if (res == instruction_hook_continuation::skip_instruction ||
                 res == instruction_hook_continuation::finalized_instruction_pointer)
             {
+                returned(res);
                 return res;
             }
         }
@@ -190,6 +226,7 @@ namespace sogen
         {
             emu_ref.log.warn("Unimplemented syscall: %" PRIu64 "\n", syscall_id);
             e.reg(x86_register::rax, static_cast<uint64_t>(-LINUX_ENOSYS));
+            returned(instruction_hook_continuation::skip_instruction);
             return instruction_hook_continuation::skip_instruction;
         }
 
@@ -198,11 +235,14 @@ namespace sogen
             emu_ref.log.warn("Unimplemented syscall: %" PRIu64 " (%s)\n", syscall_id,
                              entry->name.empty() ? "unknown" : entry->name.c_str());
             e.reg(x86_register::rax, static_cast<uint64_t>(-LINUX_ENOSYS));
+            returned(instruction_hook_continuation::skip_instruction);
             return instruction_hook_continuation::skip_instruction;
         }
 
-        linux_syscall_context ctx{.emu_ref = emu_ref, .emu = e, .proc = emu_ref.process};
+        linux_syscall_context ctx{.emu_ref = emu_ref, .emu = e, .proc = emu_ref.process,
+                                  .return_instruction_pointer = syscall_return_instruction_pointer(emu_ref)};
         entry->handler(ctx);
+        returned(ctx.continuation);
         return ctx.continuation;
     }
 
@@ -293,6 +333,8 @@ namespace sogen
         // Threading syscalls (Tier 2)
         this->register_handler(LINUX_SYS_clone, sys_clone, "clone");
         this->register_handler(LINUX_SYS_futex, sys_futex, "futex");
+        this->register_handler(LINUX_SYS_clone3, sys_clone3, "clone3");
+
 
         // File syscalls (Tier 3)
         this->register_handler(LINUX_SYS_rename, sys_rename, "rename");
@@ -364,8 +406,8 @@ namespace sogen
         this->register_handler(LINUX_SYS_pselect6, sys_pselect6, "pselect6");
 
         // Named but unimplemented syscalls (for better logging)
-        this->register_handler(LINUX_SYS_fork, nullptr, "fork");
-        this->register_handler(LINUX_SYS_vfork, nullptr, "vfork");
+        this->register_handler(LINUX_SYS_fork, sys_fork, "fork");
+        this->register_handler(LINUX_SYS_vfork, sys_vfork, "vfork");
     }
 
 } // namespace sogen

@@ -5,6 +5,8 @@
 #include <posix_signals.hpp>
 
 #include <cstring>
+#include <fstream>
+
 
 namespace sogen
 {
@@ -115,6 +117,161 @@ namespace sogen
 
             c.emu_ref.signals.deliver_signal(c.emu_ref, sig, 0, linux_signals::LINUX_SI_USER);
         }
+        constexpr size_t LINUX_ARG_MAX = 2 * 1024 * 1024;
+        constexpr size_t LINUX_PATH_MAX = 4096;
+
+        int64_t read_exec_string(x86_64_emulator& emu, const uint64_t address, size_t& remaining,
+                                 std::string& result)
+        {
+            if (address == 0)
+            {
+                return LINUX_EFAULT;
+            }
+            while (true)
+            {
+                char character{};
+                if (!emu.try_read_memory(address + result.size(), &character, sizeof(character)))
+                {
+                    return LINUX_EFAULT;
+                }
+                if (remaining == 0)
+                {
+                    return LINUX_E2BIG;
+                }
+                --remaining;
+                if (character == '\0')
+                {
+                    return 0;
+                }
+                result.push_back(character);
+            }
+        }
+
+        int64_t read_exec_strings(x86_64_emulator& emu, const uint64_t array, size_t& remaining,
+                                  std::vector<std::string>& strings)
+        {
+            if (array == 0)
+            {
+                return 0;
+            }
+            for (uint64_t index = 0;; ++index)
+            {
+                uint64_t address{};
+                if (!emu.try_read_memory(array + index * sizeof(address), &address, sizeof(address)))
+                {
+                    return LINUX_EFAULT;
+                }
+                if (address == 0)
+                {
+                    return 0;
+                }
+                auto& string = strings.emplace_back();
+                if (const auto error = read_exec_string(emu, address, remaining, string))
+                {
+                    return error;
+                }
+            }
+        }
+
+        int64_t check_linux_executable(const std::filesystem::path& path, std::array<char, 4096>& prefix,
+                                       size_t& prefix_size)
+        {
+            constexpr auto any_execute =
+                std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
+            std::error_code error{};
+            const auto status = std::filesystem::status(path, error);
+            if (error || !std::filesystem::exists(status))
+            {
+                return LINUX_ENOENT;
+            }
+            if (!std::filesystem::is_regular_file(status) || (status.permissions() & any_execute) == std::filesystem::perms::none)
+            {
+                return LINUX_EACCES;
+            }
+
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream)
+            {
+                return LINUX_EACCES;
+            }
+            stream.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+            prefix_size = static_cast<size_t>(stream.gcount());
+            return 0;
+        }
+
+        struct linux_exec_request
+        {
+            std::filesystem::path host_path{};
+            std::vector<std::string> argv{};
+        };
+
+        int64_t prepare_linux_exec(const linux_syscall_context& c, const std::string& filename,
+                                   std::vector<std::string> argv, linux_exec_request& request)
+        {
+            const auto guest_path =
+                posix_file_system::resolve_guest_path_string(c.proc.current_working_directory, filename);
+            auto host_path = c.emu_ref.file_sys.translate(guest_path);
+            std::array<char, 4096> prefix{};
+            size_t prefix_size{};
+            if (const auto error = check_linux_executable(host_path, prefix, prefix_size))
+            {
+                return error;
+            }
+
+            const auto is_elf = prefix_size >= 4 && prefix[0] == '\x7f' && prefix[1] == 'E' &&
+                                prefix[2] == 'L' && prefix[3] == 'F';
+            if (is_elf)
+            {
+                request = {.host_path = std::move(host_path), .argv = std::move(argv)};
+                return 0;
+            }
+            if (prefix_size < 3 || prefix[0] != '#' || prefix[1] != '!')
+            {
+                return LINUX_ENOEXEC;
+            }
+
+            const auto line_end = std::find(prefix.begin() + 2, prefix.begin() + static_cast<ptrdiff_t>(prefix_size), '\n');
+            std::string command(prefix.begin() + 2, line_end);
+            if (!command.empty() && command.back() == '\r')
+            {
+                command.pop_back();
+            }
+            const auto first = command.find_first_not_of(" \t");
+            if (first == std::string::npos)
+            {
+                return LINUX_ENOEXEC;
+            }
+            const auto separator = command.find_first_of(" \t", first);
+            const auto interpreter = command.substr(first, separator - first);
+            const auto argument_start = separator == std::string::npos ? std::string::npos : command.find_first_not_of(" \t", separator);
+            const auto interpreter_host = c.emu_ref.file_sys.translate(interpreter);
+            std::array<char, 4096> interpreter_prefix{};
+            size_t interpreter_size{};
+            if (const auto error = check_linux_executable(interpreter_host, interpreter_prefix, interpreter_size))
+            {
+                return error;
+            }
+            if (interpreter_size < 4 || interpreter_prefix[0] != '\x7f' || interpreter_prefix[1] != 'E' ||
+                interpreter_prefix[2] != 'L' || interpreter_prefix[3] != 'F')
+            {
+                return LINUX_ENOEXEC;
+            }
+
+            std::vector<std::string> interpreter_argv{interpreter};
+            if (argument_start != std::string::npos)
+            {
+                interpreter_argv.push_back(command.substr(argument_start));
+            }
+            interpreter_argv.push_back(guest_path);
+            if (argv.size() > 1)
+            {
+                interpreter_argv.insert(interpreter_argv.end(), std::make_move_iterator(argv.begin() + 1),
+                                        std::make_move_iterator(argv.end()));
+            }
+            request = {.host_path = interpreter_host, .argv = std::move(interpreter_argv)};
+            return 0;
+        }
+
     }
 
     void sys_exit(const linux_syscall_context& c)
@@ -130,6 +287,7 @@ namespace sogen
 
             if (c.emu_ref.perform_thread_switch())
             {
+                c.mark_instruction_pointer_finalized();
                 return;
             }
         }
@@ -217,8 +375,53 @@ namespace sogen
 
     void sys_prlimit64(const linux_syscall_context& c)
     {
-        // Stub: return 0 (success) without actually changing limits
-        (void)c;
+        const auto pid = static_cast<int64_t>(get_linux_syscall_argument(c.emu, 0));
+        const auto resource = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 1));
+        const auto new_limit_address = get_linux_syscall_argument(c.emu, 2);
+        const auto old_limit_address = get_linux_syscall_argument(c.emu, 3);
+        constexpr uint32_t linux_rlimit_nlimits = 16;
+        const linux_resource_limit unlimited{.current = UINT64_MAX, .maximum = UINT64_MAX};
+
+        if (pid != 0 && pid != c.proc.pid)
+        {
+            write_linux_syscall_result(c, -LINUX_ESRCH);
+            return;
+        }
+        if (resource >= linux_rlimit_nlimits)
+        {
+            write_linux_syscall_result(c, -LINUX_EINVAL);
+            return;
+        }
+
+        const auto existing = c.proc.resource_limits.contains(resource)
+                                  ? c.proc.resource_limits.at(resource)
+                                  : unlimited;
+        if (old_limit_address != 0 &&
+            !c.emu_ref.memory.try_write_memory(old_limit_address, &existing, sizeof(existing)))
+        {
+            write_linux_syscall_result(c, -LINUX_EFAULT);
+            return;
+        }
+        if (new_limit_address != 0)
+        {
+            linux_resource_limit requested{};
+            if (!c.emu_ref.memory.try_read_memory(new_limit_address, &requested, sizeof(requested)))
+            {
+                write_linux_syscall_result(c, -LINUX_EFAULT);
+                return;
+            }
+            if (requested.current > requested.maximum)
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+            if (c.proc.euid != 0 && requested.maximum > existing.maximum)
+            {
+                write_linux_syscall_result(c, -LINUX_EPERM);
+                return;
+            }
+            c.proc.resource_limits[resource] = requested;
+        }
         write_linux_syscall_result(c, 0);
     }
 
@@ -648,22 +851,68 @@ namespace sogen
 
     void sys_wait4(const linux_syscall_context& c)
     {
-        // wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage)
-        // We don't support fork, so there are no child processes to wait for
-        (void)c;
-        write_linux_syscall_result(c, -LINUX_ECHILD);
+        constexpr size_t rusage_size = 144;
+        const auto selector = static_cast<int32_t>(get_linux_syscall_argument(c.emu, 0));
+        const auto status_address = get_linux_syscall_argument(c.emu, 1);
+        const auto rusage_address = get_linux_syscall_argument(c.emu, 3);
+        const auto child = c.emu_ref.children.find(selector, c.proc.process_group_id);
+        if (!child)
+        {
+            write_linux_syscall_result(c, -LINUX_ECHILD);
+            return;
+        }
+
+        constexpr std::array<std::byte, rusage_size> rusage{};
+        if ((rusage_address != 0 && !c.emu.try_write_memory(rusage_address, rusage.data(), rusage.size())) ||
+            (status_address != 0 && !c.emu.try_write_memory(status_address, &child->wait_status, sizeof(child->wait_status))))
+        {
+            write_linux_syscall_result(c, -LINUX_EFAULT);
+            return;
+        }
+        c.emu_ref.children.reap(child->process_id);
+        write_linux_syscall_result(c, child->process_id);
     }
 
     void sys_execve(const linux_syscall_context& c)
     {
-        // execve replaces the current process image. This is complex to support
-        // in an emulator — it would require re-loading a new ELF binary.
-        // For now, return ENOSYS.
-        const auto filename_addr = get_linux_syscall_argument(c.emu, 0);
-        const auto filename = read_string<char>(c.emu, filename_addr);
+        size_t remaining = LINUX_ARG_MAX;
+        std::string filename{};
+        if (const auto error = read_exec_string(c.emu, get_linux_syscall_argument(c.emu, 0), remaining, filename))
+        {
+            write_linux_syscall_result(c, -error);
+            return;
+        }
+        if (filename.empty() || filename.size() >= LINUX_PATH_MAX)
+        {
+            write_linux_syscall_result(c, filename.empty() ? -LINUX_ENOENT : -LINUX_ENAMETOOLONG);
+            return;
+        }
 
-        c.emu_ref.log.warn("execve(\"%s\"): not yet implemented\n", filename.c_str());
-        write_linux_syscall_result(c, -LINUX_ENOSYS);
+        std::vector<std::string> argv{};
+        std::vector<std::string> envp{};
+        for (const auto& [address, strings] :
+             {std::pair{get_linux_syscall_argument(c.emu, 1), &argv},
+              std::pair{get_linux_syscall_argument(c.emu, 2), &envp}})
+        {
+            if (const auto error = read_exec_strings(c.emu, address, remaining, *strings))
+            {
+                write_linux_syscall_result(c, -error);
+                return;
+            }
+        }
+
+        linux_exec_request request{};
+        if (const auto error = prepare_linux_exec(c, filename, std::move(argv), request))
+        {
+            write_linux_syscall_result(c, -error);
+            return;
+        }
+
+        write_linux_syscall_result(c, 0);
+        auto& emulator = c.emu_ref;
+        emulator.after_syscall([&emulator, request = std::move(request), envp = std::move(envp)]() mutable {
+            emulator.exec_image(request.host_path, std::move(request.argv), envp);
+        });
     }
 
     void sys_prctl(const linux_syscall_context& c)
@@ -800,33 +1049,58 @@ namespace sogen
 
     void sys_getpgrp(const linux_syscall_context& c)
     {
-        write_linux_syscall_result(c, c.proc.pid);
+        write_linux_syscall_result(c, c.proc.process_group_id);
     }
 
     void sys_getpgid(const linux_syscall_context& c)
     {
-        // getpgid(pid_t pid) — return process group id
-        (void)get_linux_syscall_argument(c.emu, 0);
-        write_linux_syscall_result(c, c.proc.pid);
+        const auto pid = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 0));
+        if (pid != 0 && pid != c.proc.pid)
+        {
+            write_linux_syscall_result(c, -LINUX_ESRCH);
+            return;
+        }
+        write_linux_syscall_result(c, c.proc.process_group_id);
     }
 
     void sys_setpgid(const linux_syscall_context& c)
     {
-        // setpgid(pid_t pid, pid_t pgid) — stub
-        (void)c;
+        const auto pid = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 0));
+        auto group = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 1));
+        if (pid != 0 && pid != c.proc.pid)
+        {
+            write_linux_syscall_result(c, -LINUX_ESRCH);
+            return;
+        }
+        if (group == 0)
+        {
+            group = c.proc.pid;
+        }
+        c.proc.process_group_id = group;
         write_linux_syscall_result(c, 0);
     }
 
     void sys_getsid(const linux_syscall_context& c)
     {
-        (void)get_linux_syscall_argument(c.emu, 0);
-        write_linux_syscall_result(c, c.proc.pid);
+        const auto pid = static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 0));
+        if (pid != 0 && pid != c.proc.pid)
+        {
+            write_linux_syscall_result(c, -LINUX_ESRCH);
+            return;
+        }
+        write_linux_syscall_result(c, c.proc.session_id);
     }
 
     void sys_setsid(const linux_syscall_context& c)
     {
-        (void)c;
-        write_linux_syscall_result(c, c.proc.pid);
+        if (c.proc.process_group_id == c.proc.pid)
+        {
+            write_linux_syscall_result(c, -LINUX_EPERM);
+            return;
+        }
+        c.proc.session_id = c.proc.pid;
+        c.proc.process_group_id = c.proc.pid;
+        write_linux_syscall_result(c, c.proc.session_id);
     }
 
 } // namespace sogen

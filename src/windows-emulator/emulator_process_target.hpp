@@ -195,6 +195,10 @@ namespace sogen
                 const auto applied = wow64 ? apply_wow64_thread_context(this->emulator_, vcpu, thread, context)
                                            : apply_thread_context(this->emulator_, vcpu, thread, context);
                 error = applied ? process_error::none : process_error::unavailable;
+                if (applied)
+                {
+                    this->emulator_.note_external_state_change();
+                }
             });
             return error;
         }
@@ -234,7 +238,30 @@ namespace sogen
                     ++thread->suspended;
                     thread->unlink_object_wait();
                 }
+                this->emulator_.note_external_state_change();
                 return process_suspend_result{.previous_count = previous};
+            });
+        }
+
+        process_error queue_user_apc(const uint32_t thread_id, const uint32_t flags, const uint64_t routine,
+                                     const uint64_t argument1, const uint64_t argument2, const uint64_t argument3) override
+        {
+            return this->access_emulator([&] {
+                auto* thread = this->find_thread(thread_id);
+                if (!thread)
+                {
+                    return process_error::invalid_process;
+                }
+                thread->queue_user_apc({
+                    .flags = flags,
+                    .apc_routine = routine,
+                    .apc_argument1 = argument1,
+                    .apc_argument2 = argument2,
+                    .apc_argument3 = argument3,
+                });
+                this->emulator_.wake_idle_vcpu();
+                this->emulator_.note_external_state_change();
+                return process_error::none;
             });
         }
 
@@ -251,6 +278,7 @@ namespace sogen
                 {
                     return {.error = process_error::internal_failure};
                 }
+                this->emulator_.note_external_state_change();
                 return {.handle = installed->bits};
             });
         }
@@ -282,6 +310,7 @@ namespace sogen
                 if (!token.privileges)
                 {
                     process.impersonate_token(thread, identity);
+                    this->emulator_.note_external_state_change();
                     error = process_error::none;
                     return;
                 }
@@ -300,6 +329,7 @@ namespace sogen
                 const auto opened = process.tokens.store(std::move(copy));
                 process.impersonate_token(thread, opened);
                 (void)process.tokens.erase(opened);
+                this->emulator_.note_external_state_change();
                 error = process_error::none;
             });
             return error;
@@ -322,8 +352,14 @@ namespace sogen
 
         process_error close_handle(const uint64_t handle) override
         {
-            return this->access_emulator(
-                [&] { return this->emulator_.close_handle(make_handle(handle)) ? process_error::none : process_error::invalid_process; });
+            return this->access_emulator([&] {
+                const auto closed = this->emulator_.close_handle(make_handle(handle));
+                if (closed)
+                {
+                    this->emulator_.note_external_state_change();
+                }
+                return closed ? process_error::none : process_error::invalid_process;
+            });
         }
 
       private:

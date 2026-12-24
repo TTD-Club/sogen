@@ -1945,6 +1945,17 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            if (const auto* managed = c.proc.managed_threads.get(thread_handle))
+            {
+                auto* manager = c.win_emu.processes();
+                if (!manager)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+                return map_process_error(manager->queue_user_apc(managed->process, managed->thread_id, apc_flags, apc_routine,
+                                                                 apc_argument1, apc_argument2, apc_argument3));
+            }
+
             auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);
 
             if (!thread)

@@ -14,6 +14,7 @@ namespace sogen
         {
             offline,
             live,
+            egress,
         };
 
         inline network_mode parse_network_mode(const std::string_view value)
@@ -27,8 +28,12 @@ namespace sogen
             {
                 return network_mode::live;
             }
+            if (value == "egress")
+            {
+                return network_mode::egress;
+            }
 
-            throw std::invalid_argument("Network mode must be offline or live, not: " + std::string(value));
+            throw std::invalid_argument("Network mode must be offline, live, or egress, not: " + std::string(value));
         }
 
         inline std::string_view to_string(const network_mode mode)
@@ -39,6 +44,8 @@ namespace sogen
                 return "offline";
             case network_mode::live:
                 return "live";
+            case network_mode::egress:
+                return "egress";
             }
 
             throw std::runtime_error("Unknown network mode");

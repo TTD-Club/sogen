@@ -300,6 +300,37 @@ namespace sogen
         return x86_64_syscall_abi_instance().scan_syscall_id(symbol, data);
     }
 
+    // Some native services have an ntdll fast path instead of a syscall stub. NtQuerySystemTime is one: its service
+    // number remains between NtAccessCheckByTypeAndAuditAlarm and NtWaitForMultipleObjects across supported x64 Windows
+    // releases, but its export reads KUSER_SHARED_DATA directly. Recover the guest-specific number from those adjacent
+    // services rather than hard-coding one Windows build's SSDT.
+    inline void add_fast_path_syscalls(const exported_symbols& exports, std::map<uint64_t, std::string>& syscalls,
+                                       const arch_syscall_abi& abi)
+    {
+        if (std::string_view{abi.name()} != "x86_64")
+        {
+            return;
+        }
+        const auto has_query_system_time = std::ranges::any_of(
+            exports, [](const exported_symbol& symbol) { return symbol.name == "NtQuerySystemTime"; });
+        if (!has_query_system_time)
+        {
+            return;
+        }
+
+        const auto before = std::ranges::find_if(syscalls, [](const auto& entry) {
+            return entry.second == "NtAccessCheckByTypeAndAuditAlarm";
+        });
+        const auto after =
+            std::ranges::find_if(syscalls, [](const auto& entry) { return entry.second == "NtWaitForMultipleObjects"; });
+        if (before == syscalls.end() || after == syscalls.end() || after->first != before->first + 2)
+        {
+            return;
+        }
+
+        syscalls.try_emplace(before->first + 1, "NtQuerySystemTime");
+    }
+
     inline std::map<uint64_t, std::string> find_syscalls(const exported_symbols& exports, std::span<const std::byte> data,
                                                          const arch_syscall_abi& abi = x86_64_syscall_abi_instance())
     {
@@ -321,6 +352,8 @@ namespace sogen
                 entry = symbol.name;
             }
         }
+
+        add_fast_path_syscalls(exports, syscalls, abi);
 
         return syscalls;
     }

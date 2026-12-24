@@ -1,5 +1,9 @@
+#include <sogen_version.hpp>
+
+#include <iostream>
 #include <cstdlib>
 
+#include <string_view>
 namespace sogen
 {
     int windows_main(int argc, char** argv);
@@ -18,6 +22,22 @@ namespace
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view{argv[1]} == "--build-id")
+    {
+        if (sogen::version::build_id.empty())
+        {
+            std::cerr << "Sogen build identity is unavailable\n";
+            return 2;
+        }
+        std::cout << sogen::version::build_id;
+        if (sogen::version::modified)
+        {
+            std::cout << "+modified";
+        }
+        std::cout << '\n';
+        return 0;
+    }
+
     if (is_env_flag_set("EMULATOR_LINUX"))
     {
         return sogen::linux_main(argc, argv);

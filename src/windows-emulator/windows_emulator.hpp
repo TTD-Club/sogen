@@ -29,6 +29,7 @@
 #include <platform/crypt_protect_backend.hpp>
 #include <platform/console_backend.hpp>
 #include <platform/ui_backend.hpp>
+#include "system_processes.hpp"
 
 namespace sogen
 {
@@ -87,7 +88,21 @@ namespace sogen
             buffer.write(this->working_directory);
             buffer.write_vector(this->arguments);
             buffer.write_optional(this->command_line);
-            buffer.write_map(this->environment);
+            std::vector<const decltype(this->environment)::value_type*> variables;
+            variables.reserve(this->environment.size());
+            for (const auto& variable : this->environment)
+            {
+                variables.push_back(&variable);
+            }
+            std::ranges::sort(variables, [](const auto* left, const auto* right) {
+                return utils::insensitive_u16string_less{}(left->first, right->first);
+            });
+            buffer.write<uint64_t>(variables.size());
+            for (const auto* variable : variables)
+            {
+                buffer.write(variable->first);
+                buffer.write(variable->second);
+            }
             buffer.write(this->process_id);
             buffer.write(this->thread_id);
         }
@@ -105,17 +120,23 @@ namespace sogen
         }
     };
 
-    // Knobs for values the emulator exposes to the emulated process that don't
-    // depend on the host environment. Samples (particularly anti-analysis
-    // payloads) probe these to detect VM/sandbox; today they are hardcoded in
-    // process_context.cpp (PEB.NumberOfProcessors = 4) and kusd_mmio.cpp
-    // (KUSER_SHARED_DATA.NtProductType = NtProductWinNt). Defaults match the
-    // legacy hardcoded values — behavior is unchanged when consumers leave
-    // this field at its default.
+    // Values exposed by guest-visible system interfaces. Defaults preserve the
+    // emulator's historical behavior; callers can make every related surface
+    // agree with a captured machine instead of patching individual syscalls.
     struct fake_environment_config
     {
         uint32_t number_of_processors{4};
         uint8_t nt_product_type{1}; // NtProductWinNt
+        uint32_t physical_page_count{0x00bf0958};
+        uint32_t volume_bytes_per_sector{0x1000};
+        uint32_t volume_sectors_per_allocation_unit{0x1000};
+        uint64_t volume_total_allocation_units{0x10000};
+        uint64_t volume_available_allocation_units{0x1000};
+        // Minimum number returned by SystemProcessInformation, including the
+        // analyzed process. Extra entries are ordinary svchost.exe instances.
+        uint32_t minimum_process_count{};
+
+        bool operator==(const fake_environment_config&) const = default;
     };
 
     struct emulator_settings
@@ -124,6 +145,7 @@ namespace sogen
         bool use_relative_time{false};
         // The system time a relative-time run starts at. A restored snapshot keeps the one it was saved with.
         std::chrono::system_clock::time_point relative_time_start{};
+        uint64_t relative_time_frequency{100'000'000};
         bool use_instruction_precision{true};
 
         // With instruction precision and one vCPU, the instruction hook keeps the kernel lock between instructions
@@ -278,6 +300,8 @@ namespace sogen
         uint64_t executed_instructions_{0};
         uint64_t idle_ticks_{0};
         std::chrono::system_clock::time_point relative_time_start_{};
+        uint64_t relative_time_frequency_{100'000'000};
+        uint64_t virtual_time_limit_ticks_{};
         application_settings application_settings_{};
 
         std::unique_ptr<guest_machine> emu_{};
@@ -297,8 +321,10 @@ namespace sogen
         std::unique_ptr<console_backend> console_backend_{};
         const device_registry device_registry_;
         bool setup_completed_{false};
+        std::vector<system_process> system_process_inventory_{};
 
         void initialize_process_manager();
+        std::function<void()> external_state_change_callback_{};
 
         // Host threads owned by the process, such as audio streams, signal the guest through these, so they have to
         // outlive it.
@@ -311,7 +337,7 @@ namespace sogen
 
       public:
         const std::filesystem::path emulation_root{};
-        const fake_environment_config fake_env{};
+        fake_environment_config fake_env{};
         emulator_callbacks callbacks{};
         logger log{};
         file_system file_sys;
@@ -336,6 +362,18 @@ namespace sogen
         windows_emulator& operator=(const windows_emulator&) = delete;
 
         ~windows_emulator();
+
+        // Applies a guest-visible environment before process setup. TTD replay
+        // uses this to restore the values embedded in the recording.
+        void set_fake_environment(fake_environment_config environment);
+
+        std::span<const system_process> system_process_inventory() const
+        {
+            return this->system_process_inventory_;
+        }
+
+        const system_process* find_system_process(uint64_t id) const;
+        const system_process* find_system_process(handle process_handle) const;
 
         const device_registry& device_factories() const
         {
@@ -668,6 +706,21 @@ namespace sogen
         {
             this->setup_completed_ = true;
             this->initialize_process_manager();
+
+        }
+        // Process-manager/debugger requests can mutate registers and kernel objects outside guest execution. A recorder
+        // installs this callback to preserve those inputs for standalone replay.
+        void set_external_state_change_callback(std::function<void()> callback)
+        {
+            this->external_state_change_callback_ = std::move(callback);
+        }
+
+        void note_external_state_change()
+        {
+            if (this->external_state_change_callback_)
+            {
+                this->external_state_change_callback_();
+            }
         }
 
         void wake_idle_vcpu();
@@ -682,6 +735,21 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+        uint64_t virtual_time_ticks() const
+        {
+            return this->executed_instructions_ + this->idle_ticks_;
+        }
+
+        uint64_t virtual_time_frequency() const
+        {
+            return this->use_relative_time_ ? this->relative_time_frequency_ : 0;
+        }
+
+        void set_virtual_time_limit(const uint64_t ticks)
+        {
+            this->virtual_time_limit_ticks_ = ticks;
+        }
+
 
         bool uses_instruction_precision() const
         {
@@ -761,6 +829,12 @@ namespace sogen
         }
 
         void setup_process_if_necessary();
+        // Completes create-process debugger handshakes before a recording snapshots position zero.
+        void settle_initial_debugger_state();
+        // Runs once immediately before the next instruction is accounted or executed. Intended for snapshots that
+        // must include host-side setup completed while the process was stopped.
+        void before_next_instruction(std::function<void()> callback);
+        void cancel_before_next_instruction();
 
         void start(size_t count = 0);
         void stop();
@@ -775,11 +849,17 @@ namespace sogen
         void serialize(utils::buffer_serializer& buffer) const;
         // Also tells where in the buffer the memory manager's state (serialize_memory_state) begins.
         void serialize(utils::buffer_serializer& buffer, size_t& memory_offset) const;
+        // Also reports the half-open range holding committed-memory contents, for deriving the exact state without them.
+        void serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
+                       std::pair<size_t, size_t>& memory_contents_range) const;
         void deserialize(utils::buffer_deserializer& buffer);
 
         // The same state without the contents of committed guest memory, which a restore takes from `pages`.
         void serialize_without_memory_contents(utils::buffer_serializer& buffer) const;
         void serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset) const;
+        // Runs `capture_memory` after serializing the memory layout and before serializing later object state.
+        void serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                               const std::function<void()>& capture_memory) const;
         void deserialize_without_memory_contents(utils::buffer_deserializer& buffer, const restored_page_source& pages);
 
         void save_snapshot();
@@ -923,6 +1003,7 @@ namespace sogen
         std::atomic_bool should_stop{false};
         std::atomic_bool page_protection_check_due_{false};
         bool thread_stacks_committed_in_full_{false};
+        std::function<void()> before_next_instruction_{};
 
         // The emulator kernel lock: held by all code touching shared kernel state,
         // released while guest code executes (docs/multi-vcpu-design.md, section 7).
@@ -986,7 +1067,9 @@ namespace sogen
         void track_section_first_execution(uint64_t address);
 
         void register_factories(utils::buffer_deserializer& buffer);
-        void serialize_state(utils::buffer_serializer& buffer, bool memory_contents, size_t* memory_offset = nullptr) const;
+        void serialize_state(utils::buffer_serializer& buffer, bool memory_contents, size_t* memory_offset = nullptr,
+                             std::pair<size_t, size_t>* memory_contents_range = nullptr,
+                             const std::function<void()>& capture_memory = {}) const;
         void deserialize_state(utils::buffer_deserializer& buffer, const std::function<void()>& restore_memory);
         void ensure_serialization_support() const;
         void idle_secondary_vcpus();

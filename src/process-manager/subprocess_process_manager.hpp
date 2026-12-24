@@ -102,6 +102,8 @@ namespace sogen
                                          bool wow64) override;
         process_thread_information thread_information(managed_process process, uint32_t thread_id) override;
         process_suspend_result suspend_thread(managed_process process, uint32_t thread_id, bool resume) override;
+        process_error queue_user_apc(managed_process process, uint32_t thread_id, uint32_t flags, uint64_t routine,
+                                     uint64_t argument1, uint64_t argument2, uint64_t argument3) override;
         process_memory_region query_memory(managed_process process, uint64_t address) const override;
 
       private:

@@ -346,6 +346,8 @@ namespace sogen::test
         EXPECT_NE(default_guest_process_id, child.process_id);
         EXPECT_NE(8u, child.process_id);
         EXPECT_NE(8u, child.thread_id);
+        EXPECT_GT(child.process_id, default_guest_process_id);
+        EXPECT_GT(child.thread_id, default_guest_process_id);
         EXPECT_EQ(0u, child.process_id % 4);
     }
 

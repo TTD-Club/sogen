@@ -9,4 +9,5 @@ add_library(linux-analyzer STATIC ${SRC_FILES})
 
 sogen_assign_source_group(${SRC_FILES})
 
-target_link_libraries(linux-analyzer PRIVATE linux-emulator linux-gdb-stub linux-debugger backend-selection cli11)
+target_link_libraries(linux-analyzer PRIVATE linux-emulator linux-gdb-stub linux-debugger backend-selection cli11 ttd-recorder
+  emulator-common)

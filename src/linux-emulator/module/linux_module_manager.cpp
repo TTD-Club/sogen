@@ -443,6 +443,19 @@ namespace sogen
         return this->insert_module(std::move(mod));
     }
 
+    void linux_module_manager::clear()
+    {
+        for (auto& module : this->modules_ | std::views::values)
+        {
+            this->on_module_unload(module);
+        }
+        this->modules_.clear();
+        this->executable = nullptr;
+        this->interpreter = nullptr;
+        this->interpreter_path.clear();
+        this->irelative_entries.clear();
+    }
+
     linux_mapped_module* linux_module_manager::find_by_address(const uint64_t address)
     {
         for (auto& [base, mod] : this->modules_)

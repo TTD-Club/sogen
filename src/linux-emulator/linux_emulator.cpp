@@ -9,7 +9,10 @@ namespace sogen
 
     namespace
     {
-        constexpr std::string_view LINUX_EMULATOR_STATE_VERSION = "linux-emulator-state-v4";
+        constexpr std::string_view LINUX_EMULATOR_STATE_VERSION = "linux-emulator-state-v5";
+        constexpr std::string_view LINUX_TTD_CHECKPOINT_VERSION = "linux-ttd-checkpoint-v1";
+        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION = "linux-ttd-replay-state-v2";
+        constexpr std::string_view LINUX_TTD_REPLAY_STATE_VERSION_V1 = "linux-ttd-replay-state-v1";
 
         // GDT constants — same as Windows emulator
         constexpr uint64_t GDT_ADDR = 0x35000;
@@ -111,11 +114,6 @@ namespace sogen
             return std::nullopt;
         }
 
-        uint64_t current_time_ns()
-        {
-            const auto now = std::chrono::system_clock::now().time_since_epoch();
-            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        }
 
         constexpr uint8_t X86_INT3_OPCODE = 0xCC;
 
@@ -211,6 +209,7 @@ namespace sogen
           mod_manager(this->memory)
     {
         this->mod_manager.on_module_load.add([this](linux_mapped_module& module) { this->on_module_load(module); });
+        this->mod_manager.on_module_unload.add([this](linux_mapped_module& module) { this->on_module_unload(module); });
         this->initialize_cpu_and_filesystem();
     }
 
@@ -224,8 +223,90 @@ namespace sogen
           mod_manager(this->memory)
     {
         this->mod_manager.on_module_load.add([this](linux_mapped_module& module) { this->on_module_load(module); });
+        this->mod_manager.on_module_unload.add([this](linux_mapped_module& module) { this->on_module_unload(module); });
         this->initialize_cpu_and_filesystem();
         this->load_application(executable, std::move(argv), envp);
+    }
+    linux_emulator::linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
+                                   const std::filesystem::path& emulation_root)
+        : linux_emulator(create_backend(), emulation_root)
+    {
+        this->system_ = std::make_shared<linux_system>(
+            linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
+    }
+
+    linux_emulator::linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
+                                   const std::filesystem::path& emulation_root,
+                                   const std::filesystem::path& executable, std::vector<std::string> argv,
+                                   const std::vector<std::string>& envp)
+        : linux_emulator(create_backend(), emulation_root, executable, std::move(argv), envp)
+    {
+        this->system_ = std::make_shared<linux_system>(
+            linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
+    }
+
+    linux_emulator::linux_emulator(forked_tag, linux_emulator& parent)
+        : system_(parent.system_),
+          clock_(parent.clock_),
+          emu_(this->system_->create_backend()),
+          emulation_root(parent.emulation_root),
+          file_sys(parent.file_sys),
+          memory(*this->emu_, LINUX_MEMORY_LAYOUT),
+          mod_manager(this->memory),
+          signals(parent.signals),
+          vdso(parent.vdso),
+          port_mapper(parent.port_mapper),
+          network(parent.network.settings()),
+          on_stdout(parent.on_stdout),
+          on_stderr(parent.on_stderr),
+          on_fork(parent.on_fork)
+    {
+        this->log.disable_output(parent.log.is_output_disabled());
+        this->log.set_silent(parent.log.is_silent());
+        this->mod_manager.on_module_load.add([this](linux_mapped_module& module) { this->on_module_load(module); });
+        this->mod_manager.on_module_unload.add([this](linux_mapped_module& module) { this->on_module_unload(module); });
+        this->dispatcher.add_handlers();
+
+        this->memory.copy_address_space(parent.memory);
+        this->emu().restore_registers(parent.emu().save_registers());
+
+        utils::buffer_serializer modules{};
+        parent.mod_manager.serialize(modules);
+        utils::buffer_deserializer module_state{modules};
+        this->mod_manager.deserialize(module_state);
+
+        this->process.fds = parent.process.fds.fork();
+        this->process.brk_base = parent.process.brk_base;
+        this->process.brk_current = parent.process.brk_current;
+        this->process.pid = ++this->system_->last_process_id;
+        this->process.ppid = parent.process.pid;
+        this->process.process_group_id = parent.process.process_group_id;
+        this->process.session_id = parent.process.session_id;
+        this->process.uid = parent.process.uid;
+        this->process.gid = parent.process.gid;
+        this->process.euid = parent.process.euid;
+        this->process.egid = parent.process.egid;
+        this->process.resource_limits = parent.process.resource_limits;
+        this->process.current_working_directory = parent.process.current_working_directory;
+        this->process.executable_path = parent.process.executable_path;
+        this->process.argv = parent.process.argv;
+        this->process.envp = parent.process.envp;
+        this->process.auxv = parent.process.auxv;
+        this->process.next_tid = this->process.pid + 1;
+
+        linux_thread thread = parent.process.active_thread ? *parent.process.active_thread : linux_thread{};
+        thread.tid = this->process.pid;
+        thread.terminated = false;
+        thread.exit_code = 0;
+        thread.save(this->emu());
+        thread.saved_regs.rax = 0;
+        thread.saved_regs.rip += 2;
+        auto [thread_it, inserted] = this->process.threads.emplace(thread.tid, std::move(thread));
+        (void)inserted;
+        this->process.active_thread = &thread_it->second;
+        this->process.active_thread->restore(this->emu());
+
+        this->setup_hooks();
     }
 
     void linux_emulator::initialize_cpu_and_filesystem()
@@ -418,7 +499,7 @@ namespace sogen
         }
 
         const auto old_tid = this->process.active_thread ? this->process.active_thread->tid : 0;
-        const auto now = current_time_ns();
+        const auto now = this->clock().realtime_nanoseconds();
         auto start = this->process.threads.upper_bound(old_tid);
         for (size_t checked = 0; checked < this->process.threads.size(); ++checked)
         {
@@ -433,7 +514,10 @@ namespace sogen
             {
                 continue;
             }
-
+            if (candidate.wait_state == thread_wait_state::sleeping)
+            {
+                candidate.wake_from_sleep();
+            }
             return this->activate_thread(candidate.tid);
         }
 
@@ -519,6 +603,89 @@ namespace sogen
                 }
             }
             throw;
+        }
+    }
+
+    void linux_emulator::serialize_ttd_replay_state(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{LINUX_TTD_REPLAY_STATE_VERSION});
+        buffer.write(this->emu().save_registers());
+        buffer.write(this->executed_instructions_);
+        buffer.write(this->clock().frequency());
+        buffer.write(this->clock().ticks());
+        buffer.write(this->clock().limit_ticks());
+        buffer.write(this->current_instruction_address_);
+        buffer.write(this->last_stop_reason_);
+        buffer.write(this->last_stop_detail_);
+        buffer.write(this->should_stop.load());
+        this->process.serialize(buffer);
+        this->mod_manager.serialize(buffer);
+        this->signals.serialize(buffer);
+        this->vdso.serialize(buffer);
+        this->children.serialize(buffer);
+        buffer.write(this->system_ ? this->system_->last_process_id : this->process.pid);
+    }
+
+    void linux_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        const auto has_virtual_clock = version == LINUX_TTD_REPLAY_STATE_VERSION;
+        if (!has_virtual_clock && version != LINUX_TTD_REPLAY_STATE_VERSION_V1)
+        {
+            throw std::runtime_error("Unsupported Linux TTD replay state version: " + version);
+        }
+        this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
+        buffer.read(this->executed_instructions_);
+        if (has_virtual_clock)
+        {
+            const auto frequency = buffer.read<uint64_t>();
+            const auto ticks = buffer.read<uint64_t>();
+            const auto limit_ticks = buffer.read<uint64_t>();
+            this->clock().restore(frequency, ticks, limit_ticks);
+        }
+        buffer.read(this->current_instruction_address_);
+        buffer.read(this->last_stop_reason_);
+        buffer.read(this->last_stop_detail_);
+        const auto should_stop = buffer.read<bool>();
+        this->process.deserialize(buffer, false);
+        this->mod_manager.deserialize(buffer);
+        this->signals.deserialize(buffer);
+        this->vdso.deserialize(buffer);
+        this->children.deserialize(buffer);
+        const auto last_process_id = buffer.read<uint32_t>();
+        if (this->system_)
+        {
+            this->system_->last_process_id = last_process_id;
+        }
+        this->should_stop = should_stop;
+        this->after_syscall_ = {};
+    }
+
+    void linux_emulator::serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{LINUX_TTD_CHECKPOINT_VERSION});
+        this->emu().serialize_state(buffer, false);
+        this->memory.serialize_memory_state(buffer);
+        utils::buffer_serializer control{};
+        this->serialize_ttd_replay_state(control);
+        buffer.write(control.move_buffer());
+    }
+
+    void linux_emulator::deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != LINUX_TTD_CHECKPOINT_VERSION)
+        {
+            throw std::runtime_error("Unsupported Linux TTD checkpoint version: " + version);
+        }
+        this->emu().deserialize_state(buffer, false);
+        this->memory.deserialize_memory_state(buffer);
+        const auto control = buffer.read<std::vector<std::byte>>();
+        utils::buffer_deserializer control_state{control};
+        this->deserialize_ttd_replay_state(control_state);
+        if (control_state.get_remaining_size() != 0 || buffer.get_remaining_size() != 0)
+        {
+            throw std::runtime_error("Linux TTD checkpoint has trailing data");
         }
     }
 
@@ -706,19 +873,93 @@ namespace sogen
 
     void linux_emulator::on_instruction_execution(const uint64_t address)
     {
+        if (this->clock().expired())
+        {
+            // A patched wait can consume the remaining observation window inside one backend run.
+            this->emu().stop();
+            return;
+        }
+        this->current_instruction_address_ = address;
         ++this->executed_instructions_;
+        this->clock().count_instruction();
 
         if (this->process.active_thread)
         {
             ++this->process.active_thread->executed_instructions;
         }
 
-        (void)address;
 
         if (this->on_periodic_event && (this->executed_instructions_ % 0x20000) == 0)
         {
             this->on_periodic_event();
         }
+    }
+
+    void linux_emulator::exec_image(const std::filesystem::path& executable, std::vector<std::string> argv,
+                                    const std::vector<std::string>& envp)
+    {
+        this->mod_manager.clear();
+        this->memory.release_all_memory();
+        this->signals.reset_on_exec();
+        this->process.fds.close_descriptors_on_exec();
+        this->vdso = {};
+
+        this->process.brk_base = 0;
+        this->process.brk_current = 0;
+        this->process.threads.clear();
+        this->process.active_thread = nullptr;
+        this->process.next_tid = this->process.pid;
+        this->process.exit_status.reset();
+        this->process.argv.clear();
+        this->process.envp.clear();
+        this->process.auxv.clear();
+
+        setup_gdt(*this->emu_, this->memory);
+        this->load_application(executable, std::move(argv), envp);
+        this->on_exec();
+        this->last_stop_reason_ = stop_reason::none;
+        this->last_stop_detail_.clear();
+        this->should_stop = false;
+    }
+
+    uint32_t linux_emulator::fork_process(const std::function<void(linux_emulator& child)>& prepare_child)
+    {
+        if (!this->system_ || !this->system_->create_backend)
+        {
+            throw std::runtime_error("Linux process creation requires an emulator backend factory");
+        }
+
+        linux_emulator child{forked_tag{}, *this};
+        if (prepare_child)
+        {
+            prepare_child(child);
+        }
+        if (this->on_fork)
+        {
+            this->on_fork(child);
+        }
+        else
+        {
+            child.start();
+        }
+        this->children.add_terminated({
+            .process_id = child.process.pid,
+            .process_group_id = child.process.process_group_id,
+            .wait_status = child.wait_status(),
+        });
+        return child.process.pid;
+    }
+
+    int linux_emulator::wait_status() const
+    {
+        return this->process.exit_status ? posix_exited_wait_status(*this->process.exit_status)
+                                         : posix_signaled_wait_status(linux_signals::LINUX_SIGKILL);
+    }
+
+    void linux_emulator::after_syscall(std::function<void()> operation)
+    {
+        this->after_syscall_ = std::move(operation);
+        this->emu().stop();
     }
 
     void linux_emulator::start(const size_t count)
@@ -800,6 +1041,16 @@ namespace sogen
             {
                 this->record_stop(stop_reason::backend_error, "unknown backend error");
                 throw;
+            }
+
+            if (this->after_syscall_)
+            {
+                std::exchange(this->after_syscall_, {})();
+                if (this->on_after_syscall)
+                {
+                    this->on_after_syscall();
+                }
+                continue;
             }
 
             if (!this->emu().has_violation())

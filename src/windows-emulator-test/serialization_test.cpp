@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include "page_memory.hpp"
+
 #include <snapshot.hpp>
 #include <utils/io.hpp>
 
@@ -81,6 +83,68 @@ namespace sogen::test
         new_emu.serialize(serializer2);
 
         dump_and_expect_equal("SerializedDataIsReproducible", serializer1.get_buffer(), serializer2.get_buffer());
+    }
+
+    TEST(SerializationTest, ApplicationEnvironmentIsCanonicalAfterRoundTrip)
+    {
+        application_settings source{};
+        for (const auto* name : {u"USERNAME", u"USERPROFILE", u"APPDATA", u"LOCALAPPDATA", u"TEMP", u"TMP", u"COMPUTERNAME",
+                                 u"USERDOMAIN", u"LOGONSERVER", u"HOMEDRIVE", u"HOMEPATH"})
+        {
+            source.environment.emplace(name, u"value");
+        }
+
+        utils::buffer_serializer first{};
+        source.serialize(first);
+
+        application_settings restored{};
+        utils::buffer_deserializer deserializer{first};
+        restored.deserialize(deserializer);
+        utils::buffer_serializer second{};
+        restored.serialize(second);
+
+        EXPECT_EQ(first.get_buffer(), second.get_buffer());
+    }
+
+    TEST(SerializationTest, MemoryLayoutAndContentsUseSameRegionBoundaries)
+    {
+        page_memory source_memory{};
+        memory_manager source{source_memory};
+        constexpr uint64_t base = 0x100000;
+        constexpr uint64_t half = 0x10000;
+        ASSERT_TRUE(source.allocate_memory(base, half * 2, memory_permission::read_write));
+        ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read));
+
+        std::array<std::byte, 16> marker{};
+        marker.fill(std::byte{0x5a});
+        source.write_memory(base + half, marker.data(), marker.size());
+
+        utils::buffer_serializer original_layout{};
+        source.serialize_memory_state(original_layout, true);
+
+        source_memory.before_read = [&] { ASSERT_TRUE(source.protect_memory(base + half, half, memory_permission::read_write)); };
+        utils::buffer_serializer serialized{};
+        const auto contents_offset = source.serialize_memory_state(serialized, false);
+        EXPECT_TRUE(std::ranges::equal(original_layout.get_buffer(),
+                                       std::span(serialized.get_buffer()).first(contents_offset)));
+
+        utils::buffer_serializer changed_layout{};
+        source.serialize_memory_state(changed_layout, true);
+        EXPECT_NE(original_layout.get_buffer(), changed_layout.get_buffer());
+
+        page_memory restored_memory{};
+        memory_manager restored{restored_memory};
+        utils::buffer_deserializer input{serialized.get_buffer()};
+        EXPECT_NO_THROW(restored.deserialize_memory_state(input, false));
+        EXPECT_EQ(input.get_remaining_size(), 0u);
+
+        std::array<std::byte, marker.size()> observed{};
+        restored.read_memory(base + half, observed.data(), observed.size());
+        EXPECT_EQ(observed, marker);
+        EXPECT_EQ(restored.get_committed_regions(base).size(), 2u);
+        utils::buffer_serializer restored_layout{};
+        restored.serialize_memory_state(restored_layout, true);
+        EXPECT_EQ(restored_layout.get_buffer(), original_layout.get_buffer());
     }
 
     TEST(SerializationTest, EmulationIsReproducible)

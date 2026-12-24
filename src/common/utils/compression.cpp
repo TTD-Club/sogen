@@ -8,7 +8,6 @@
 #include <new>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace sogen
 {
@@ -253,9 +252,6 @@ namespace sogen
                 {
                     return {};
                 }
-
-                // Builds without multithreading reject workers and compress on the calling thread instead.
-                (void)ZSTD_CCtx_setParameter(context.get(), ZSTD_c_nbWorkers, static_cast<int>(std::thread::hardware_concurrency()));
 
                 const auto compressed_size = ZSTD_compress2(context.get(), result.data(), max_size, data.data(), data.size());
                 if (ZSTD_isError(compressed_size))

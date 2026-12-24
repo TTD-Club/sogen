@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <vector>
+#include <serialization.hpp>
 
 namespace sogen
 {
@@ -63,6 +64,16 @@ namespace sogen
         void reap(const uint32_t process_id)
         {
             std::erase_if(this->terminated_, [&](const posix_terminated_child& child) { return child.process_id == process_id; });
+        }
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write_vector(this->terminated_);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read_vector(this->terminated_);
         }
 
       private:

@@ -815,8 +815,10 @@ namespace sogen::test
             const auto registry_key = user_key(emu, key);
             ASSERT_TRUE(registry_key.has_value());
 
-            std::vector<std::byte> data((text.size() + 1) * sizeof(char16_t));
-            std::memcpy(data.data(), text.data(), text.size() * sizeof(char16_t));
+            std::vector<char16_t> words(text.begin(), text.end());
+            words.push_back(u'\0');
+            const auto bytes = std::as_bytes(std::span{words});
+            std::vector<std::byte> data(bytes.begin(), bytes.end());
             emu.registry.set_value(*registry_key, std::string{name}, REG_SZ, data);
         }
 

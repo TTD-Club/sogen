@@ -32,6 +32,7 @@ namespace sogen
         eventfd,
         directory,
         epoll,
+        kqueue,
     };
 
     // The type holds a DT_* value, which Linux and the BSDs number alike.
@@ -61,6 +62,7 @@ namespace sogen
         int fd{};
         uint32_t events{};
         uint64_t data{};
+        uint64_t last_ready_events{};
     };
 
     struct posix_memory_fd
@@ -105,6 +107,9 @@ namespace sogen
         posix_socket_state& operator=(const posix_socket_state&) = delete;
     };
 
+    bool posix_socket_readable(const posix_socket_state& socket);
+    bool posix_socket_writable(const posix_socket_state& socket);
+
     struct posix_fd
     {
         fd_type type{fd_type::file};
@@ -113,9 +118,11 @@ namespace sogen
         FILE* handle{};
         std::shared_ptr<posix_memory_fd> memory_file{};
         int flags{};
+        int64_t snapshot_offset{};
         uint64_t directory_position{};
         std::optional<std::vector<posix_directory_entry>> directory_listing{};
         std::vector<posix_epoll_entry> epoll_entries{};
+        uint64_t eventfd_counter{};
         bool read_only_mapping{};
 
         std::shared_ptr<posix_socket_state> socket_state{};
@@ -145,9 +152,11 @@ namespace sogen
               handle(std::exchange(other.handle, nullptr)),
               memory_file(std::move(other.memory_file)),
               flags(other.flags),
+              snapshot_offset(other.snapshot_offset),
               directory_position(other.directory_position),
               directory_listing(std::move(other.directory_listing)),
               epoll_entries(std::move(other.epoll_entries)),
+              eventfd_counter(other.eventfd_counter),
               read_only_mapping(other.read_only_mapping),
               socket_state(std::move(other.socket_state))
         {
@@ -165,8 +174,10 @@ namespace sogen
                 memory_file = std::move(other.memory_file);
                 flags = other.flags;
                 directory_position = other.directory_position;
+                snapshot_offset = other.snapshot_offset;
                 directory_listing = std::move(other.directory_listing);
                 epoll_entries = std::move(other.epoll_entries);
+                eventfd_counter = other.eventfd_counter;
                 read_only_mapping = other.read_only_mapping;
                 socket_state = std::move(other.socket_state);
             }
@@ -297,7 +308,7 @@ namespace sogen
         }
 
         void serialize(utils::buffer_serializer& buffer) const;
-        void deserialize(utils::buffer_deserializer& buffer);
+        void deserialize(utils::buffer_deserializer& buffer, bool restore_host_resources = true);
 
       private:
         struct descriptor

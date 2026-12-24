@@ -51,12 +51,16 @@ namespace sogen
         }
     }
 
-    void posix_memory_manager::serialize_memory_state(utils::buffer_serializer& buffer) const
+    void posix_memory_manager::serialize_memory_layout(utils::buffer_serializer& buffer) const
     {
         buffer.write(this->mmap_base_);
         buffer.write_map(this->mapped_regions_);
         buffer.write_map(this->reserved_ranges_);
+    }
 
+    void posix_memory_manager::serialize_memory_state(utils::buffer_serializer& buffer) const
+    {
+        this->serialize_memory_layout(buffer);
         std::vector<uint8_t> data{};
 
         for (const auto& region : this->mapped_regions_)
@@ -491,6 +495,16 @@ namespace sogen
         this->mapped_regions_.clear();
         this->reserved_ranges_.clear();
         this->mmap_base_ = this->layout_.default_mmap_base;
+    }
+
+    void posix_memory_manager::release_all_memory()
+    {
+        const auto released = this->mapped_regions_;
+        this->unmap_all_memory();
+        for (const auto& [address, region] : released)
+        {
+            this->notify_memory_release(address, region.length);
+        }
     }
 
     uint64_t posix_memory_manager::find_free_allocation_base(const size_t size, const uint64_t start) const

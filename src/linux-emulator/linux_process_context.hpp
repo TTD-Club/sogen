@@ -16,6 +16,12 @@ namespace sogen
         uint64_t type{};
         uint64_t value{};
     };
+    struct linux_resource_limit
+    {
+        uint64_t current{};
+        uint64_t maximum{};
+    };
+
 
     struct linux_process_context
     {
@@ -29,11 +35,20 @@ namespace sogen
 
         uint32_t pid{1};
         uint32_t ppid{1};
+        uint32_t process_group_id{1};
+        uint32_t session_id{1};
+
 
         uint32_t uid{1000};
         uint32_t gid{1000};
         uint32_t euid{1000};
         uint32_t egid{1000};
+        std::map<uint32_t, linux_resource_limit> resource_limits{
+            {3, {8ULL << 20, UINT64_MAX}},
+            {7, {1024, 1ULL << 20}},
+            {8, {8ULL << 20, 8ULL << 20}},
+        };
+
 
         std::optional<int> exit_status{};
 
@@ -68,7 +83,7 @@ namespace sogen
                    std::string process_executable_path, uint64_t interpreter_base = 0, uint64_t initial_rip = 0, uint64_t vdso_base = 0);
 
         void serialize(utils::buffer_serializer& buffer) const;
-        void deserialize(utils::buffer_deserializer& buffer);
+        void deserialize(utils::buffer_deserializer& buffer, bool restore_host_resources = true);
     };
 
 } // namespace sogen

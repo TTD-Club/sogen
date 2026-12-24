@@ -407,7 +407,24 @@ namespace sogen::py
         parse_mounts(kwargs.contains("mounts") ? kwargs["mounts"] : nb::none(), settings.mounts);
         settings.port_mappings = parse_port_mappings(kwargs.contains("port_mappings") ? kwargs["port_mappings"] : nb::none());
         settings.fake_env.number_of_processors = get_kwarg<uint32_t>(kwargs, "number_of_processors", 4);
-        settings.fake_env.nt_product_type = static_cast<uint8_t>(get_kwarg<uint32_t>(kwargs, "nt_product_type", 1));
+        const auto product_type = get_kwarg<uint32_t>(kwargs, "nt_product_type", 1);
+        if (product_type > std::numeric_limits<uint8_t>::max())
+        {
+            throw std::invalid_argument("nt_product_type must fit in one byte");
+        }
+        settings.fake_env.nt_product_type = static_cast<uint8_t>(product_type);
+        settings.fake_env.physical_page_count =
+            get_kwarg<uint32_t>(kwargs, "physical_page_count", settings.fake_env.physical_page_count);
+        settings.fake_env.volume_bytes_per_sector =
+            get_kwarg<uint32_t>(kwargs, "volume_bytes_per_sector", settings.fake_env.volume_bytes_per_sector);
+        settings.fake_env.volume_sectors_per_allocation_unit = get_kwarg<uint32_t>(
+            kwargs, "volume_sectors_per_allocation_unit", settings.fake_env.volume_sectors_per_allocation_unit);
+        settings.fake_env.volume_total_allocation_units = get_kwarg<uint64_t>(
+            kwargs, "volume_total_allocation_units", settings.fake_env.volume_total_allocation_units);
+        settings.fake_env.volume_available_allocation_units = get_kwarg<uint64_t>(
+            kwargs, "volume_available_allocation_units", settings.fake_env.volume_available_allocation_units);
+        settings.fake_env.minimum_process_count =
+            get_kwarg<uint32_t>(kwargs, "minimum_process_count", settings.fake_env.minimum_process_count);
         settings.network = get_network_mode(kwargs);
         return settings;
     }

@@ -374,6 +374,8 @@ namespace sogen
         virtual process_error set_thread_context(uint32_t thread_id, std::span<const uint8_t> context, bool wow64) = 0;
         virtual process_thread_information thread_information(uint32_t thread_id) = 0;
         virtual process_suspend_result suspend_thread(uint32_t thread_id, bool resume) = 0;
+        virtual process_error queue_user_apc(uint32_t thread_id, uint32_t flags, uint64_t routine, uint64_t argument1,
+                                             uint64_t argument2, uint64_t argument3) = 0;
         virtual process_memory_region query_memory(uint64_t address) const = 0;
         virtual process_object_install_result install_object(const process_shared_object& object) = 0;
         virtual process_object_export_result export_object(uint64_t handle) = 0;
@@ -493,6 +495,13 @@ namespace sogen
         virtual process_suspend_result suspend_thread(managed_process /*process*/, uint32_t /*thread_id*/, bool /*resume*/)
         {
             return {.error = process_error::unavailable};
+        }
+
+        virtual process_error queue_user_apc(managed_process /*process*/, uint32_t /*thread_id*/, uint32_t /*flags*/,
+                                             uint64_t /*routine*/, uint64_t /*argument1*/, uint64_t /*argument2*/,
+                                             uint64_t /*argument3*/)
+        {
+            return process_error::unavailable;
         }
 
         virtual process_memory_region query_memory(managed_process /*process*/, uint64_t /*address*/) const

@@ -10,6 +10,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace sogen::ttd
 {
@@ -1073,6 +1074,90 @@ namespace sogen::ttd
         return registers;
     }
 
+    std::vector<std::byte> encode_process_images(const std::span<const process_image_entry> images)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, images.size());
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (const auto& image : images)
+        {
+            if (image.step < previous_step || image.event_number < previous_event)
+            {
+                throw std::runtime_error("TTD process images must be in recording order");
+            }
+            put_varint(raw, image.step - previous_step);
+            put_varint(raw, image.event_number - previous_event);
+            put_text(raw, image.executable);
+            put_varint(raw, image.arguments.size());
+            for (const auto& argument : image.arguments)
+            {
+                put_text(raw, argument);
+            }
+            put_varint(raw, image.environment.size());
+            for (const auto& variable : image.environment)
+            {
+                put_text(raw, variable);
+            }
+            previous_step = image.step;
+            previous_event = image.event_number;
+        }
+        return compress_table(raw, "process images");
+    }
+
+    std::vector<process_image_entry> decode_process_images(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        const auto count = reader.varint();
+        if (count > raw.size() / 5)
+        {
+            throw std::runtime_error("Invalid TTD process images");
+        }
+        std::vector<process_image_entry> images(static_cast<size_t>(count));
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (auto& image : images)
+        {
+            const auto step_delta = reader.varint();
+            const auto event_delta = reader.varint();
+            if (step_delta > UINT64_MAX - previous_step || event_delta > UINT64_MAX - previous_event)
+            {
+                throw std::runtime_error("Invalid TTD process image position");
+            }
+            image.step = previous_step + step_delta;
+            image.event_number = previous_event + event_delta;
+            image.executable = read_text(reader);
+            const auto argument_count = reader.varint();
+            if (argument_count > reader.size() - reader.offset())
+            {
+                throw std::runtime_error("Invalid TTD process image arguments");
+            }
+            image.arguments.resize(static_cast<size_t>(argument_count));
+            for (auto& argument : image.arguments)
+            {
+                argument = read_text(reader);
+            }
+            const auto environment_count = reader.varint();
+            if (environment_count > reader.size() - reader.offset())
+            {
+                throw std::runtime_error("Invalid TTD process image environment");
+            }
+            image.environment.resize(static_cast<size_t>(environment_count));
+            for (auto& variable : image.environment)
+            {
+                variable = read_text(reader);
+            }
+            previous_step = image.step;
+            previous_event = image.event_number;
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD process images");
+        }
+        return images;
+    }
+
     std::vector<std::byte> encode_modules(const std::span<const module_entry> modules)
     {
         std::vector<std::byte> raw{};
@@ -1946,6 +2031,258 @@ namespace sogen::ttd
             throw std::runtime_error("Invalid TTD network inputs");
         }
         return result;
+    }
+
+    std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, inputs.inputs.size());
+        uint64_t previous_step = 0;
+        for (const auto& input : inputs.inputs)
+        {
+            if (input.step < previous_step)
+            {
+                throw std::runtime_error("Native replay inputs are not monotonic");
+            }
+            put_varint(raw, input.step - previous_step);
+            previous_step = input.step;
+            raw.push_back(static_cast<std::byte>(input.kind));
+            put_varint(raw, input.call);
+            put_varint(raw, input.argument);
+            raw.push_back(static_cast<std::byte>(input.continuation));
+            put_varint(raw, input.effects.size());
+            for (const auto& effect : input.effects)
+            {
+                raw.push_back(static_cast<std::byte>(effect.kind));
+                put_varint(raw, effect.address);
+                put_varint(raw, effect.size);
+                put_varint(raw, effect.protection);
+                put_varint(raw, effect.data.size());
+                raw.insert(raw.end(), effect.data.begin(), effect.data.end());
+            }
+            put_varint(raw, input.state.size());
+            raw.insert(raw.end(), input.state.begin(), input.state.end());
+        }
+        return compress_table(raw, "native replay inputs");
+    }
+
+    native_replay_inputs decode_native_replay_inputs(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        native_replay_inputs result{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD native replay inputs");
+        }
+        result.inputs.reserve(static_cast<size_t>(count));
+        uint64_t step = 0;
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            const auto delta = reader.varint();
+            if (delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD native replay input step");
+            }
+            step += delta;
+            native_replay_input input{.step = step};
+            input.kind = static_cast<native_replay_input_kind>(reader.bytes(1)[0]);
+            if (input.kind < native_replay_input_kind::syscall || input.kind > native_replay_input_kind::timestamp_counter)
+            {
+                throw std::runtime_error("Invalid TTD native replay input kind");
+            }
+            input.call = reader.varint();
+            input.argument = reader.varint();
+            input.continuation = static_cast<uint8_t>(reader.bytes(1)[0]);
+            const auto effect_count = reader.varint();
+            if (effect_count > raw.size())
+            {
+                throw std::runtime_error("Invalid TTD native replay effects");
+            }
+            input.effects.reserve(static_cast<size_t>(effect_count));
+            for (uint64_t effect_index = 0; effect_index < effect_count; ++effect_index)
+            {
+                native_replay_effect effect{};
+                effect.kind = static_cast<native_replay_effect_kind>(reader.bytes(1)[0]);
+                if (effect.kind < native_replay_effect_kind::host_write || effect.kind > native_replay_effect_kind::unmap)
+                {
+                    throw std::runtime_error("Invalid TTD native replay effect kind");
+                }
+                effect.address = reader.varint();
+                effect.size = reader.varint();
+                const auto protection = reader.varint();
+                if (protection > UINT32_MAX)
+                {
+                    throw std::runtime_error("Invalid TTD native replay protection");
+                }
+                effect.protection = static_cast<uint32_t>(protection);
+                const auto data = reader.bytes(reader.varint());
+                effect.data.assign(data.begin(), data.end());
+                if ((effect.kind == native_replay_effect_kind::host_write) != (effect.data.size() == effect.size))
+                {
+                    throw std::runtime_error("Invalid TTD native replay effect data");
+                }
+                input.effects.push_back(std::move(effect));
+            }
+            const auto state = reader.bytes(reader.varint());
+            input.state.assign(state.begin(), state.end());
+            result.inputs.push_back(std::move(input));
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD native replay inputs");
+        }
+        return result;
+    }
+
+    std::vector<std::byte> encode_external_states(const external_states& states)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, states.entries.size());
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (const auto& entry : states.entries)
+        {
+            if (entry.step < previous_step || entry.event_number < previous_event)
+            {
+                throw std::runtime_error("External states are not monotonic");
+            }
+            put_varint(raw, entry.step - previous_step);
+            put_varint(raw, entry.event_number - previous_event);
+            previous_step = entry.step;
+            previous_event = entry.event_number;
+            put_varint(raw, entry.state.size());
+            raw.insert(raw.end(), entry.state.begin(), entry.state.end());
+        }
+        return compress_table(raw, "external states");
+    }
+
+    external_states decode_external_states(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        external_states result{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD external states");
+        }
+        result.entries.reserve(static_cast<size_t>(count));
+        uint64_t step{};
+        uint64_t event_number{};
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            const auto step_delta = reader.varint();
+            if (step_delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD external state position");
+            }
+            step += step_delta;
+            const auto event_delta = reader.varint();
+            if (event_delta > UINT64_MAX - event_number)
+            {
+                throw std::runtime_error("Invalid TTD external state event number");
+            }
+            event_number += event_delta;
+            const auto state = reader.bytes(reader.varint());
+            result.entries.push_back({
+                .step = step,
+                .event_number = event_number,
+                .state = {state.begin(), state.end()},
+            });
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD external states");
+        }
+        return result;
+    }
+
+    std::vector<std::byte> encode_native_network_records(const native_network_records& records)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, records.events.size());
+        uint64_t previous_step{};
+        for (const auto& event : records.events)
+        {
+            if (event.step < previous_step)
+            {
+                throw std::runtime_error("Native network events are not monotonic");
+            }
+            put_varint(raw, event.step - previous_step);
+            previous_step = event.step;
+            put_varint(raw, event.process_id);
+            put_varint(raw, event.socket_id);
+            put_text(raw, event.action);
+            put_text(raw, event.protocol);
+            put_text(raw, event.local_address);
+            put_text(raw, event.remote_address);
+            put_text(raw, event.hostname);
+            put_varint(raw, event.byte_count);
+            put_varint(raw, zigzag(static_cast<uint64_t>(static_cast<int64_t>(event.error))));
+            raw.push_back(static_cast<std::byte>(event.blocked));
+            put_varint(raw, event.payload.size());
+            raw.insert(raw.end(), event.payload.begin(), event.payload.end());
+        }
+        return compress_table(raw, "native network events");
+    }
+
+    native_network_records decode_native_network_records(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        native_network_records records{};
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD native network events");
+        }
+        records.events.reserve(static_cast<size_t>(count));
+        uint64_t step{};
+        for (uint64_t index = 0; index < count; ++index)
+        {
+            const auto delta = reader.varint();
+            if (delta > UINT64_MAX - step)
+            {
+                throw std::runtime_error("Invalid TTD native network event step");
+            }
+            step += delta;
+            native_network_record event{.step = step};
+            const auto process_id = reader.varint();
+            if (process_id > UINT32_MAX)
+            {
+                throw std::runtime_error("Invalid TTD native network process ID");
+            }
+            event.process_id = static_cast<uint32_t>(process_id);
+            event.socket_id = reader.varint();
+            event.action = read_text(reader);
+            event.protocol = read_text(reader);
+            event.local_address = read_text(reader);
+            event.remote_address = read_text(reader);
+            event.hostname = read_text(reader);
+            event.byte_count = reader.varint();
+            const auto error = static_cast<int64_t>(unzigzag(reader.varint()));
+            if (!std::in_range<int32_t>(error))
+            {
+                throw std::runtime_error("Invalid TTD native network error");
+            }
+            event.error = static_cast<int32_t>(error);
+            const auto blocked = reader.byte();
+            if (blocked > 1)
+            {
+                throw std::runtime_error("Invalid TTD native network blocked flag");
+            }
+            event.blocked = blocked != 0;
+            const auto payload = reader.bytes(reader.varint());
+            event.payload.assign(payload.begin(), payload.end());
+            records.events.push_back(std::move(event));
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD native network events");
+        }
+        return records;
     }
 
     std::vector<std::byte> encode_bulk_block(const std::span<const std::byte> data, const int level)

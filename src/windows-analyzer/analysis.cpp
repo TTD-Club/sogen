@@ -359,6 +359,19 @@ namespace sogen
             }
         }
 
+        void handle_process_create(const analysis_context& c, const uint32_t process_id, const uint32_t thread_id,
+                                   const std::string_view image_path, const std::string_view command_line,
+                                   const bool suspended)
+        {
+            c.emit_observation<process_create_event>([&](auto& event) {
+                event.created_process_id = process_id;
+                event.created_thread_id = thread_id;
+                event.image_path = image_path;
+                event.command_line = command_line;
+                event.suspended = suspended;
+            });
+        }
+
         void handle_thread_create(const analysis_context& c, handle, emulator_thread& t)
         {
             if (c.settings->skip_generic_activity)
@@ -759,6 +772,24 @@ namespace sogen
             c.emit_observation<rdtscp_event>();
         }
 
+        void populate_syscall_event(analysis_context& c, syscall_event& event, const uint32_t syscall_id,
+                                    const std::string_view syscall_name)
+        {
+            event.syscall_id = syscall_id;
+            event.syscall_name = std::string(syscall_name);
+            if (syscall_name != "NtRaiseHardError")
+            {
+                return;
+            }
+
+            event.hard_error_status = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 0));
+            event.hard_error_parameter_count = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 1));
+            event.hard_error_unicode_mask = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 2));
+            event.hard_error_parameters = get_traced_argument(*c.win_emu, 3);
+            event.hard_error_response_option = static_cast<uint32_t>(get_traced_argument(*c.win_emu, 4));
+            event.hard_error_response = get_traced_argument(*c.win_emu, 5);
+        }
+
         emulator_callbacks::continuation handle_syscall(analysis_context& c, const uint32_t syscall_id, const std::string_view syscall_name)
         {
             if (syscall_name != "NtQuerySystemInformation" && syscall_name != "NtQueryInformationProcess" &&
@@ -801,8 +832,7 @@ namespace sogen
                 c.emit_observation<syscall_event>([&](auto& event) {
                     event.call_count = call_count;
                     event.classification = syscall_classification::inline_syscall;
-                    event.syscall_id = syscall_id;
-                    event.syscall_name = std::string(syscall_name);
+                    populate_syscall_event(c, event, syscall_id, syscall_name);
                 });
 
                 if (break_before_traced_syscall(c, call_count, address))
@@ -831,8 +861,7 @@ namespace sogen
                     c.emit_observation<syscall_event>([&](auto& event) {
                         event.call_count = call_count;
                         event.classification = syscall_classification::regular;
-                        event.syscall_id = syscall_id;
-                        event.syscall_name = std::string(syscall_name);
+                        populate_syscall_event(c, event, syscall_id, syscall_name);
                         event.caller_rip = return_address;
                         event.caller_module = caller_context.module_name;
                         event.caller_function = caller_context.function;
@@ -852,8 +881,7 @@ namespace sogen
                 c.emit_observation<syscall_event>([&](auto& event) {
                     event.call_count = call_count;
                     event.classification = syscall_classification::crafted_out_of_line;
-                    event.syscall_id = syscall_id;
-                    event.syscall_name = std::string(syscall_name);
+                    populate_syscall_event(c, event, syscall_id, syscall_name);
                     event.caller_rip = previous_ip;
                     event.caller_module = caller_context.module_name;
                     event.caller_function = caller_context.function;
@@ -906,19 +934,25 @@ namespace sogen
 
             c.win_emu->emu().hook_memory_write(min, watched_size,
                                                [&c](cpu_interface&, const uint64_t address, const void* value, size_t size) {
-                                                   const auto& watched_module = *c.win_emu->mod_manager.executable;
-
-                                                   const auto sym = watched_module.imports.find(address);
-                                                   if (sym == watched_module.imports.end())
+                                                   const auto* watched_module =
+                                                       c.win_emu->mod_manager.find_by_address(address);
+                                                   if (!watched_module)
                                                    {
-                                                       // TODO: Print unaligned write accesses?
+                                                       return;
+                                                   }
+
+                                                   const auto sym = watched_module->imports.find(address);
+                                                   if (sym == watched_module->imports.end() ||
+                                                       sym->second.module_index >= watched_module->imported_modules.size())
+                                                   {
                                                        return;
                                                    }
 
                                                    uint64_t int_value{};
                                                    memcpy(&int_value, value, std::min(size, sizeof(int_value)));
 
-                                                   const auto import_module = watched_module.imported_modules.at(sym->second.module_index);
+                                                   const auto& import_module =
+                                                       watched_module->imported_modules[sym->second.module_index];
 
                                                    c.emit_observation<import_write_event>([&](auto& event) {
                                                        event.size = size;
@@ -931,7 +965,11 @@ namespace sogen
             c.win_emu->emu().hook_memory_read(
                 min, watched_size, [&c, slot_size](cpu_interface&, const uint64_t address, const void*, size_t) {
                     const auto rip = c.win_emu->active_cpu().read_instruction_pointer();
-                    const auto& watched_module = *c.win_emu->mod_manager.executable;
+                    const auto* watched_module = c.win_emu->mod_manager.find_by_address(address);
+                    if (!watched_module)
+                    {
+                        return;
+                    }
                     const auto accessor_module = get_module_if_interesting(c.win_emu->mod_manager, c.settings->modules, rip);
 
                     if (!accessor_module.has_value())
@@ -939,8 +977,9 @@ namespace sogen
                         return;
                     }
 
-                    const auto sym = watched_module.imports.find(address);
-                    if (sym == watched_module.imports.end())
+                    const auto sym = watched_module->imports.find(address);
+                    if (sym == watched_module->imports.end() ||
+                        sym->second.module_index >= watched_module->imported_modules.size())
                     {
                         return;
                     }
@@ -950,7 +989,7 @@ namespace sogen
                                                                    : c.win_emu->memory.read_memory<uint64_t>(address);
                     access.access_context = c.make_execution_context();
                     access.import_name = sym->second.name;
-                    access.import_module = watched_module.imported_modules.at(sym->second.module_index);
+                    access.import_module = watched_module->imported_modules[sym->second.module_index];
 
                     const auto& t = c.win_emu->current_thread();
                     access.access_inst_count = t.executed_instructions;
@@ -1030,6 +1069,7 @@ namespace sogen
         (void)cb.on_module_unload.add(make_callback(c, handle_module_unload));
         (void)cb.on_section_first_execution.add(make_callback(c, handle_section_first_execution));
 
+        cb.on_process_create = make_callback(c, handle_process_create);
         cb.on_thread_create = make_callback(c, handle_thread_create);
         cb.on_thread_terminated = make_callback(c, handle_thread_terminated);
         cb.on_thread_switch = make_callback(c, handle_thread_switch);

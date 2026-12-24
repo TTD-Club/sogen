@@ -5,10 +5,11 @@
 #include <posix_result.hpp>
 
 #include <array>
-#include <optional>
-#include <string>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <variant>
 
 namespace sogen
@@ -40,8 +41,19 @@ namespace sogen
         constexpr uint64_t MACOS_EPIPE = 32;
         constexpr uint64_t MACOS_EAGAIN = 35;
         constexpr uint64_t MACOS_ENOTSOCK = 38;
+        constexpr uint64_t MACOS_ENOPROTOOPT = 42;
+        constexpr uint64_t MACOS_ENOTSUP = 45;
         constexpr uint64_t MACOS_EAFNOSUPPORT = 47;
+        constexpr uint64_t MACOS_EPROTONOSUPPORT = 43;
+        constexpr uint64_t MACOS_EADDRINUSE = 48;
+        constexpr uint64_t MACOS_EADDRNOTAVAIL = 49;
+        constexpr uint64_t MACOS_ENETUNREACH = 51;
+        constexpr uint64_t MACOS_ECONNRESET = 54;
+        constexpr uint64_t MACOS_EISCONN = 56;
         constexpr uint64_t MACOS_ENOTCONN = 57;
+        constexpr uint64_t MACOS_ETIMEDOUT = 60;
+        constexpr uint64_t MACOS_ECONNREFUSED = 61;
+        constexpr uint64_t MACOS_EHOSTUNREACH = 65;
         constexpr uint64_t MACOS_ENOSPC = 28;
         constexpr uint64_t MACOS_EROFS = 30;
         constexpr uint64_t MACOS_ERANGE = 34;
@@ -135,11 +147,29 @@ namespace sogen
 
     using macos_syscall_handler = void (*)(const macos_syscall_context&);
 
-    inline uint64_t get_macos_syscall_argument(x86_64_emulator& emu, const size_t index)
+    inline std::optional<uint64_t> try_get_macos_syscall_argument(x86_64_emulator& emu, const size_t index)
     {
         constexpr std::array argument_registers{x86_register::rdi, x86_register::rsi, x86_register::rdx,
                                                 x86_register::r10, x86_register::r8,  x86_register::r9};
-        return emu.reg(argument_registers.at(index));
+        if (index < argument_registers.size())
+        {
+            return emu.reg<uint64_t>(argument_registers[index]);
+        }
+
+        uint64_t value{};
+        const auto address =
+            emu.reg<uint64_t>(x86_register::rsp) + sizeof(uint64_t) + ((index - argument_registers.size()) * sizeof(uint64_t));
+        return emu.try_read_memory(address, &value, sizeof(value)) ? std::optional{value} : std::nullopt;
+    }
+
+    inline uint64_t get_macos_syscall_argument(x86_64_emulator& emu, const size_t index)
+    {
+        const auto value = try_get_macos_syscall_argument(emu, index);
+        if (!value)
+        {
+            throw std::runtime_error("Cannot read macOS syscall stack argument");
+        }
+        return *value;
     }
 
     inline std::optional<std::string> read_guest_string(x86_64_emulator& emu, const uint64_t address, const size_t max_length = 1024)

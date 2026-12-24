@@ -62,6 +62,7 @@ namespace sogen
         constexpr int32_t task_host_port = 2;
         constexpr int32_t task_name_port = 3;
         constexpr int32_t task_bootstrap_port = 4;
+        constexpr int32_t task_debug_control_port = 10;
 
         switch (read_mig_field<int32_t>(request, MIG_BODY_OFFSET))
         {
@@ -72,6 +73,8 @@ namespace sogen
             return make_mig_port_reply(request, macos_mach_ports::HOST_PORT_NAME);
         case task_bootstrap_port:
             return make_mig_port_reply(request, macos_mach_ports::BOOTSTRAP_PORT_NAME);
+        case task_debug_control_port:
+            return make_mig_port_reply(request, 0);
         default:
             c.emu_ref.log.error("Unhandled task_get_special_port(%d)\n", read_mig_field<int32_t>(request, MIG_BODY_OFFSET));
             return {};

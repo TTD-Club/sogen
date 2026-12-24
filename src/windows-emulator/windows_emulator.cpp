@@ -28,10 +28,8 @@ namespace sogen
 
     constexpr auto MAX_INSTRUCTIONS_PER_TIME_SLICE = 0x20000;
 
-    // The relative clock ticks once per instruction (and per idle tick). At a rate near what the emulator runs, the guest's
-    // timeouts last about as long as they do in real time: work another thread does meanwhile doesn't use them up.
-    constexpr uint64_t RELATIVE_TICKS_PER_SECOND = 100'000'000;
-    using relative_tick = std::chrono::duration<int64_t, std::ratio<1, RELATIVE_TICKS_PER_SECOND>>;
+    // The relative clock ticks once per instruction (and per idle tick). Its configured rate defines guest time.
+    constexpr uint64_t MAX_RELATIVE_TICKS_PER_SECOND = 1'000'000'000;
     constexpr auto MAX_BASIC_BLOCKS_PER_TIME_SLICE = 0x8000;
 
     namespace
@@ -800,8 +798,9 @@ namespace sogen
             const uint64_t* idle_ticks_{};
             const system_time_point* system_start_{};
 
-            instruction_tick_clock(const uint64_t& instructions, const uint64_t& idle_ticks, const system_time_point& system_start)
-                : tick_clock(RELATIVE_TICKS_PER_SECOND),
+            instruction_tick_clock(const uint64_t frequency, const uint64_t& instructions, const uint64_t& idle_ticks,
+                                   const system_time_point& system_start)
+                : tick_clock(frequency),
                   instructions_(&instructions),
                   idle_ticks_(&idle_ticks),
                   system_start_(&system_start)
@@ -819,7 +818,8 @@ namespace sogen
             }
         };
 
-        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t& instructions, const uint64_t& idle_ticks,
+        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency,
+                                                const uint64_t& instructions, const uint64_t& idle_ticks,
                                                 const utils::clock::system_time_point& relative_time_start, const bool use_relative_time)
         {
             if (interfaces.clock)
@@ -829,10 +829,22 @@ namespace sogen
 
             if (use_relative_time)
             {
-                return std::make_unique<instruction_tick_clock>(instructions, idle_ticks, relative_time_start);
+                return std::make_unique<instruction_tick_clock>(frequency, instructions, idle_ticks, relative_time_start);
             }
 
             return std::make_unique<utils::clock>();
+        }
+
+        uint64_t duration_ticks(const std::chrono::steady_clock::duration duration, const uint64_t frequency)
+        {
+            if (duration <= std::chrono::steady_clock::duration::zero())
+            {
+                return 0;
+            }
+            const auto nanoseconds = static_cast<uint64_t>(std::chrono::ceil<std::chrono::nanoseconds>(duration).count());
+            const auto whole = nanoseconds / 1'000'000'000;
+            const auto fraction = nanoseconds % 1'000'000'000;
+            return whole * frequency + (fraction * frequency + 999'999'999) / 1'000'000'000;
         }
 
         std::unique_ptr<network::dns_lookup> get_dns_lookup(emulator_interfaces& interfaces, const network::network_mode mode)
@@ -964,10 +976,12 @@ namespace sogen
     windows_emulator::windows_emulator(std::unique_ptr<guest_machine> emu, const emulator_settings& settings, emulator_callbacks callbacks,
                                        emulator_interfaces interfaces)
         : relative_time_start_(settings.relative_time_start),
+          relative_time_frequency_(settings.relative_time_frequency),
           emu_(std::move(emu)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
-          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->executed_instructions_, this->idle_ticks_,
+          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->relative_time_frequency_,
+                                                             this->executed_instructions_, this->idle_ticks_,
                                                              this->relative_time_start_, settings.use_relative_time))),
           network_mode_(settings.network),
           dns_lookup_(get_dns_lookup(interfaces, settings.network)),
@@ -1021,6 +1035,13 @@ namespace sogen
         {
             throw std::invalid_argument("At least one vCPU is required");
         }
+        if (this->use_relative_time_ &&
+            (this->relative_time_frequency_ == 0 || this->relative_time_frequency_ > MAX_RELATIVE_TICKS_PER_SECOND))
+        {
+            throw std::invalid_argument("Relative clock frequency must be between 1 and 1000000000 ticks per second");
+        }
+
+        this->set_fake_environment(this->fake_env);
 
         if (!this->emu_->supports_timestamp_counter_interception() && (this->intercept_rdtsc_ || !this->use_native_timestamp_counter_))
         {
@@ -1085,6 +1106,69 @@ namespace sogen
         }
 
         this->setup_hooks();
+    }
+
+    void windows_emulator::set_fake_environment(fake_environment_config environment)
+    {
+        environment.number_of_processors = std::max(environment.number_of_processors, this->vcpu_count_);
+        if (this->setup_completed_)
+        {
+            if (environment == this->fake_env)
+            {
+                return;
+            }
+            throw std::logic_error("The fake environment cannot change after process setup");
+        }
+
+        if (!environment.number_of_processors || !environment.physical_page_count ||
+            environment.physical_page_count > std::numeric_limits<uint32_t>::max() - 0x000abea7 ||
+            !environment.volume_bytes_per_sector || !environment.volume_sectors_per_allocation_unit ||
+            !environment.volume_total_allocation_units ||
+            environment.volume_available_allocation_units > environment.volume_total_allocation_units ||
+            environment.minimum_process_count > 65536)
+        {
+            throw std::invalid_argument("The fake environment has invalid system geometry");
+        }
+
+        this->fake_env = environment;
+        this->system_process_inventory_.assign(system_processes.begin(), system_processes.end());
+        const auto minimum_system_processes =
+            environment.minimum_process_count > 0 ? environment.minimum_process_count - 1 : 0;
+        const auto extra_processes =
+            minimum_system_processes > this->system_process_inventory_.size()
+                ? minimum_system_processes - this->system_process_inventory_.size()
+                : 0;
+        const auto explorer =
+            std::ranges::find(this->system_process_inventory_, u"explorer.exe", &system_process::image_name);
+        auto insertion_offset = static_cast<size_t>(explorer - this->system_process_inventory_.begin());
+        for (size_t index = 0; index < extra_processes; ++index)
+        {
+            this->system_process_inventory_.insert(this->system_process_inventory_.begin() + insertion_offset++, {
+                .id = 0x10000u + static_cast<uint32_t>(index) * 4u,
+                .parent_id = 0x354,
+                .session_id = 0,
+                .base_priority = 8,
+                .thread_count = 1,
+                .image_name = u"svchost.exe",
+                .image_path = u"C:\\Windows\\System32\\svchost.exe",
+            });
+        }
+    }
+
+    const system_process* windows_emulator::find_system_process(const uint64_t id) const
+    {
+        const auto entry = std::ranges::find(this->system_process_inventory_, id, &system_process::id);
+        return entry == this->system_process_inventory_.end() ? nullptr : &*entry;
+    }
+
+    const system_process* windows_emulator::find_system_process(const handle process_handle) const
+    {
+        if (!process_handle.value.is_pseudo || process_handle.value.type != handle_types::process ||
+            process_handle.value.id == 0)
+        {
+            return nullptr;
+        }
+        return this->find_system_process(uint64_t{process_handle.value.id});
     }
 
     windows_emulator::~windows_emulator()
@@ -1239,7 +1323,7 @@ namespace sogen
 
             // Under relative time, idling skips to the next deadline (at most about two minutes ahead), so that waits and
             // timers wake in the order of their due times.
-            constexpr auto max_idle_advance = static_cast<uint64_t>(std::chrono::ceil<relative_tick>(std::chrono::seconds(131)).count());
+            const auto max_idle_advance = duration_ticks(std::chrono::seconds(131), this->relative_time_frequency_);
             uint64_t idle_advance = max_idle_advance;
             if (this->use_relative_time_)
             {
@@ -1247,9 +1331,16 @@ namespace sogen
                 if (const auto deadline = next_deadline(this->process, now))
                 {
                     // One tick past it: timed-out waits compare strictly.
-                    const auto until = std::chrono::ceil<relative_tick>(*deadline - now).count();
-                    idle_advance = std::clamp<uint64_t>(static_cast<uint64_t>(until) + 1, 1, max_idle_advance);
+                    const auto until = duration_ticks(*deadline - now, this->relative_time_frequency_);
+                    idle_advance = std::clamp<uint64_t>(until + 1, 1, max_idle_advance);
                 }
+            }
+            if (this->virtual_time_limit_ticks_)
+            {
+                const auto elapsed = this->virtual_time_ticks();
+                idle_advance = elapsed >= this->virtual_time_limit_ticks_
+                                   ? 0
+                                   : std::min(idle_advance, this->virtual_time_limit_ticks_ - elapsed);
             }
 
             ++this->idle_vcpus_;
@@ -1268,6 +1359,10 @@ namespace sogen
             if (this->use_relative_time_)
             {
                 this->idle_ticks_ += idle_advance;
+                if (this->virtual_time_limit_ticks_ && this->virtual_time_ticks() >= this->virtual_time_limit_ticks_)
+                {
+                    this->should_stop = true;
+                }
             }
             else
             {
@@ -1492,6 +1587,16 @@ namespace sogen
         return switch_to_thread(*this, vcpu, *thread, true);
     }
 
+    void windows_emulator::before_next_instruction(std::function<void()> callback)
+    {
+        this->before_next_instruction_ = std::move(callback);
+    }
+
+    void windows_emulator::cancel_before_next_instruction()
+    {
+        this->before_next_instruction_ = {};
+    }
+
     void windows_emulator::on_instruction_execution(vcpu_context& vcpu, const uint64_t address, const size_t size)
     {
         auto& thread = vcpu.thread();
@@ -1499,6 +1604,12 @@ namespace sogen
         if (!thread.callback_stack.empty() && address == this->process.zw_callback_return)
         {
             thread.callback_return_rax = this->abi().return_value(vcpu.cpu);
+        }
+
+        if (this->before_next_instruction_)
+        {
+            auto callback = std::exchange(this->before_next_instruction_, {});
+            callback();
         }
 
         // Yielding stops the CPU before this instruction runs; it executes (and is counted) when the thread resumes.
@@ -2192,6 +2303,13 @@ namespace sogen
                 });
             }
         }
+    }
+    void windows_emulator::settle_initial_debugger_state()
+    {
+        this->setup_process_if_necessary();
+        this->debugger_.begin_emulation();
+        const auto end_debugger_emulation = utils::finally([this] { this->debugger_.end_emulation(); });
+        this->report_debugger_process_start();
     }
 
     void windows_emulator::start(size_t count)
@@ -3475,6 +3593,12 @@ namespace sogen
         this->serialize_state(buffer, true, &memory_offset);
     }
 
+    void windows_emulator::serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                     std::pair<size_t, size_t>& memory_contents_range) const
+    {
+        this->serialize_state(buffer, true, &memory_offset, &memory_contents_range);
+    }
+
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer) const
     {
         this->serialize_state(buffer, false);
@@ -3483,6 +3607,11 @@ namespace sogen
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset) const
     {
         this->serialize_state(buffer, false, &memory_offset);
+    }
+    void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
+                                                             const std::function<void()>& capture_memory) const
+    {
+        this->serialize_state(buffer, false, &memory_offset, nullptr, capture_memory);
     }
 
     void windows_emulator::deserialize(utils::buffer_deserializer& buffer)
@@ -3495,7 +3624,9 @@ namespace sogen
         this->deserialize_state(buffer, [&] { this->memory.deserialize_memory_state(buffer, pages); });
     }
 
-    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset) const
+    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset,
+                                           std::pair<size_t, size_t>* memory_contents_range,
+                                           const std::function<void()>& capture_memory) const
     {
         this->ensure_serialization_support();
         for (uint32_t i = 1; i < this->vcpu_count_; ++i)
@@ -3525,7 +3656,15 @@ namespace sogen
         {
             *memory_offset = buffer.get_buffer().size();
         }
-        this->memory.serialize_memory_state(buffer, !memory_contents);
+        const auto contents_begin = this->memory.serialize_memory_state(buffer, !memory_contents);
+        if (memory_contents_range)
+        {
+            *memory_contents_range = {contents_begin, buffer.size()};
+        }
+        if (capture_memory)
+        {
+            capture_memory();
+        }
         this->mod_manager.serialize(buffer);
         this->dispatcher.serialize(buffer);
         this->process.serialize(buffer, this->vcpus_[0]->active_thread);

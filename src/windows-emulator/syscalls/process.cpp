@@ -414,7 +414,7 @@ namespace sogen
                                             const ACCESS_MASK /*thread_desired_access*/,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> process_object_attributes,
                                             const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> thread_object_attributes,
-                                            const ULONG process_flags, const ULONG /*thread_flags*/,
+                                            const ULONG process_flags, const ULONG thread_flags,
                                             const emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_parameters,
                                             const emulator_object<PS_CREATE_INFO<EmulatorTraits<Emu64>>> create_info,
                                             const emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list)
@@ -637,6 +637,8 @@ namespace sogen
                 return status == STATUS_SUCCESS ? STATUS_CHILD_PROCESS_BLOCKED : status;
             }
 
+            const auto child_application = request.application;
+            const auto child_command_line = request.command_line;
             const auto image = pe_architecture_detector::detect_from_file(c.win_emu.file_sys, application_path);
             const auto child_is_wow64 = image.is_valid() && image.architecture == winpe::pe_arch::pe32;
 
@@ -665,6 +667,14 @@ namespace sogen
             initial_thread.thread_id = thread_id;
             const auto child_thread_handle = c.proc.managed_threads.store(std::move(initial_thread));
             (void)c.proc.managed_threads.set_attributes(child_thread_handle, get_handle_attributes(thread_object_attributes));
+            if (!(thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED))
+            {
+                if (const auto error = manager->resume_process(result.process.handle); error != process_error::none)
+                {
+                    return map_process_error(error);
+                }
+                c.proc.managed_threads.get(child_thread_handle)->resume_observed = true;
+            }
 
             process_handle.write(child_process_handle);
             thread_handle.write(child_thread_handle);
@@ -715,6 +725,13 @@ namespace sogen
                 }
             }
 
+            if (c.win_emu.callbacks.on_process_create)
+            {
+                c.win_emu.callbacks.on_process_create(
+                    process_id, thread_id, child_application, child_command_line,
+                    (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0);
+            }
+
             return STATUS_SUCCESS;
         }
 
@@ -728,7 +745,7 @@ namespace sogen
                 return STATUS_INVALID_INFO_CLASS;
             }
 
-            if (const auto* system = find_system_process(process_handle))
+            if (const auto* system = c.win_emu.find_system_process(process_handle))
             {
                 return query_system_process(c, *system, info_class, process_information, process_information_length, return_length);
             }
@@ -1629,6 +1646,52 @@ namespace sogen
             return STATUS_NOT_SUPPORTED;
         }
 
+        NTSTATUS handle_NtGetNextProcess(const syscall_context& c, const handle process_handle,
+                                         const ACCESS_MASK /*desired_access*/, const ULONG /*handle_attributes*/,
+                                         const ULONG flags, const emulator_object<handle> new_process_handle)
+        {
+            if (!new_process_handle.try_write(NULL_HANDLE))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (flags != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto processes = c.win_emu.system_process_inventory();
+            size_t next_index = 0;
+            if (process_handle == GUEST_PROCESS_HANDLE || process_handle == CURRENT_PROCESS)
+            {
+                return STATUS_NO_MORE_ENTRIES;
+            }
+            if (process_handle != NULL_HANDLE)
+            {
+                const auto* current = c.win_emu.find_system_process(process_handle);
+                if (!current)
+                {
+                    return process_handle.value.type == handle_types::process ? STATUS_INVALID_HANDLE
+                                                                             : STATUS_OBJECT_TYPE_MISMATCH;
+                }
+                next_index = static_cast<size_t>(current - processes.data()) + 1;
+            }
+
+            for (; next_index < processes.size(); ++next_index)
+            {
+                const auto& process = processes[next_index];
+                if (process.id != 0)
+                {
+                    new_process_handle.write(make_system_process_handle(process));
+                    return STATUS_SUCCESS;
+                }
+            }
+
+            // The real syscall enumerates the caller too. Its concrete process
+            // handle is closable and resolves like the current-process pseudo handle.
+            new_process_handle.write(GUEST_PROCESS_HANDLE);
+            return STATUS_SUCCESS;
+        }
+
         NTSTATUS handle_NtOpenProcess(const syscall_context& c, const emulator_object<handle> process_handle,
                                       const ACCESS_MASK desired_access,
                                       const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
@@ -1700,7 +1763,7 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
-            if (const auto* system = find_system_process(id.UniqueProcess); system && system->id != 0)
+            if (const auto* system = c.win_emu.find_system_process(id.UniqueProcess); system && system->id != 0)
             {
                 const auto status = check_system_process_access(*system, desired_access);
                 if (status == STATUS_SUCCESS)

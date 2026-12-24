@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -24,6 +26,9 @@ namespace sogen::ttd
 {
     namespace
     {
+        thread_local windows_emulator* active_recording_emulator{};
+        thread_local recorder* active_recording{};
+
         std::string path_text(const std::filesystem::path& path)
         {
             const auto text = path.u8string();
@@ -150,6 +155,57 @@ namespace sogen::ttd
                    std::to_string(version.get_windows_build_number()) + "." + std::to_string(version.get_windows_update_build_revision());
         }
 
+        void append_fake_environment(manifest_entries& manifest, const fake_environment_config& environment)
+        {
+            manifest.emplace_back("environment_processors", std::to_string(environment.number_of_processors));
+            manifest.emplace_back("environment_product_type", std::to_string(environment.nt_product_type));
+            manifest.emplace_back("environment_physical_pages", std::to_string(environment.physical_page_count));
+            manifest.emplace_back("environment_volume_sector_bytes", std::to_string(environment.volume_bytes_per_sector));
+            manifest.emplace_back("environment_volume_sectors_per_unit",
+                                  std::to_string(environment.volume_sectors_per_allocation_unit));
+            manifest.emplace_back("environment_volume_total_units", std::to_string(environment.volume_total_allocation_units));
+            manifest.emplace_back("environment_volume_free_units", std::to_string(environment.volume_available_allocation_units));
+            manifest.emplace_back("environment_process_count", std::to_string(environment.minimum_process_count));
+        }
+
+        template <typename T>
+        void read_manifest_integer(const trace& recorded, const std::string_view key, T& value)
+        {
+            const auto text = recorded.manifest_value(key);
+            if (!text)
+            {
+                return;
+            }
+            T parsed{};
+            const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), parsed);
+            if (error != std::errc{} || end != text->data() + text->size())
+            {
+                throw std::runtime_error("TTD trace has invalid " + std::string(key));
+            }
+            value = parsed;
+        }
+
+        void use_recorded_fake_environment(windows_emulator& win_emu, const trace& recorded)
+        {
+            auto environment = win_emu.fake_env;
+            read_manifest_integer(recorded, "environment_processors", environment.number_of_processors);
+            auto product_type = uint32_t{environment.nt_product_type};
+            read_manifest_integer(recorded, "environment_product_type", product_type);
+            if (product_type > std::numeric_limits<uint8_t>::max())
+            {
+                throw std::runtime_error("TTD trace has invalid environment_product_type");
+            }
+            environment.nt_product_type = static_cast<uint8_t>(product_type);
+            read_manifest_integer(recorded, "environment_physical_pages", environment.physical_page_count);
+            read_manifest_integer(recorded, "environment_volume_sector_bytes", environment.volume_bytes_per_sector);
+            read_manifest_integer(recorded, "environment_volume_sectors_per_unit",
+                                  environment.volume_sectors_per_allocation_unit);
+            read_manifest_integer(recorded, "environment_volume_total_units", environment.volume_total_allocation_units);
+            read_manifest_integer(recorded, "environment_volume_free_units", environment.volume_available_allocation_units);
+            read_manifest_integer(recorded, "environment_process_count", environment.minimum_process_count);
+            win_emu.set_fake_environment(environment);
+        }
+
         manifest_entries recording_manifest(windows_emulator& win_emu, const record_settings& settings)
         {
             win_emu.setup_process_if_necessary();
@@ -166,27 +222,11 @@ namespace sogen::ttd
                 {"executable", executable ? path_text(executable->path) : std::string()},
                 {"command_line", command_line(win_emu)},
                 {"checkpoint_interval", std::to_string(settings.checkpoint_interval)},
+                {"network_events", "native-network-v1"},
             };
+            append_fake_environment(manifest, win_emu.fake_env);
             manifest.insert(manifest.end(), settings.manifest.begin(), settings.manifest.end());
             return manifest;
-        }
-
-        // Refuses traces the emulator cannot replay and serves the registry from the trace's hives if it has them; before
-        // the emulator restores a checkpoint or sets up the process.
-        void prepare_emulator(windows_emulator& win_emu, const trace& recorded)
-        {
-            const auto backend = win_emu.emu().get_name();
-            if (const auto recorded_backend = recorded.manifest_value("backend"); recorded_backend && *recorded_backend != backend)
-            {
-                throw std::runtime_error("TTD trace was recorded with the " + std::string(*recorded_backend) + " backend, not " + backend);
-            }
-            if (const auto cpuid = recorded.manifest_value("cpuid"); cpuid && *cpuid != cpuid_scheme)
-            {
-                throw std::runtime_error("TTD trace was recorded with CPUID results " + std::string(*cpuid) + "; this build reports " +
-                                         std::string(cpuid_scheme));
-            }
-            use_recorded_registry(win_emu, recorded);
-            use_recorded_network(win_emu, recorded);
         }
 
         std::string difference_suffix(const std::vector<std::string>& differences)
@@ -198,6 +238,44 @@ namespace sogen::ttd
             }
             return suffix;
         }
+    }
+
+    void record_network_event(windows_emulator& win_emu, const network::native_network_event& event)
+    {
+        if (active_recording_emulator != &win_emu || active_recording == nullptr)
+        {
+            return;
+        }
+        active_recording->add_network_event({
+            .process_id = win_emu.process.process_id,
+            .socket_id = event.socket_id ^ (static_cast<uint64_t>(win_emu.process.process_id) << 32U),
+            .action = event.action,
+            .protocol = event.protocol,
+            .local_address = event.local_address,
+            .remote_address = event.remote_address,
+            .hostname = event.hostname,
+            .byte_count = event.byte_count,
+            .error = event.error,
+            .blocked = event.blocked,
+            .payload = {event.payload.begin(), event.payload.end()},
+        });
+    }
+
+    void prepare_emulator(windows_emulator& win_emu, const trace& recorded)
+    {
+        const auto backend = win_emu.emu().get_name();
+        if (const auto recorded_backend = recorded.manifest_value("backend"); recorded_backend && *recorded_backend != backend)
+        {
+            throw std::runtime_error("TTD trace was recorded with the " + std::string(*recorded_backend) + " backend, not " + backend);
+        }
+        if (const auto cpuid = recorded.manifest_value("cpuid"); cpuid && *cpuid != cpuid_scheme)
+        {
+            throw std::runtime_error("TTD trace was recorded with CPUID results " + std::string(*cpuid) + "; this build reports " +
+                                     std::string(cpuid_scheme));
+        }
+        use_recorded_fake_environment(win_emu, recorded);
+        use_recorded_registry(win_emu, recorded);
+        use_recorded_network(win_emu, recorded);
     }
 
     std::string registry_fingerprint(const std::filesystem::path& hive_directory)
@@ -405,9 +483,25 @@ namespace sogen::ttd
     void record(windows_emulator& win_emu, const record_settings& settings, const std::function<bool()>& interrupted)
     {
         require_deterministic(win_emu);
-        const auto stop_requested = [&] { return interrupted && interrupted(); };
+        const auto start_ticks = win_emu.virtual_time_ticks();
+        const auto end_ticks = settings.virtual_deadline_ticks.value_or(UINT64_MAX);
+        const auto stop_requested = [&] {
+            return (interrupted && interrupted()) ||
+                   (settings.virtual_deadline_ticks.has_value() && win_emu.virtual_time_ticks() >= end_ticks);
+        };
+        win_emu.set_virtual_time_limit(settings.virtual_deadline_ticks.value_or(0));
+        const auto time_limit_guard = utils::finally([&] { win_emu.set_virtual_time_limit(0); });
+        win_emu.settle_initial_debugger_state();
         recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
-        if (!settings.checkpoint_interval)
+        auto* previous_emulator = active_recording_emulator;
+        auto* previous_recorder = active_recording;
+        active_recording_emulator = &win_emu;
+        active_recording = &trace_recorder;
+        const auto active_recording_guard = utils::finally([&] {
+            active_recording_emulator = previous_emulator;
+            active_recording = previous_recorder;
+        });
+        if (!settings.checkpoint_interval && !settings.virtual_deadline_ticks.has_value())
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
         }
@@ -415,6 +509,7 @@ namespace sogen::ttd
         {
             const auto start = win_emu.get_executed_instructions();
             const auto end = settings.max_instructions ? start + std::min(settings.max_instructions, UINT64_MAX - start) : UINT64_MAX;
+            const auto interval = settings.checkpoint_interval ? settings.checkpoint_interval : 1'000'000;
             while (!win_emu.process.exit_status && !stop_requested())
             {
                 const auto before = win_emu.get_executed_instructions();
@@ -422,18 +517,37 @@ namespace sogen::ttd
                 {
                     break;
                 }
-                const auto budget = std::min(settings.checkpoint_interval, end - before);
+                auto budget = std::min(interval, end - before);
+                if (settings.virtual_deadline_ticks.has_value())
+                {
+                    budget = std::min(budget, end_ticks - win_emu.virtual_time_ticks());
+                }
+                if (!budget)
+                {
+                    break;
+                }
                 win_emu.start(static_cast<size_t>(budget));
                 if (win_emu.process.exit_status || stop_requested() || win_emu.get_executed_instructions() - before < budget)
                 {
                     break;
                 }
-                if (win_emu.get_executed_instructions() < end)
+                if (settings.checkpoint_interval && win_emu.get_executed_instructions() < end)
                 {
                     trace_recorder.checkpoint();
                 }
             }
         }
+        const auto local_end_ticks = win_emu.virtual_time_ticks();
+        const auto global_end_ticks =
+            settings.virtual_clock_origin_ticks +
+            std::min(local_end_ticks, UINT64_MAX - settings.virtual_clock_origin_ticks);
+        trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(global_end_ticks));
+        const auto elapsed_ticks = local_end_ticks - start_ticks;
+        const auto frequency = win_emu.virtual_time_frequency();
+        trace_recorder.set_manifest("virtual_clock_elapsed_ns",
+                                    std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 +
+                                                                   (elapsed_ticks % frequency) * 1'000'000'000 / frequency
+                                                             : 0));
         trace_recorder.finish();
     }
 

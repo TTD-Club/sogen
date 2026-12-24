@@ -193,6 +193,10 @@ namespace sogen::ttd
             return std::span(checkpoints_).subspan(1);
         }
 
+        // Exact event and memory-map progress in a checkpoint state; absent in legacy traces and for non-checkpoint
+        // positions.
+        std::optional<checkpoint_state_boundary> checkpoint_boundary(uint64_t step) const;
+
         // The position of the initial state: zero unless the trace was recorded from a forked replay.
         uint64_t start_position() const
         {
@@ -222,6 +226,23 @@ namespace sogen::ttd
         const std::shared_ptr<const network_inputs>& recorded_network() const
         {
             return network_inputs_;
+        }
+
+        // Ordered POSIX host-input boundaries. Empty for Windows and older native traces.
+        const native_replay_inputs& recorded_native_inputs() const
+        {
+            return native_replay_inputs_;
+        }
+
+        // Complete non-memory states after process-manager mutations. Empty for native and legacy Windows traces.
+        const external_states& recorded_external_states() const
+        {
+            return external_states_;
+        }
+
+        const native_network_records& native_network_events() const
+        {
+            return native_network_events_;
         }
 
         // Identifies this recording: ASCII that differs between any two recordings (also of the same program) and stays
@@ -270,6 +291,12 @@ namespace sogen::ttd
 
         // The name the recording emulator gave a syscall id, or nothing when the trace does not know it.
         std::optional<std::string_view> syscall_name(uint32_t id) const;
+
+        // The image at trace start and every successful exec transition. Empty for traces without process metadata.
+        std::span<const process_image_entry> process_images() const
+        {
+            return process_images_;
+        }
 
         // Every module mapped while recording, in load order (those mapped before the start first); empty for traces
         // recorded before modules were recorded.
@@ -465,9 +492,9 @@ namespace sogen::ttd
         access_event event_at(uint64_t number);
         size_t read_events(uint64_t first_number, std::span<access_event> output);
         uint64_t first_event_after(uint64_t step);
-        // The number of the first event after the state a replay stands in at `step`. The events recorded at a
-        // position come before that state, except at a checkpoint: window input delivered at the first pump after it
-        // (logged with its index) is recorded at its position too.
+        // The number of the first event outside the state a replay stands in at `step`. New traces record the exact
+        // checkpoint boundary; legacy traces approximate it from event positions, except for window input logged with
+        // its checkpoint index.
         uint64_t first_event_after_state(uint64_t step);
         uint64_t access_mask();
         std::vector<std::byte> access_data(const access_event& event);
@@ -497,10 +524,12 @@ namespace sogen::ttd
         uint32_t version_{};
         std::optional<uint64_t> access_mask_{};
         std::vector<checkpoint_entry> checkpoints_{};
+        std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         manifest_entries manifest_{};
         std::vector<ui_input_entry> ui_inputs_{};
         std::optional<syscall_table> syscalls_{};
         std::vector<module_entry> modules_{};
+        std::vector<process_image_entry> process_images_{};
         thread_table threads_{};
         std::vector<register_snapshot_entry> register_snapshots_{};
         // Empty for traces recorded before mapping changes were, whose memory_at cannot notice remapped memory.
@@ -518,6 +547,9 @@ namespace sogen::ttd
         std::vector<std::byte> registry_hives_{};
         // The network inputs section, decoded; null for traces without it.
         std::shared_ptr<const network_inputs> network_inputs_{};
+        native_replay_inputs native_replay_inputs_{};
+        external_states external_states_{};
+        native_network_records native_network_events_{};
 
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.
         std::vector<std::optional<uint8_t>> memory_from_accesses(uint64_t position, uint64_t address, uint64_t size,

@@ -22,6 +22,9 @@ namespace sogen
 {
     namespace
     {
+        constexpr std::string_view MACOS_TTD_CHECKPOINT_VERSION = "macos-ttd-checkpoint-v1";
+        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION = "macos-ttd-replay-state-v2";
+        constexpr std::string_view MACOS_TTD_REPLAY_STATE_VERSION_V1 = "macos-ttd-replay-state-v1";
         // MACH_VM_MAX_ADDRESS for x86-64; the commpage starts right above it.
         constexpr memory_layout MACOS_MEMORY_LAYOUT{
             .allocation_granularity = 0x1000,
@@ -462,6 +465,13 @@ namespace sogen
     }
 
     macos_emulator::macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
+                                   const std::filesystem::path& executable, const std::string& executable_path,
+                                   const std::vector<std::string>& argv, const std::vector<std::string>& envp)
+        : macos_emulator(std::move(create_backend), std::move(emulation_root), read_binary_file(executable), executable_path, argv, envp)
+    {
+    }
+
+    macos_emulator::macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
                                    const std::span<const std::byte> image, const std::string& executable_path,
                                    const std::vector<std::string>& argv, const std::vector<std::string>& envp)
         : system_(std::make_shared<macos_system>(macos_system{.create_backend = std::move(create_backend)})),
@@ -478,10 +488,12 @@ namespace sogen
     // descriptions, signal dispositions and working directory, and starts with a fresh Mach IPC space.
     macos_emulator::macos_emulator(forked_tag, macos_emulator& parent)
         : system_(parent.system_),
+          clock_(parent.clock_),
           emu_(this->system_->create_backend()),
           memory(*this->emu_, MACOS_MEMORY_LAYOUT),
           file_system(parent.file_system),
           fds(parent.fds.fork()),
+          network(parent.network.settings()),
           file_ids(parent.file_ids),
           mach_ports(parent.mach_ports.for_new_task()),
           shared_region(parent.shared_region),
@@ -490,12 +502,18 @@ namespace sogen
               .process_id = ++this->system_->last_process_id,
               .parent_process_id = parent.identity.process_id,
               .process_group_id = parent.identity.process_group_id,
+              .session_id = parent.identity.session_id,
               .unique_id = ++this->system_->last_unique_id,
               .parent_unique_id = parent.identity.unique_id,
           },
           executable_uuid(parent.executable_uuid),
           process_name(parent.process_name),
           working_directory(parent.working_directory),
+          executable_path(parent.executable_path),
+          argv(parent.argv),
+          envp(parent.envp),
+          loaded_modules(parent.loaded_modules),
+          on_fork(parent.on_fork),
           on_stdout(parent.on_stdout),
           on_stderr(parent.on_stderr)
     {
@@ -542,23 +560,45 @@ namespace sogen
     void macos_emulator::load_image(const macos_process_image& process_image, const std::string& executable_path,
                                     const std::vector<std::string>& argv, const std::vector<std::string>& envp)
     {
+        for (const auto& module : this->loaded_modules)
+        {
+            this->on_module_unload(module);
+        }
+        this->loaded_modules.clear();
+
         const auto& executable = process_image.executable;
 
         map_image(this->memory, executable);
         this->executable_uuid = executable.uuid;
         this->process_name = std::filesystem::path{executable_path}.filename().string();
+        this->executable_path = executable_path;
+        this->argv = argv;
+        this->envp = envp;
+        this->loaded_modules.push_back({.base = executable.header_address,
+                                        .size = executable.end_address - executable.header_address,
+                                        .name = this->process_name,
+                                        .path = executable_path});
 
         std::optional<uint64_t> main_header{};
         if (process_image.dylinker)
         {
             map_image(this->memory, *process_image.dylinker);
             main_header = executable.header_address;
+            const auto& dylinker = *process_image.dylinker;
+            this->loaded_modules.push_back({.base = dylinker.header_address,
+                                            .size = dylinker.end_address - dylinker.header_address,
+                                            .name = std::filesystem::path{*executable.dylinker_path}.filename().string(),
+                                            .path = *executable.dylinker_path});
         }
 
         this->shared_region = process_image.shared_region;
         if (this->shared_region)
         {
             this->shared_region->map(this->memory);
+            this->loaded_modules.push_back({.base = this->shared_region->base_address(),
+                                            .size = this->shared_region->size(),
+                                            .name = std::filesystem::path{SHARED_CACHE_PATH}.filename().string(),
+                                            .path = std::string{SHARED_CACHE_PATH}});
         }
 
         map_macos_commpage(this->memory);
@@ -568,6 +608,11 @@ namespace sogen
         this->emu().reg(x86_register::rip, process_image.entry_point);
         this->emu().reg(x86_register::rsp, stack_pointer);
         this->emu().reg(x86_register::rflags, INITIAL_RFLAGS);
+
+        for (const auto& module : this->loaded_modules)
+        {
+            this->on_module_load(module);
+        }
     }
 
     // The process keeps its identity, working directory, signal mask and the descriptors not marked close-on-exec;
@@ -575,13 +620,15 @@ namespace sogen
     void macos_emulator::exec_image(const macos_process_image& process_image, const std::string& executable_path,
                                     const std::vector<std::string>& argv, const std::vector<std::string>& envp)
     {
-        this->memory.unmap_all_memory();
+        this->memory.release_all_memory();
         this->mach_ports = this->mach_ports.for_new_task();
         this->signals.reset_on_exec();
         this->fds.close_descriptors_on_exec();
+        this->reset_workqueue();
         reset_thread_state(this->emu());
 
         this->load_image(process_image, executable_path, argv, envp);
+        this->on_exec();
     }
 
     // Processes never run concurrently: the child runs until it terminates before the parent resumes, so it is
@@ -590,8 +637,14 @@ namespace sogen
     {
         macos_emulator child{forked_tag{}, *this};
         prepare_child(child);
-        child.start();
-
+        if (this->on_fork)
+        {
+            this->on_fork(child);
+        }
+        else
+        {
+            child.start();
+        }
         this->children.add_terminated({
             .process_id = child.identity.process_id,
             .process_group_id = child.identity.process_group_id,
@@ -607,15 +660,152 @@ namespace sogen
         return this->exit_status ? posix_exited_wait_status(*this->exit_status) : posix_signaled_wait_status(MACOS_SIGKILL);
     }
 
-    void macos_emulator::start()
+    void macos_emulator::serialize_ttd_replay_state(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{MACOS_TTD_REPLAY_STATE_VERSION});
+        buffer.write(this->emu().save_registers());
+        buffer.write(this->executed_instructions_);
+        buffer.write(this->clock().frequency());
+        buffer.write(this->clock().ticks());
+        buffer.write(this->clock().limit_ticks());
+        this->workqueue_.serialize(buffer);
+        this->fds.serialize(buffer);
+        this->file_ids.serialize(buffer);
+        this->mach_ports.serialize(buffer);
+        buffer.write_optional(this->exit_status);
+        this->signals.serialize(buffer);
+        buffer.write(this->identity.process_id);
+        buffer.write(this->identity.parent_process_id);
+        buffer.write(this->identity.process_group_id);
+        buffer.write(this->identity.session_id);
+        buffer.write(this->identity.unique_id);
+        buffer.write(this->identity.parent_unique_id);
+        this->children.serialize(buffer);
+        buffer.write(this->executable_uuid);
+        buffer.write(this->process_name);
+        buffer.write(this->working_directory);
+        buffer.write(this->executable_path);
+        buffer.write(this->argv);
+        buffer.write(this->envp);
+        buffer.write<uint64_t>(this->loaded_modules.size());
+        for (const auto& module : this->loaded_modules)
+        {
+            buffer.write(module.base);
+            buffer.write(module.size);
+            buffer.write(module.name);
+            buffer.write(module.path);
+        }
+        buffer.write(this->system_->last_process_id);
+        buffer.write(this->system_->last_unique_id);
+        buffer.write(this->system_->last_activity_id);
+        buffer.write(this->system_->entropy_state);
+        buffer.write(this->should_stop_);
+    }
+
+    void macos_emulator::deserialize_ttd_replay_state(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        const auto has_virtual_clock = version == MACOS_TTD_REPLAY_STATE_VERSION;
+        if (!has_virtual_clock && version != MACOS_TTD_REPLAY_STATE_VERSION_V1)
+        {
+            throw std::runtime_error("Unsupported macOS TTD replay state version: " + version);
+        }
+        this->emu().restore_registers(buffer.read<std::vector<std::byte>>());
+        buffer.read(this->executed_instructions_);
+        if (has_virtual_clock)
+        {
+            const auto frequency = buffer.read<uint64_t>();
+            const auto ticks = buffer.read<uint64_t>();
+            const auto limit_ticks = buffer.read<uint64_t>();
+            this->clock().restore(frequency, ticks, limit_ticks);
+        }
+        this->workqueue_.deserialize(buffer);
+        this->fds.deserialize(buffer, false);
+        this->file_ids.deserialize(buffer);
+        this->mach_ports.deserialize(buffer);
+        buffer.read_optional(this->exit_status);
+        this->signals.deserialize(buffer);
+        buffer.read(this->identity.process_id);
+        buffer.read(this->identity.parent_process_id);
+        buffer.read(this->identity.process_group_id);
+        buffer.read(this->identity.session_id);
+        buffer.read(this->identity.unique_id);
+        buffer.read(this->identity.parent_unique_id);
+        this->children.deserialize(buffer);
+        buffer.read(this->executable_uuid);
+        buffer.read(this->process_name);
+        buffer.read(this->working_directory);
+        buffer.read(this->executable_path);
+        buffer.read(this->argv);
+        buffer.read(this->envp);
+        this->loaded_modules.clear();
+        const auto module_count = buffer.read<uint64_t>();
+        this->loaded_modules.reserve(static_cast<size_t>(module_count));
+        for (uint64_t i = 0; i < module_count; ++i)
+        {
+            auto& module = this->loaded_modules.emplace_back();
+            buffer.read(module.base);
+            buffer.read(module.size);
+            buffer.read(module.name);
+            buffer.read(module.path);
+        }
+        buffer.read(this->system_->last_process_id);
+        buffer.read(this->system_->last_unique_id);
+        buffer.read(this->system_->last_activity_id);
+        buffer.read(this->system_->entropy_state);
+        buffer.read(this->should_stop_);
+        this->after_syscall_ = {};
+    }
+
+    void macos_emulator::serialize_ttd_checkpoint(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(std::string{MACOS_TTD_CHECKPOINT_VERSION});
+        this->emu().serialize_state(buffer, false);
+        this->memory.serialize_memory_state(buffer);
+        utils::buffer_serializer control{};
+        this->serialize_ttd_replay_state(control);
+        buffer.write(control.move_buffer());
+    }
+
+    void macos_emulator::deserialize_ttd_checkpoint(utils::buffer_deserializer& buffer)
+    {
+        const auto version = buffer.read<std::string>();
+        if (version != MACOS_TTD_CHECKPOINT_VERSION)
+        {
+            throw std::runtime_error("Unsupported macOS TTD checkpoint version: " + version);
+        }
+        this->emu().deserialize_state(buffer, false);
+        this->memory.deserialize_memory_state(buffer);
+        const auto control = buffer.read<std::vector<std::byte>>();
+        utils::buffer_deserializer control_state{control};
+        this->deserialize_ttd_replay_state(control_state);
+        if (control_state.get_remaining_size() != 0 || buffer.get_remaining_size() != 0)
+        {
+            throw std::runtime_error("macOS TTD checkpoint has trailing data");
+        }
+    }
+    void macos_emulator::start(const size_t count)
     {
         this->should_stop_ = false;
+        const auto use_count = count > 0;
+        const auto target = this->executed_instructions_ + count;
 
         while (!this->should_stop_)
         {
             try
             {
-                this->emu().start();
+                if (use_count)
+                {
+                    if (this->executed_instructions_ >= target)
+                    {
+                        break;
+                    }
+                    this->emu().start(static_cast<size_t>(target - this->executed_instructions_));
+                }
+                else
+                {
+                    this->emu().start();
+                }
             }
             catch (const std::exception& e)
             {
@@ -630,6 +820,10 @@ namespace sogen
             if (this->after_syscall_)
             {
                 std::exchange(this->after_syscall_, {})();
+                if (this->on_after_syscall)
+                {
+                    this->on_after_syscall();
+                }
                 continue;
             }
 
@@ -662,17 +856,36 @@ namespace sogen
         return value ^ (value >> 31);
     }
 
+    uint64_t macos_emulator::next_activity_id()
+    {
+        return ++this->system_->last_activity_id;
+    }
+
     void macos_emulator::setup_hooks()
     {
         this->emu().hook_instruction(x86_hookable_instructions::syscall,
                                      [this](cpu_interface&, uint64_t) { return this->dispatcher.dispatch(*this); });
+
+        this->emu().hook_memory_execution([this](cpu_interface&, uint64_t) {
+            if (this->clock().expired())
+            {
+                // A patched wait can consume the remaining observation window inside one backend run.
+                this->emu().stop();
+                return;
+            }
+            ++this->executed_instructions_;
+            this->clock().count_instruction();
+        });
 
         this->emu().hook_memory_violation(
             [this](cpu_interface&, const uint64_t address, const size_t size, memory_operation, const memory_violation_type type) {
                 // Backends disagree on how they report a fetch from a page that is not mapped yet (Icicle reports a
                 // protection fault), so any fault inside the shared region is offered to it; it declines pages that are
                 // already mapped.
-                if (this->shared_region && this->shared_region->handle_fault(this->memory, address, size))
+                const auto handled = this->on_shared_memory_fault
+                                         ? this->on_shared_memory_fault(address, size)
+                                         : this->shared_region && this->shared_region->handle_fault(this->memory, address, size);
+                if (handled)
                 {
                     return memory_violation_continuation::restart;
                 }

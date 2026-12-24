@@ -40,6 +40,20 @@ namespace sogen
             return value;
         }
 
+        bool valid_subcache_suffix(const dyld_cache::subcache_entry& entry)
+        {
+            const auto length = strnlen(entry.file_suffix.data(), entry.file_suffix.size());
+            if (length == 0 || length == entry.file_suffix.size() || entry.file_suffix.front() != '.')
+            {
+                return false;
+            }
+            return std::all_of(entry.file_suffix.begin(), entry.file_suffix.begin() + static_cast<ptrdiff_t>(length),
+                               [](const char value) {
+                                   return value == '.' || value == '_' || value == '-' || (value >= '0' && value <= '9') ||
+                                          (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
+                               });
+        }
+
         std::vector<uint16_t> read_u16_array(std::ifstream& file, const uint64_t offset, const size_t count)
         {
             std::vector<uint16_t> values(count);
@@ -85,32 +99,61 @@ namespace sogen
             throw std::runtime_error("Not an x86-64 dyld shared cache");
         }
 
+        const auto header_size = read_value<uint32_t>(main_file, dyld_cache::MAPPING_OFFSET_OFFSET);
         this->base_address_ = read_value<uint64_t>(main_file, dyld_cache::SHARED_REGION_START_OFFSET);
         this->size_ = read_value<uint64_t>(main_file, dyld_cache::SHARED_REGION_SIZE_OFFSET);
 
-        const auto subcache_offset = read_value<uint32_t>(main_file, dyld_cache::SUBCACHE_ARRAY_OFFSET_OFFSET);
-        const auto subcache_count = read_value<uint32_t>(main_file, dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET);
-        const auto dynamic_data_offset = read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_OFFSET_OFFSET);
-        const auto dynamic_data_size = read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET);
+        const auto subcache_offset = header_size >= dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET + sizeof(uint32_t)
+                                         ? read_value<uint32_t>(main_file, dyld_cache::SUBCACHE_ARRAY_OFFSET_OFFSET)
+                                         : 0;
+        const auto subcache_count = header_size >= dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET + sizeof(uint32_t)
+                                        ? read_value<uint32_t>(main_file, dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET)
+                                        : 0;
+        const auto has_dynamic_region = header_size >= dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET + sizeof(uint64_t);
+        const auto dynamic_data_offset =
+            has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_OFFSET_OFFSET) : 0;
+        const auto dynamic_data_size =
+            has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET) : 0;
 
+
+        bool has_suffixes = false;
+        if (subcache_count != 0)
+        {
+            const auto first = read_value<dyld_cache::subcache_entry>(this->files_.front(), subcache_offset);
+            has_suffixes = valid_subcache_suffix(first);
+        }
         for (uint32_t i = 0; i < subcache_count; ++i)
         {
-            const auto entry =
-                read_value<dyld_cache::subcache_entry>(this->files_.front(), subcache_offset + (i * sizeof(dyld_cache::subcache_entry)));
-            const std::string_view suffix{entry.file_suffix.data(), strnlen(entry.file_suffix.data(), entry.file_suffix.size())};
+            std::string suffix{};
+            if (has_suffixes)
+            {
+                const auto entry =
+                    read_value<dyld_cache::subcache_entry>(this->files_.front(),
+                                                           subcache_offset + (i * sizeof(dyld_cache::subcache_entry)));
+                suffix.assign(entry.file_suffix.data(), strnlen(entry.file_suffix.data(), entry.file_suffix.size()));
+            }
+            else
+            {
+                (void)read_value<dyld_cache::legacy_subcache_entry>(
+                    this->files_.front(), subcache_offset + (i * sizeof(dyld_cache::legacy_subcache_entry)));
+                suffix = "." + std::to_string(i + 1);
+            }
 
             auto subcache_file = main_cache_file;
             subcache_file += suffix;
             this->load_cache_file(subcache_file);
         }
 
-        if (dynamic_data_offset > this->size_ || dynamic_data_size > this->size_ - dynamic_data_offset)
+        if (has_dynamic_region)
         {
-            throw std::runtime_error("The shared cache dynamic region lies outside the shared region");
-        }
+            if (dynamic_data_offset > this->size_ || dynamic_data_size > this->size_ - dynamic_data_offset)
+            {
+                throw std::runtime_error("The shared cache dynamic region lies outside the shared region");
+            }
 
-        this->dynamic_region_address_ = this->base_address_ + dynamic_data_offset;
-        this->dynamic_region_ = make_dynamic_region(dynamic_data_size, guest_cache_path, cache_file_id);
+            this->dynamic_region_address_ = this->base_address_ + dynamic_data_offset;
+            this->dynamic_region_ = make_dynamic_region(dynamic_data_size, guest_cache_path, cache_file_id);
+        }
     }
 
     void macos_shared_region::map(posix_memory_manager& memory) const
@@ -120,13 +163,16 @@ namespace sogen
             throw std::runtime_error("Failed to reserve the shared region");
         }
 
-        if (!memory.allocate_memory(this->dynamic_region_address_, this->dynamic_region_.size(), memory_permission::read_write))
+        if (!this->dynamic_region_.empty())
         {
-            throw std::runtime_error("Failed to map the shared cache dynamic region");
-        }
+            if (!memory.allocate_memory(this->dynamic_region_address_, this->dynamic_region_.size(), memory_permission::read_write))
+            {
+                throw std::runtime_error("Failed to map the shared cache dynamic region");
+            }
 
-        memory.write_memory(this->dynamic_region_address_, this->dynamic_region_.data(), this->dynamic_region_.size());
-        memory.protect_memory(this->dynamic_region_address_, this->dynamic_region_.size(), memory_permission::read);
+            memory.write_memory(this->dynamic_region_address_, this->dynamic_region_.data(), this->dynamic_region_.size());
+            memory.protect_memory(this->dynamic_region_address_, this->dynamic_region_.size(), memory_permission::read);
+        }
     }
 
     void macos_shared_region::load_cache_file(const std::filesystem::path& path)

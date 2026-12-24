@@ -1,6 +1,9 @@
 #include "std_include.hpp"
 
 #include <network/tcp_client_socket.hpp>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 namespace sogen::test
 {
@@ -556,6 +559,11 @@ namespace sogen::test
             uint64_t storage{};
             uint64_t information{};
         };
+    }
+
+    TEST_F(AfdConnectTest, UnsupportedBindAddressFamilyReturnsGuestError)
+    {
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->bind({.family = 1}));
     }
 
     TEST_F(AfdConnectTest, SuperConnectSendsTheConnectDataAndReportsItsLength)

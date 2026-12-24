@@ -25,6 +25,7 @@ target_link_libraries(windows-analyzer PRIVATE
   windows-ttd
   backend-selection
   cli11
+  emulator-common
 )
 
 if(SOGEN_ENABLE_SYMBOLS)

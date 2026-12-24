@@ -2,9 +2,11 @@
 
 #include "i_socket.hpp"
 #include "network_mode.hpp"
+#include <network/native_network.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace sogen
@@ -24,6 +26,7 @@ namespace sogen
             socket_factory();
             virtual ~socket_factory() = default;
 
+            std::function<void(const native_network_event&)> on_event{};
             virtual std::unique_ptr<i_socket> create_socket(int af, int type, int protocol);
             virtual int poll_sockets(std::span<poll_entry> entries);
             virtual std::vector<address> get_local_addresses(int family);
@@ -58,7 +61,8 @@ namespace sogen
             }
         };
 
-        std::unique_ptr<socket_factory> create_socket_factory(network_mode mode);
+        std::unique_ptr<socket_factory> create_socket_factory(network_mode mode,
+                                                              std::optional<address> dns_proxy = std::nullopt);
     }
 
 } // namespace sogen

@@ -11,6 +11,8 @@ namespace sogen::syscalls
                                         emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_parameters,
                                         emulator_object<PS_CREATE_INFO<EmulatorTraits<Emu64>>> create_info,
                                         emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list);
+    NTSTATUS handle_NtQueueApcThread(const syscall_context& c, handle thread_handle, uint64_t apc_routine,
+                                     uint64_t apc_argument1, uint64_t apc_argument2, uint64_t apc_argument3);
     NTSTATUS handle_NtQueryInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
                                               uint64_t process_information, uint32_t process_information_length,
                                               emulator_object<uint32_t> return_length);
@@ -24,16 +26,39 @@ namespace sogen::test
         {
           public:
             size_t creations{};
+            bool create_succeeds{};
+            size_t resumes{};
+            struct apc_request
+            {
+                managed_process process{};
+                uint32_t thread_id{};
+                uint32_t flags{};
+                uint64_t routine{};
+                std::array<uint64_t, 3> arguments{};
+            };
+
+            std::optional<apc_request> queued_apc{};
 
             process_create_result create_process(process_create_request) override
             {
                 ++this->creations;
-                return {.error = process_error::unavailable};
+                if (!this->create_succeeds)
+                {
+                    return {.error = process_error::unavailable};
+                }
+                return {
+                    .process = {
+                        .handle = managed_process{0x1234},
+                        .identity = {.process_id = 0x2000, .parent_process_id = 0x1000},
+                    },
+                    .thread_id = 0x2008,
+                };
             }
 
             process_error resume_process(managed_process) override
             {
-                return process_error::unavailable;
+                ++this->resumes;
+                return process_error::none;
             }
 
             process_error terminate_process(managed_process, uint64_t) override
@@ -69,6 +94,15 @@ namespace sogen::test
             process_memory_result write_memory(managed_process, uint64_t, std::span<const uint8_t>) override
             {
                 return {.error = process_error::unavailable};
+            }
+
+            process_error queue_user_apc(const managed_process process, const uint32_t thread_id, const uint32_t flags,
+                                         const uint64_t routine, const uint64_t argument1, const uint64_t argument2,
+                                         const uint64_t argument3) override
+            {
+                this->queued_apc =
+                    apc_request{process, thread_id, flags, routine, {argument1, argument2, argument3}};
+                return process_error::none;
             }
         };
 
@@ -254,7 +288,7 @@ namespace sogen::test
                 return {.win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
             }
 
-            NTSTATUS create_process(const std::u16string_view image)
+            NTSTATUS create_process(const std::u16string_view image, const ULONG thread_flags = 0)
             {
                 emulator_allocator allocator{this->emu->memory, this->storage, 0x10000};
                 const auto name = allocator.make_unicode_string(image);
@@ -271,7 +305,8 @@ namespace sogen::test
                 const auto thread = allocator.reserve<handle>();
                 return this->emu->synchronize([&] {
                     return syscalls::handle_NtCreateUserProcess(this->context(), process, thread, 0, 0, {this->emu->memory},
-                                                                {this->emu->memory}, 0, 0, parameters, creation, {this->emu->memory});
+                                                                {this->emu->memory}, 0, thread_flags, parameters, creation,
+                                                                {this->emu->memory});
                 });
             }
 
@@ -406,6 +441,49 @@ namespace sogen::test
 
         (void)this->create_process(existing_image);
         EXPECT_EQ(this->manager.creations, 1u);
+    }
+
+    TEST_F(ChildProcessPolicyTest, UserApcIsForwardedToManagedChildThread)
+    {
+        this->start(true);
+        managed_process_thread child{};
+        child.process = managed_process{0x1234};
+        child.process_id = 0x2000;
+        child.thread_id = 0x2008;
+        const auto thread = this->emu->process.managed_threads.store(std::move(child));
+
+        constexpr uint64_t routine = 0x140001000;
+        constexpr std::array<uint64_t, 3> arguments{0x11, 0x22, 0x33};
+        EXPECT_EQ(
+            this->emu->synchronize([&] {
+                return syscalls::handle_NtQueueApcThread(this->context(), thread, routine, arguments[0], arguments[1],
+                                                         arguments[2]);
+            }),
+            STATUS_SUCCESS);
+        ASSERT_TRUE(this->manager.queued_apc);
+        EXPECT_EQ(this->manager.queued_apc->process.value, 0x1234u);
+        EXPECT_EQ(this->manager.queued_apc->thread_id, 0x2008u);
+        EXPECT_EQ(this->manager.queued_apc->flags, 0u);
+        EXPECT_EQ(this->manager.queued_apc->routine, routine);
+        EXPECT_EQ(this->manager.queued_apc->arguments, arguments);
+    }
+
+    TEST_F(ChildProcessPolicyTest, UnsuspendedChildStartsBeforeCreateReturns)
+    {
+        this->start(true);
+        this->manager.create_succeeds = true;
+
+        EXPECT_EQ(this->create_process(existing_image), STATUS_SUCCESS);
+        EXPECT_EQ(this->manager.resumes, 1u);
+    }
+
+    TEST_F(ChildProcessPolicyTest, SuspendedChildWaitsForExplicitResume)
+    {
+        this->start(true);
+        this->manager.create_succeeds = true;
+
+        EXPECT_EQ(this->create_process(existing_image, THREAD_CREATE_FLAGS_CREATE_SUSPENDED), STATUS_SUCCESS);
+        EXPECT_EQ(this->manager.resumes, 0u);
     }
 
     TEST_F(ChildProcessPolicyTest, TheProcessReportsTheRestriction)
