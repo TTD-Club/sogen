@@ -131,6 +131,11 @@ namespace sogen::ttd
         this->inner_->set_window_enabled(window, enabled);
     }
 
+    void recordable_ui_backend::set_window_nonclient_rendering(const hwnd window, const bool enabled)
+    {
+        this->inner_->set_window_nonclient_rendering(window, enabled);
+    }
+
     void recordable_ui_backend::set_window_title(const hwnd window, const std::u16string_view title)
     {
         this->inner_->set_window_title(window, title);
@@ -141,9 +146,9 @@ namespace sogen::ttd
         this->inner_->invalidate(window, rect);
     }
 
-    void recordable_ui_backend::present_surface(const hwnd window, const ui_surface_desc& surface)
+    void recordable_ui_backend::present_surface(const hwnd window, const ui_present_request& request)
     {
-        this->inner_->present_surface(window, surface);
+        this->inner_->present_surface(window, request);
     }
 
     void recordable_ui_backend::set_cursor_position(const hwnd window, const int32_t screen_x, const int32_t screen_y)

@@ -9,6 +9,31 @@
 namespace sogen
 {
 
+    // Without the times, which the host changes between otherwise equal runs: deserialize() reads them again.
+    static void serialize(utils::buffer_serializer& buffer, const struct compat_stat& value)
+    {
+        buffer.write(value.st_dev);
+        buffer.write(value.st_mode);
+        buffer.write(value.st_nlink);
+        buffer.write(value.st_uid);
+        buffer.write(value.st_gid);
+        buffer.write(value.st_rdev);
+        buffer.write(value.st_ino);
+        buffer.write(value.st_size);
+    }
+
+    static void deserialize(utils::buffer_deserializer& buffer, struct compat_stat& value)
+    {
+        buffer.read(value.st_dev);
+        buffer.read(value.st_mode);
+        buffer.read(value.st_nlink);
+        buffer.read(value.st_uid);
+        buffer.read(value.st_gid);
+        buffer.read(value.st_rdev);
+        buffer.read(value.st_ino);
+        buffer.read(value.st_size);
+    }
+
     namespace
     {
         std::u16string get_reopen_mode(const std::u16string& mode)
@@ -54,9 +79,14 @@ namespace sogen
           path_(path.lexically_normal()),
           mode_(std::move(mode)),
           io_(std::move(io)),
+          identity_(this->io_ ? file_sys.get_file_identity(this->path_, *this->io_) : std::nullopt),
           host_reparse_point_(host_reparse_point),
           state_(file_sys.open_file_state(path_))
     {
+        if (!this->io_)
+        {
+            this->opened_stat_ = file_sys.stat(this->path_);
+        }
     }
 
     guest_file::~guest_file()
@@ -78,11 +108,13 @@ namespace sogen
             this->path_ = std::move(obj.path_);
             this->mode_ = std::move(obj.mode_);
             this->io_ = std::move(obj.io_);
+            this->identity_ = std::exchange(obj.identity_, std::nullopt);
             this->rename_target_ = std::exchange(obj.rename_target_, std::nullopt);
             this->rename_spelling_ = std::move(obj.rename_spelling_);
             this->delete_on_close_ = std::exchange(obj.delete_on_close_, false);
             this->host_reparse_point_ = std::exchange(obj.host_reparse_point_, false);
             this->state_ = std::move(obj.state_);
+            this->opened_stat_ = std::exchange(obj.opened_stat_, std::nullopt);
             this->posix_owner_ = std::exchange(obj.posix_owner_, 0);
         }
 
@@ -126,7 +158,17 @@ namespace sogen
 
     std::optional<struct compat_stat> guest_file::stat() const
     {
+        if (!this->io_)
+        {
+            return this->opened_stat_;
+        }
+
         return this->io_->stat();
+    }
+
+    std::optional<file_identity> guest_file::get_identity() const
+    {
+        return this->identity_;
     }
 
     void guest_file::defer_rename(const windows_path& new_path, std::u16string spelled)
@@ -184,14 +226,20 @@ namespace sogen
         {
             buffer.write(this->io_->tell());
         }
+        else
+        {
+            buffer.write_optional(this->opened_stat_);
+        }
     }
 
     void guest_file::deserialize(utils::buffer_deserializer& buffer)
     {
         this->io_.reset();
+        this->identity_.reset();
         this->rename_target_.reset();
         this->delete_on_close_ = false;
         this->state_.reset();
+        this->opened_stat_.reset();
         this->posix_owner_ = 0;
 
         this->file_sys_ = &buffer.read<file_system_wrapper>().get();
@@ -231,6 +279,12 @@ namespace sogen
 
         if (!buffer.read<bool>())
         {
+            buffer.read_optional(this->opened_stat_);
+            const auto current = this->opened_stat_ ? this->file_sys_->stat(this->path_) : std::nullopt;
+            if (current && current->st_ino == this->opened_stat_->st_ino && current->st_dev == this->opened_stat_->st_dev)
+            {
+                this->opened_stat_ = current;
+            }
             return;
         }
 
@@ -248,6 +302,7 @@ namespace sogen
         }
 
         this->io_ = std::move(file);
+        this->identity_ = this->file_sys_->get_file_identity(this->path_, *this->io_);
     }
 
     std::unique_ptr<i_file> guest_file::reopen() const

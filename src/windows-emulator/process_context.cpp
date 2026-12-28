@@ -6,6 +6,7 @@
 #include "registry/registry_utils.hpp"
 #include "sxs/activation_context.hpp"
 #include "syscall_utils.hpp"
+#include "token.hpp"
 #include "user_profile.hpp"
 #include "windows_emulator.hpp"
 #include "version/windows_version_manager.hpp"
@@ -352,6 +353,8 @@ namespace sogen
         const auto& version = win_emu.version;
         const auto& fake_env = win_emu.fake_env;
 
+        initialize_process_code_pages(win_emu);
+
         io_device_container console{u"Console", win_emu, {}};
         this->console_handle = this->devices.store(std::move(console));
 
@@ -458,6 +461,15 @@ namespace sogen
             proc_params.MaximumLength = proc_params.Length;
         });
 
+        const auto ansi_code_page_data = map_nls_data(win_emu, this->ansi_code_page.data());
+        const auto oem_code_page_data = this->oem_code_page->id() == this->ansi_code_page.id()
+                                            ? ansi_code_page_data
+                                            : map_nls_data(win_emu, this->oem_code_page->data());
+        if (ansi_code_page_data == 0 || oem_code_page_data == 0)
+        {
+            throw std::runtime_error("Cannot map ANSI/OEM NLS data");
+        }
+
         this->peb64.access([&](PEB64& p) {
             p.BeingDebugged = 0;
             p.ImageBaseAddress = executable.image_base;
@@ -476,14 +488,14 @@ namespace sogen
             p.CriticalSectionTimeout.QuadPart = critical_section_timeout;
             p.ImageSubsystemMajorVersion = 6;
 
-            p.SessionId = 1;
+            p.SessionId = token_session_id;
             p.OSPlatformId = 2;
             p.OSMajorVersion = version.get_major_version();
             p.OSMinorVersion = version.get_minor_version();
             p.OSBuildNumber = static_cast<USHORT>(version.get_windows_build_number());
 
-            // p.AnsiCodePageData = allocator.reserve<CPTABLEINFO>().value();
-            // p.OemCodePageData = allocator.reserve<CPTABLEINFO>().value();
+            p.AnsiCodePageData = ansi_code_page_data;
+            p.OemCodePageData = oem_code_page_data;
             p.UnicodeCaseTableData = allocator.reserve<NLSTABLEINFO>().value();
 
             // Non-zero (Windows 11 sets 0x6A5): kernelbase then loads the Unicode casing table (NtGetNlsSectionPtr
@@ -578,11 +590,14 @@ namespace sogen
                 p32.CriticalSectionTimeout.QuadPart = critical_section_timeout;
                 p32.ImageSubsystemMajorVersion = 6;
 
-                p32.SessionId = 1;
+                p32.SessionId = token_session_id;
                 p32.OSPlatformId = 2;
                 p32.OSMajorVersion = version.get_major_version();
                 p32.OSMinorVersion = version.get_minor_version();
                 p32.OSBuildNumber = static_cast<USHORT>(version.get_windows_build_number());
+
+                p32.AnsiCodePageData = static_cast<uint32_t>(ansi_code_page_data);
+                p32.OemCodePageData = static_cast<uint32_t>(oem_code_page_data);
 
                 // Initialize NLS tables for 32-bit processes
                 // These need to be in 32-bit addressable space
@@ -601,12 +616,25 @@ namespace sogen
         const auto preferred_language =
             registry_utils::read_registry_string(win_emu.registry, R"(\Registry\User\Control Panel\International)", "LocaleName")
                 .value_or(u"");
+        const auto write_activation_context = [&](const std::vector<std::byte>& activation_context) {
+            const auto address = allocator.reserve(activation_context.size(), alignof(uint32_t));
+            emu.write_memory(address, activation_context.data(), activation_context.size());
+            return address;
+        };
+
+        const auto system_default_activation_context = sxs::obtain_system_default_activation_context(
+            win_emu.emulation_root, this->peb32 ? sxs::system_default_architecture::x86 : sxs::system_default_architecture::amd64);
+        if (!system_default_activation_context.empty())
+        {
+            const auto system_default_address = write_activation_context(system_default_activation_context);
+            this->peb64.access([&](PEB64& peb) { peb.SystemDefaultActivationContextData = system_default_address; });
+        }
+
         const auto activation_context = sxs::build_process_activation_context(
             win_emu.file_sys, executable, windows_path(version.get_system_root()), u16_to_u8(preferred_language));
         if (!activation_context.empty())
         {
-            const auto activation_context_address = allocator.reserve(activation_context.size(), alignof(uint32_t));
-            emu.write_memory(activation_context_address, activation_context.data(), activation_context.size());
+            const auto activation_context_address = write_activation_context(activation_context);
             this->peb64.access([&](PEB64& peb) { peb.ActivationContextData = activation_context_address; });
             if (this->peb32)
             {
@@ -635,6 +663,7 @@ namespace sogen
         this->gdi_dc_save_states.clear();
         this->gdi_bitmap_surfaces.clear();
         this->gdi_fonts.clear();
+        this->gdi_font_resources.clear();
         this->gdi_regions.clear();
         this->gdi_palettes.clear();
         this->gdi_window_surfaces.clear();
@@ -816,14 +845,17 @@ namespace sogen
     }
 
     emulator_pointer process_context::allocate_user_class(memory_manager& memory, const std::u16string_view class_name,
-                                                          const uint32_t class_extra)
+                                                          const uint32_t class_extra) const
     {
         // The zeroed extra bytes start at user_class_extra_offset, inside USER_CLASS's padding for small ones; the ANSI name
         // comes after both.
-        const auto ansi_class_name = u16_to_cp1252(class_name);
+        const auto ansi_class_name = this->ansi_code_page.encode(class_name);
         const auto name_offset = std::max<uint64_t>(sizeof(USER_CLASS), user_class_extra_offset + class_extra);
         const auto cls_size = static_cast<size_t>(page_align_up(name_offset + ansi_class_name.size() + 1));
-        const auto cls_ptr = memory.allocate_memory(cls_size, memory_permission::read);
+        const auto start = this->is_wow64_process ? DEFAULT_ALLOCATION_ADDRESS_32BIT : 0;
+        const auto highest_address = this->is_wow64_process ? uint64_t{0xFFFFFFFF} : MAX_ALLOCATION_ADDRESS;
+        const auto cls_ptr = memory.allocate_memory(cls_size, memory_permission::read, false, start, memory_region_kind::private_allocation,
+                                                    highest_address);
         if (!cls_ptr)
         {
             return 0;
@@ -841,6 +873,10 @@ namespace sogen
 
     void process_context::set_mouse_capture(const hwnd window)
     {
+        if (window != this->mouse_capture_window)
+        {
+            this->moving_window.reset();
+        }
         this->mouse_capture_window = window;
         this->user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) { server_info.captureCount = window != 0 ? 1 : 0; });
     }
@@ -1046,8 +1082,8 @@ namespace sogen
         }
 
         const auto storage = this->section_view_storage(*section_entry, can_alias_host_memory, true);
-        const auto* memory = storage ? this->section_views.storage_memory(storage) : nullptr;
-        if (!memory || memory->name().empty())
+        const auto name = this->section_views.storage_name(storage);
+        if (name.empty())
         {
             return std::nullopt;
         }
@@ -1056,8 +1092,8 @@ namespace sogen
         return process_shared_object{
             .kind = process_shared_object_kind::section,
             .guest_handle = section_handle.bits,
-            .memory = memory->name(),
-            .size = memory->size(),
+            .memory = std::string{name},
+            .size = this->section_views.storage_size(storage),
             .protection = section_entry->section_page_protection,
             .attributes = section_entry->allocation_attributes,
             .access = this->section_access(section_handle),
@@ -1184,8 +1220,8 @@ namespace sogen
         // handle to it shares its views and needs no second host mapping.
         for (const auto& [index, existing] : this->sections)
         {
-            const auto* memory = existing.view_storage_id ? this->section_views.storage_memory(existing.view_storage_id) : nullptr;
-            if (!memory || memory->name() != shared.memory)
+            const auto name = this->section_views.storage_name(existing.view_storage_id);
+            if (name.empty() || name != shared.memory)
             {
                 continue;
             }
@@ -1239,11 +1275,14 @@ namespace sogen
         buffer.write(this->process_params64);
         buffer.write_optional(this->process_params32);
         buffer.write(this->kusd);
+        buffer.write(this->ansi_code_page);
+        buffer.write_optional(this->oem_code_page);
 
         buffer.write(this->is_wow64_process);
         buffer.write(this->gdt_base);
         buffer.write(this->hard_error_mode);
         buffer.write(this->page_priority);
+        buffer.write(this->alignment_fault_fixup);
         buffer.write(this->native_architecture);
         buffer.write(this->ntdll_image_base);
         buffer.write(this->ldr_initialize_thunk);
@@ -1264,12 +1303,14 @@ namespace sogen
         buffer.write_map(this->gdi_dc_save_states);
         buffer.write_map(this->gdi_bitmap_surfaces);
         buffer.write_map(this->gdi_fonts);
+        buffer.write(this->gdi_font_resources);
         buffer.write_map(this->gdi_regions);
         buffer.write_map(this->gdi_palettes);
         buffer.write_map(this->gdi_window_surfaces);
         buffer.write(this->dxgk);
         buffer.write_optional(this->etw_notification_event);
         buffer.write(this->mouse_capture_window);
+        buffer.write_optional(this->moving_window);
         buffer.write(this->update_locked_window);
         buffer.write(this->update_lock_thread_id);
         buffer.write(this->foreground_window);
@@ -1290,6 +1331,7 @@ namespace sogen
         buffer.write(this->drop_low_level_characters);
         buffer.write(this->next_raw_input_token);
         buffer.write_map(this->file_section_views);
+        buffer.write(this->copies_file_views);
         buffer.write_map(this->reparse_points);
         buffer.write_map(this->audio_render_events_by_stream);
         buffer.write_map(this->pending_audio_render_events);
@@ -1302,9 +1344,12 @@ namespace sogen
         buffer.write(this->default_desktop_window_handle);
         buffer.write(this->display_width);
         buffer.write(this->display_height);
+        buffer.write(this->display_refresh_rate);
         buffer.write(this->registry_display_width);
         buffer.write(this->registry_display_height);
         buffer.write(this->events);
+        buffer.write(this->dxgk_shared_objects);
+        buffer.write(this->composition_surfaces);
         buffer.write(this->files);
         buffer.write_map(this->file_locks);
         buffer.write(this->sections);
@@ -1380,11 +1425,14 @@ namespace sogen
         buffer.read(this->process_params64);
         buffer.read_optional(this->process_params32);
         buffer.read(this->kusd);
+        buffer.read(this->ansi_code_page);
+        buffer.read_optional(this->oem_code_page);
 
         buffer.read(this->is_wow64_process);
         buffer.read(this->gdt_base);
         buffer.read(this->hard_error_mode);
         buffer.read(this->page_priority);
+        buffer.read(this->alignment_fault_fixup);
         buffer.read(this->native_architecture);
         (void)windows_abi_for(this->native_architecture);
         if (this->is_wow64_process && this->native_architecture != windows_guest_architecture::x86_64)
@@ -1410,12 +1458,14 @@ namespace sogen
         buffer.read_map(this->gdi_dc_save_states);
         buffer.read_map(this->gdi_bitmap_surfaces);
         buffer.read_map(this->gdi_fonts);
+        buffer.read(this->gdi_font_resources);
         buffer.read_map(this->gdi_regions);
         buffer.read_map(this->gdi_palettes);
         buffer.read_map(this->gdi_window_surfaces);
         buffer.read(this->dxgk);
         buffer.read_optional(this->etw_notification_event);
         buffer.read(this->mouse_capture_window);
+        buffer.read_optional(this->moving_window);
         buffer.read(this->update_locked_window);
         buffer.read(this->update_lock_thread_id);
         buffer.read(this->foreground_window);
@@ -1436,6 +1486,7 @@ namespace sogen
         buffer.read(this->drop_low_level_characters);
         buffer.read(this->next_raw_input_token);
         buffer.read_map(this->file_section_views);
+        buffer.read(this->copies_file_views);
         buffer.read_map(this->reparse_points);
         buffer.read_map(this->audio_render_events_by_stream);
         buffer.read_map(this->pending_audio_render_events);
@@ -1448,9 +1499,12 @@ namespace sogen
         buffer.read(this->default_desktop_window_handle);
         buffer.read(this->display_width);
         buffer.read(this->display_height);
+        buffer.read(this->display_refresh_rate);
         buffer.read(this->registry_display_width);
         buffer.read(this->registry_display_height);
         buffer.read(this->events);
+        buffer.read(this->dxgk_shared_objects);
+        buffer.read(this->composition_surfaces);
         buffer.read(this->files);
         buffer.read_map(this->file_locks);
         buffer.read(this->sections);
@@ -1665,6 +1719,7 @@ namespace sogen
                 .visible = (win.style & WS_VISIBLE) != 0,
                 .enabled = (win.style & WS_DISABLED) == 0,
                 .top_level = !child,
+                .nonclient_rendering = win.nonclient_rendering_enabled(),
             });
             created.insert(win.handle);
         };
@@ -1732,6 +1787,10 @@ namespace sogen
             return &threads;
         case handle_types::event:
             return &events;
+        case handle_types::dxgk_shared_object:
+            return &dxgk_shared_objects;
+        case handle_types::composition_surface:
+            return &composition_surfaces;
         case handle_types::file:
             return &files;
         case handle_types::device:
@@ -1927,7 +1986,8 @@ namespace sogen
         }
 
         return thread_handles + this->processes.handle_count() + this->managed_threads.handle_count() + this->debug_objects.handle_count() +
-               this->events.handle_count() + this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
+               this->events.handle_count() + this->dxgk_shared_objects.handle_count() + this->composition_surfaces.handle_count() +
+               this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
                this->io_completions.handle_count() + this->wait_completion_packets.handle_count() + this->worker_factories.handle_count() +
                this->jobs.handle_count() + this->thread_state_changes.handle_count() + this->registry_keys.handle_count() +
                this->mutants.handle_count() + this->timers.handle_count() + this->desktops.handle_count() +
@@ -2244,7 +2304,7 @@ namespace sogen
         return true;
     }
 
-    void process_context::terminate_thread(emulator_thread& thread, const NTSTATUS thread_exit_status)
+    void process_context::terminate_thread(windows_emulator& win_emu, emulator_thread& thread, const NTSTATUS thread_exit_status)
     {
         if (!thread.is_terminated())
         {
@@ -2257,16 +2317,24 @@ namespace sogen
             other.destroy_hooks_installed_by(thread.id);
         }
         thread.clear_raw_input();
+
+        size_t readied = 0;
         for (auto& sent : thread.pending_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
+            if (this->reply_to_sent_message(sent, 0))
+            {
+                ++readied;
+            }
         }
         for (auto& sent : thread.active_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
-            if (sent.scratch_text != 0)
+            if (this->reply_to_sent_message(sent, 0))
             {
-                thread.memory_ptr->release_memory(sent.scratch_text, 0);
+                ++readied;
+            }
+            if (sent.text.scratch_text != 0)
+            {
+                thread.memory_ptr->release_memory(sent.text.scratch_text, 0);
             }
         }
         thread.pending_sent_messages.clear();
@@ -2278,7 +2346,7 @@ namespace sogen
         for (auto& entry : this->mutants | std::views::values)
         {
             entry.abandon_if_owned_by(mutant::make_owner(this->process_id, thread.id));
-            hand_over_mutant(entry, this->process_id);
+            win_emu.hand_over_mutant(entry);
         }
 
         this->release_update_lock_of_thread(thread.id);
@@ -2297,6 +2365,9 @@ namespace sogen
             this->gdi_window_surfaces.erase(static_cast<uint32_t>(i->second.handle));
             i = this->windows.erase(i).first;
         }
+
+        readied += win_emu.ready_unlisted_waiters(thread);
+        win_emu.wake_idle_vcpus(readied);
     }
 
     std::optional<uint16_t> process_context::find_atom(const std::u16string_view name)

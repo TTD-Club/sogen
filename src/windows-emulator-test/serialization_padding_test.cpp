@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <emulator_thread.hpp>
 #include <memory_manager.hpp>
 
 #include <cstddef>
@@ -10,7 +11,12 @@ namespace sogen::test
 {
     namespace
     {
-        using region_type = basic_memory_region<nt_memory_permission>;
+        struct region_type
+        {
+            uint64_t start{};
+            uint64_t length{};
+            nt_memory_permission permissions{};
+        };
 
         std::vector<region_type> make_regions(const int padding_fill)
         {
@@ -27,6 +33,29 @@ namespace sogen::test
             regions[1].length = 0x3000;
             regions[1].permissions = nt_memory_permission{memory_permission::read, memory_permission_ext::guard};
             return regions;
+        }
+    }
+
+    TEST(SerializationPaddingTest, QueuedMessagesKeepTheirHitTestState)
+    {
+        std::vector<emulator_thread::queued_message> messages(2);
+        messages[0].message = 0x200;
+        messages[0].time = 5;
+        messages[0].hit_test = emulator_thread::hit_test_state::pending;
+        messages[1].message = 0x201;
+        messages[1].hit_test = emulator_thread::hit_test_state::active;
+
+        utils::buffer_serializer serializer{};
+        serializer.write_vector(messages);
+
+        utils::buffer_deserializer deserializer{serializer.get_buffer()};
+        const auto read = deserializer.read_vector<emulator_thread::queued_message>();
+        ASSERT_EQ(messages.size(), read.size());
+        for (size_t i = 0; i < messages.size(); ++i)
+        {
+            EXPECT_EQ(messages[i].message, read[i].message);
+            EXPECT_EQ(messages[i].time, read[i].time);
+            EXPECT_EQ(messages[i].hit_test, read[i].hit_test);
         }
     }
 

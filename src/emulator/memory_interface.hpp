@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "memory_permission.hpp"
+#include <utils/shared_host_buffer.hpp>
 
 namespace sogen
 {
@@ -66,6 +67,17 @@ namespace sogen
         virtual bool map_host_memory(uint64_t /*address*/, size_t /*size*/, void* /*host_pointer*/, memory_permission /*permissions*/)
         {
             throw std::runtime_error("Host memory mapping is not supported by this backend");
+        }
+
+        virtual uint64_t shared_host_memory_conflict_end(uint64_t /*address*/, size_t /*size*/) const
+        {
+            return 0;
+        }
+
+        virtual bool map_shared_host_memory(uint64_t address, size_t size, const utils::shared_host_buffer& buffer, size_t offset,
+                                            memory_permission permissions)
+        {
+            return this->map_host_memory(address, size, buffer.data() + offset, permissions);
         }
 
         virtual bool supports_host_memory_mapping() const
@@ -178,6 +190,11 @@ namespace sogen
         {
         }
 
+        virtual void reserve_guest_placeholder(uint64_t address, size_t size)
+        {
+            this->reserve_guest_address_range(address, size);
+        }
+
         // A range every process maps at the same guest address, such as KUSER_SHARED_DATA. A snapshot may keep
         // memory there, since restoring one maps the range like every other start does.
         virtual void register_fixed_guest_range(uint64_t /*address*/, size_t /*size*/)
@@ -189,6 +206,12 @@ namespace sogen
         // caller expands the freed range to the surrounding unreserved gap, so the backend may drop
         // any host claim wholly inside it.
         virtual void release_guest_address_range(uint64_t /*address*/, uint64_t /*size*/)
+        {
+        }
+
+        // A placed host mapping over a range reserved with reserve_guest_address_range is gone, and the guest no longer maps
+        // the range: release what its driver left there (VK_MEMORY_UNMAP_RESERVE_BIT_EXT keeps the range reserved).
+        virtual void release_placed_host_range(uint64_t /*address*/, uint64_t /*size*/)
         {
         }
 

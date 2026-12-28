@@ -31,6 +31,7 @@ namespace sogen
         bool mouse_mode{};
         bool mouse_keys_num_lock_down{};
         uint8_t physical_modifiers{};
+        uint32_t caret_blink_time{530};
 
         void load(const user_profile& profile, const std::array<uint8_t, 256>& key_state);
         void publish(USER_SERVERINFO& server_info) const;
@@ -42,6 +43,7 @@ namespace sogen
 
     namespace system_parameters
     {
+        EMU_LOGFONTW ui_font(uint32_t dpi);
         BOOL fail_with(const syscall_context& c, DWORD error);
         bool is_misaligned_output(const syscall_context& c, uint64_t value);
         BOOL write_output(const syscall_context& c, uint64_t value, const void* data, size_t size);

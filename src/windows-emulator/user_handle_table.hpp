@@ -1,8 +1,12 @@
 #pragma once
 #include "emulator_utils.hpp"
 #include "handles.hpp"
+#include "system_parameters.hpp"
 
+#include <algorithm>
 #include <array>
+#include <deque>
+#include <vector>
 
 namespace sogen
 {
@@ -38,14 +42,13 @@ namespace sogen
             const emulator_object<USER_SERVERINFO> srv_obj(*memory_, server_info_addr_);
             srv_obj.access([&](USER_SERVERINFO& srv) {
                 srv.cHandleEntries = MAX_HANDLES - 1; //
-                srv.defaultFontHeightScale = -11;
-                srv.defaultFontWidthScale = 0;
                 srv.dpi96DialogBaseUnitWidth = 8;
                 srv.dpi96DialogBaseUnitHeight = 16;
                 // Nonzero, so a thread's still empty CLIENTINFO key caches never pass for current.
                 srv.keyStateGeneration = 1;
                 srv.asyncKeyStateGeneration = 1;
                 srv.systemDpi = 96;
+                srv.messageFont = system_parameters::ui_font(srv.systemDpi);
                 srv.systemMetrics[0] = 1920;  // SM_CXSCREEN
                 srv.systemMetrics[1] = 1080;  // SM_CYSCREEN
                 srv.systemMetrics[2] = 17;    // SM_CXVSCROLL
@@ -184,13 +187,23 @@ namespace sogen
 
             used_indices_.at(index) = false;
 
+            uint64_t object_address{};
             const emulator_object<USER_HANDLEENTRY> handle_table_obj(*memory_, handle_table_addr_);
             handle_table_obj.access(
                 [&](USER_HANDLEENTRY& entry) {
-                    memory_->release_memory(entry.pHead, 0);
+                    object_address = entry.pHead;
                     entry = {};
                 },
                 handle_index_to_ahe_slot(index));
+
+            this->retire_object_memory(object_address);
+        }
+
+        static constexpr size_t MAX_RETIRED_OBJECTS = 256;
+
+        const std::deque<uint64_t>& retired_objects() const
+        {
+            return this->retired_objects_;
         }
 
         void serialize(utils::buffer_serializer& buffer) const
@@ -203,6 +216,7 @@ namespace sogen
             buffer.write_vector(used_indices_);
             buffer.write(next_free_index_);
             buffer.write(is_wow64_process_);
+            buffer.write_vector(std::vector<uint64_t>(retired_objects_.begin(), retired_objects_.end()));
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -215,6 +229,9 @@ namespace sogen
             buffer.read_vector(used_indices_);
             buffer.read(next_free_index_);
             buffer.read(is_wow64_process_);
+            std::vector<uint64_t> retired_objects{};
+            buffer.read_vector(retired_objects);
+            retired_objects_.assign(retired_objects.begin(), retired_objects.end());
         }
 
       private:
@@ -347,6 +364,37 @@ namespace sogen
             }
         }
 
+        // Safety net for our destroy order: NtUserSetParent makes a combo box the owner of its list box, so the list box is
+        // destroyed before the combo box's WM_NCDESTROY handler reads it through spwndList. The memory is zeroed because
+        // handle values are reused without a new uniqueness, so a stale handle could name a newer object.
+        void retire_object_memory(const uint64_t address)
+        {
+            if (address == 0)
+            {
+                return;
+            }
+
+            const auto region = memory_->get_region_info(address);
+            if (!region.is_committed || region.allocation_base != address || region.length < region.allocation_length)
+            {
+                return;
+            }
+
+            static constexpr std::array<std::byte, 0x1000> zero_page{};
+            const auto object_size = static_cast<size_t>(region.allocation_length);
+            for (size_t offset = 0; offset < object_size; offset += zero_page.size())
+            {
+                memory_->write_memory(address + offset, zero_page.data(), std::min(zero_page.size(), object_size - offset));
+            }
+
+            this->retired_objects_.push_back(address);
+            if (this->retired_objects_.size() > MAX_RETIRED_OBJECTS)
+            {
+                memory_->release_memory(this->retired_objects_.front(), 0);
+                this->retired_objects_.pop_front();
+            }
+        }
+
         uint64_t allocate_memory(const size_t size, const nt_memory_permission permissions)
         {
             const auto allocation_base = this->is_wow64_process_ ? DEFAULT_ALLOCATION_ADDRESS_32BIT : DEFAULT_ALLOCATION_ADDRESS_64BIT;
@@ -363,6 +411,7 @@ namespace sogen
         uint32_t next_free_index_{1};
         memory_manager* memory_{};
         bool is_wow64_process_{};
+        std::deque<uint64_t> retired_objects_{};
     };
 
     template <handle_types::type Type, typename T>

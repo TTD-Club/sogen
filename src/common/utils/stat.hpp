@@ -52,5 +52,7 @@ namespace sogen
     // app execution alias). Windows hosts only; nullptr elsewhere.
     FILE* compat_open_reparse_point(const std::filesystem::path& path, bool writable);
 
+    std::optional<std::filesystem::path> compat_find_path_by_inode(const std::filesystem::path& search_root, uint64_t inode);
+
     LARGE_INTEGER convert_timespec_to_filetime(timespec timespec);
 } // namespace sogen

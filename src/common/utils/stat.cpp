@@ -3,13 +3,20 @@
 #include "stat.hpp"
 #include "time.hpp"
 
-#if defined(_WIN32) && !defined(__MINGW64__)
-#include <corecrt_io.h>
+#ifdef _WIN32
 #include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+
+#ifdef OS_MAC
+#include <array>
+#include <sys/fsgetpath.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #endif
 
 #include <sys/stat.h>
@@ -29,7 +36,7 @@ namespace sogen
         return {.QuadPart = (timespec.tv_sec * HUNDRED_NANOSECONDS_IN_ONE_SECOND) + (timespec.tv_nsec / 100) + WINDOWS_EPOCH_DIFFERENCE};
     }
 
-#if defined(_WIN32) && !defined(__MINGW64__)
+#ifdef _WIN32
 
     static timespec convert_filetime_to_timespec(const FILETIME windows_time)
     {
@@ -53,7 +60,7 @@ namespace sogen
             return false;
         }
 
-        stat->st_dev = 0;
+        stat->st_dev = file_info.dwVolumeSerialNumber;
         stat->st_rdev = 0;
         stat->st_uid = 0;
         stat->st_gid = 0;
@@ -138,20 +145,78 @@ namespace sogen
         return result;
     }
 
-#else
-
-#if defined(__MINGW64__)
-
-    static constexpr timespec time64_to_timespec(int64_t time64)
+    static std::optional<std::wstring> get_final_path(HANDLE handle)
     {
-        return {.tv_sec = time64, .tv_nsec = 0};
+        std::wstring path(MAX_PATH, L'\0');
+        auto length = GetFinalPathNameByHandleW(handle, path.data(), static_cast<DWORD>(path.size()), VOLUME_NAME_DOS);
+        if (length >= path.size())
+        {
+            path.resize(length);
+            length = GetFinalPathNameByHandleW(handle, path.data(), static_cast<DWORD>(path.size()), VOLUME_NAME_DOS);
+        }
+
+        if (length == 0 || length >= path.size())
+        {
+            return std::nullopt;
+        }
+
+        path.resize(length);
+
+        constexpr std::wstring_view extended_prefix = L"\\\\?\\";
+        if (path.starts_with(extended_prefix))
+        {
+            path.erase(0, extended_prefix.size());
+        }
+
+        return path;
     }
 
-#endif
+    std::optional<std::filesystem::path> compat_find_path_by_inode(const std::filesystem::path& search_root, const uint64_t inode)
+    {
+        auto* const volume_hint =
+            CreateFileW(search_root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (volume_hint == INVALID_HANDLE_VALUE)
+        {
+            return std::nullopt;
+        }
+
+        FILE_ID_DESCRIPTOR descriptor{};
+        descriptor.dwSize = sizeof(descriptor);
+        descriptor.Type = FileIdType;
+        descriptor.FileId.QuadPart = static_cast<LONGLONG>(inode);
+
+        auto* const file_handle = OpenFileById(volume_hint, &descriptor, FILE_READ_ATTRIBUTES,
+                                               FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, FILE_FLAG_BACKUP_SEMANTICS);
+        if (file_handle == INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(volume_hint);
+            return std::nullopt;
+        }
+
+        const auto root = get_final_path(volume_hint);
+        const auto found = get_final_path(file_handle);
+        CloseHandle(file_handle);
+        CloseHandle(volume_hint);
+        if (!found)
+        {
+            return std::nullopt;
+        }
+
+        if (root && found->size() >= root->size() && _wcsnicmp(found->c_str(), root->c_str(), root->size()) == 0 &&
+            (found->size() == root->size() || found->at(root->size()) == L'\\' || root->back() == L'\\'))
+        {
+            return search_root / std::filesystem::path(found->substr(root->size())).relative_path();
+        }
+
+        return std::filesystem::path(*found);
+    }
+
+#else
 
     static void set_stat(struct compat_stat* dst, const struct stat* src)
     {
-        dst->st_dev = 0;
+        dst->st_dev = static_cast<uint32_t>(src->st_dev);
         dst->st_rdev = 0;
         dst->st_uid = 0;
         dst->st_gid = 0;
@@ -165,10 +230,6 @@ namespace sogen
         dst->st_atimespec = src->st_atimespec;
         dst->st_mtimespec = src->st_mtimespec;
         dst->st_ctimespec = src->st_ctimespec;
-#elif defined(__MINGW64__)
-        dst->st_atimespec = time64_to_timespec(src->st_atime);
-        dst->st_mtimespec = time64_to_timespec(src->st_mtime);
-        dst->st_ctimespec = time64_to_timespec(src->st_ctime);
 #else
         dst->st_atimespec = src->st_atim;
         dst->st_mtimespec = src->st_mtim;
@@ -205,21 +266,6 @@ namespace sogen
     bool compat_set_file_times(const std::filesystem::path& file_name, const std::optional<LARGE_INTEGER> access_time,
                                const std::optional<LARGE_INTEGER> write_time)
     {
-#if defined(__MINGW64__)
-        // No utimensat: only the write time, through the standard library.
-        (void)access_time;
-        if (!write_time)
-        {
-            return true;
-        }
-        const auto since_1601 = std::chrono::duration<int64_t, std::ratio<1, HUNDRED_NANOSECONDS_IN_ONE_SECOND>>{write_time->QuadPart};
-        const auto since_1970 = since_1601 - std::chrono::seconds{EPOCH_DIFFERENCE_1601_TO_1970_SECONDS};
-        const auto system_time =
-            std::chrono::system_clock::time_point{std::chrono::duration_cast<std::chrono::system_clock::duration>(since_1970)};
-        std::error_code ec{};
-        std::filesystem::last_write_time(file_name, std::chrono::clock_cast<std::filesystem::file_time_type::clock>(system_time), ec);
-        return !ec;
-#else
         const auto to_timespec = [](const std::optional<LARGE_INTEGER> time) {
             if (!time)
             {
@@ -231,6 +277,55 @@ namespace sogen
         };
         const std::array<timespec, 2> times{to_timespec(access_time), to_timespec(write_time)};
         return utimensat(AT_FDCWD, file_name.string().c_str(), times.data(), 0) == 0;
+    }
+
+    std::optional<std::filesystem::path> compat_find_path_by_inode(const std::filesystem::path& search_root, const uint64_t inode)
+    {
+#ifdef OS_MAC
+        struct statfs volume{};
+        if (statfs(search_root.c_str(), &volume) != 0)
+        {
+            return std::nullopt;
+        }
+
+        std::array<char, MAXPATHLEN> path{};
+        if (fsgetpath(path.data(), path.size(), &volume.f_fsid, inode) <= 0)
+        {
+            return std::nullopt;
+        }
+
+        return std::filesystem::path(path.data());
+#else
+        struct stat root_stat{};
+        if (::stat(search_root.c_str(), &root_stat) != 0)
+        {
+            return std::nullopt;
+        }
+
+        const auto has_inode = [&](const std::filesystem::path& candidate) {
+            struct stat candidate_stat{};
+            return ::stat(candidate.c_str(), &candidate_stat) == 0 && candidate_stat.st_ino == inode &&
+                   candidate_stat.st_dev == root_stat.st_dev;
+        };
+
+        if (has_inode(search_root))
+        {
+            return search_root;
+        }
+
+        std::error_code ec{};
+        for (auto it =
+                 std::filesystem::recursive_directory_iterator(search_root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        {
+            std::error_code symlink_ec{};
+            if (!it->is_symlink(symlink_ec) && has_inode(it->path()))
+            {
+                return it->path();
+            }
+        }
+
+        return std::nullopt;
 #endif
     }
 
@@ -239,7 +334,7 @@ namespace sogen
     std::map<std::u16string, compat_host_entry> compat_host_entries(const std::filesystem::path& directory, const std::u16string& pattern)
     {
         std::map<std::u16string, compat_host_entry> entries{};
-#if defined(_WIN32) && !defined(__MINGW64__)
+#ifdef _WIN32
         WIN32_FIND_DATAW data{};
         auto* const find = FindFirstFileExW((directory / std::filesystem::path(pattern)).c_str(), FindExInfoStandard, &data,
                                             FindExSearchNameMatch, nullptr, 0);
@@ -277,7 +372,7 @@ namespace sogen
 
     std::optional<std::vector<uint8_t>> compat_reparse_data(const std::filesystem::path& path)
     {
-#if defined(_WIN32) && !defined(__MINGW64__)
+#ifdef _WIN32
         const auto attributes = GetFileAttributesW(path.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
         {
@@ -313,7 +408,7 @@ namespace sogen
 
     FILE* compat_open_reparse_point(const std::filesystem::path& path, const bool writable)
     {
-#if defined(_WIN32) && !defined(__MINGW64__)
+#ifdef _WIN32
         auto* const handle =
             CreateFileW(path.c_str(), GENERIC_READ | (writable ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);

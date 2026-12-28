@@ -35,6 +35,7 @@ namespace sogen
         bool visible{};
         bool enabled{true};
         bool top_level{};
+        bool nonclient_rendering{true};
     };
 
     enum class ui_surface_format
@@ -57,6 +58,13 @@ namespace sogen
         bool layered{};
         bool premultiplied_alpha{};
         uint8_t constant_alpha{255};
+    };
+
+    struct ui_present_request
+    {
+        ui_surface_desc surface{};
+        std::optional<bool> vsync{};
+        std::function<void()> completion{};
     };
 
     struct ui_extent
@@ -146,6 +154,10 @@ namespace sogen
         {
         }
 
+        virtual void set_window_nonclient_rendering(const hwnd /*window*/, const bool /*enabled*/)
+        {
+        }
+
         virtual void set_window_title(const hwnd /*window*/, std::u16string_view /*title*/)
         {
         }
@@ -154,8 +166,17 @@ namespace sogen
         {
         }
 
-        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/)
+        void present_surface(const hwnd window, const ui_surface_desc& surface)
         {
+            this->present_surface(window, ui_present_request{.surface = surface});
+        }
+
+        virtual void present_surface(const hwnd /*window*/, const ui_present_request& request)
+        {
+            if (request.completion)
+            {
+                request.completion();
+            }
         }
 
         // These two wait for the UI thread, which takes the emulator's kernel lock to deliver input. Callers must not

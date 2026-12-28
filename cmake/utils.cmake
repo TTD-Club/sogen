@@ -189,11 +189,14 @@ endfunction()
 
 function(sogen_target_disable_warnings target)
   get_target_property(target_type ${target} TYPE)
-  if(("${target_type}" STREQUAL "INTERFACE_LIBRARY") OR ("${target_type}" STREQUAL "UTILITY"))
+  if("${target_type}" STREQUAL "UTILITY")
     return()
   endif()
 
-  sogen_target_remove_compile_options(${target} /W3 -W3 /W4 -W4)
+  sogen_target_remove_compile_options(${target} /W1 -W1 /W2 -W2 /W3 -W3 /W4 -W4)
+  if("${target_type}" STREQUAL "INTERFACE_LIBRARY")
+    return()
+  endif()
 
   if(MSVC)
     set(compile_options
@@ -212,7 +215,11 @@ endfunction()
 ##########################################
 
 function(sogen_targets_disable_warnings)
-  foreach(target ${ARGV})
+  cmake_parse_arguments(PARSE_ARGV 0 args "" "" "EXCEPT")
+  foreach(target IN LISTS args_UNPARSED_ARGUMENTS)
+    if(target IN_LIST args_EXCEPT)
+      continue()
+    endif()
     sogen_target_disable_warnings(${target})
   endforeach()
 endfunction()
@@ -355,6 +362,48 @@ function(sogen_enable_hypervisor_entitlement target)
     COMMAND codesign --force --sign - --entitlements "${PROJECT_SOURCE_DIR}/src/backends/hvf-arm64-emulator/hypervisor.entitlements"
             "$<TARGET_FILE:${target}>"
     COMMENT "Signing ${target} with the hypervisor entitlement"
+    VERBATIM
+  )
+endfunction()
+
+function(sogen_sign_fex_host target)
+  cmake_parse_arguments(SIGN "HYPERVISOR" "" "" ${ARGN})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SOGEN_ENABLE_FEX)
+    string(TOUPPER "${target}" prefix)
+    set(profile_var "SOGEN_${prefix}_PROVISIONING_PROFILE")
+    set(${profile_var} "" CACHE FILEPATH "macOS provisioning profile for ${target}")
+    set(profile "${${profile_var}}")
+  endif()
+
+  if(NOT profile)
+    if(SIGN_HYPERVISOR)
+      sogen_enable_hypervisor_entitlement(${target})
+    endif()
+    return()
+  endif()
+
+  set(app_id_var "SOGEN_${prefix}_APPLICATION_ID")
+  set(${app_id_var} "" CACHE STRING "Full Apple application identifier for ${target} (prefix.bundle-id)")
+  set(SOGEN_MACOS_SIGN_IDENTITY "" CACHE STRING "Apple code-signing identity")
+  set(application_id "${${app_id_var}}")
+  if(NOT application_id MATCHES "^[A-Za-z0-9]+\\.([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)$")
+    message(FATAL_ERROR "Set ${app_id_var} to the full application identifier from the provisioning profile")
+  endif()
+  set_target_properties(${target} PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_GUI_IDENTIFIER "${CMAKE_MATCH_1}")
+  if(NOT SOGEN_MACOS_SIGN_IDENTITY OR SOGEN_MACOS_SIGN_IDENTITY STREQUAL "-")
+    message(FATAL_ERROR "Set SOGEN_MACOS_SIGN_IDENTITY to a non-ad-hoc signing identity")
+  endif()
+
+  if(SIGN_HYPERVISOR)
+    set(hypervisor_entitlement "<key>com.apple.security.hypervisor</key><true/>")
+  endif()
+  set(entitlements "${CMAKE_CURRENT_BINARY_DIR}/${target}.entitlements")
+  configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/fex-host.entitlements.in" "${entitlements}" @ONLY)
+  set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "@loader_path/../../..")
+  set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${entitlements}" "${profile}")
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy "${profile}" "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/embedded.provisionprofile"
+    COMMAND codesign --force --sign "${SOGEN_MACOS_SIGN_IDENTITY}" --entitlements "${entitlements}" "$<TARGET_BUNDLE_DIR:${target}>"
     VERBATIM
   )
 endfunction()

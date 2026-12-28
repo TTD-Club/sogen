@@ -84,6 +84,24 @@ namespace sogen::test
         EXPECT_EQ(user, owner);
     }
 
+    TEST_F(FileSecurityTest, RegularFilesAndEventsHaveNoExplicitIntegrityLabel)
+    {
+        file entry{};
+        entry.handle = guest_file{this->emu->file_sys, windows_path{u"C:\\Windows\\System32\\ntdll.dll"}};
+        const auto regular_file = this->emu->process.files.store(std::move(entry));
+        const auto event_handle = this->emu->process.events.store(event{});
+        for (const auto object : {regular_file, event_handle})
+        {
+            this->directory = object;
+            EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, this->query(19, LABEL_SECURITY_INFORMATION));
+            EXPECT_EQ(20u, this->emu->memory.read_memory<ULONG>(this->storage));
+            ASSERT_EQ(STATUS_SUCCESS, this->query(20, LABEL_SECURITY_INFORMATION));
+            const auto sd = this->emu->memory.read_memory<SECURITY_DESCRIPTOR_RELATIVE>(this->storage + 0x100);
+            EXPECT_EQ(SE_SELF_RELATIVE, sd.Control);
+            EXPECT_EQ(0u, sd.Sacl);
+        }
+    }
+
     TEST_F(FileSecurityTest, NonFileObjectsHaveTheSameGuestOwner)
     {
         this->directory = CURRENT_PROCESS;
@@ -102,6 +120,15 @@ namespace sogen::test
         std::vector<uint8_t> owner(this->emu->process.sid.size());
         this->emu->memory.read_memory(this->storage + 0x100 + descriptor.Owner, owner.data(), owner.size());
         EXPECT_EQ(this->emu->process.sid, owner);
+    }
+
+    TEST_F(FileSecurityTest, FilesCarryNoMandatoryLabel)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, this->query(256, LABEL_SECURITY_INFORMATION));
+        const auto descriptor = emulator_object<SECURITY_DESCRIPTOR_RELATIVE>{this->emu->memory, this->storage + 0x100}.read();
+        EXPECT_EQ(0, descriptor.Control & SE_SACL_PRESENT);
+        EXPECT_EQ(0u, descriptor.Sacl);
+        EXPECT_EQ(sizeof(descriptor), (emulator_object<ULONG>{this->emu->memory, this->storage}.read()));
     }
 
     TEST_F(FileSecurityTest, ReportsGuestPrimaryGroupWithCorrectOffsets)

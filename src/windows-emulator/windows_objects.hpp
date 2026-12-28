@@ -1,6 +1,7 @@
 #pragma once
 
 #include "handles.hpp"
+#include "dxgk_state.hpp"
 #include <process_manager.hpp>
 #include "io_device.hpp"
 #include "memory_manager.hpp"
@@ -46,6 +47,7 @@ namespace sogen
         uint32_t ui_restrictions{};
         // Managed child processes assigned to the job.
         std::vector<member> processes{};
+        bool contains_current_process{};
         // The completion port job notifications are posted to, once one is associated. The job keeps it alive.
         object_reference completion_port{};
         uint64_t completion_key{};
@@ -64,6 +66,7 @@ namespace sogen
             buffer.write(this->extended_limits);
             buffer.write(this->ui_restrictions);
             buffer.write_vector(this->processes);
+            buffer.write(this->contains_current_process);
             buffer.write(this->completion_port);
             buffer.write(this->completion_key);
             buffer.write(this->active_process_zero_reported);
@@ -75,6 +78,7 @@ namespace sogen
             buffer.read(this->extended_limits);
             buffer.read(this->ui_restrictions);
             buffer.read_vector(this->processes);
+            buffer.read(this->contains_current_process);
             buffer.read(this->completion_port);
             buffer.read(this->completion_key);
             buffer.read(this->active_process_zero_reported);
@@ -202,6 +206,56 @@ namespace sogen
             buffer.read(this->apc_routine);
             buffer.read(this->apc_context);
             buffer.read(this->apc_thread_id);
+        }
+    };
+
+    struct dxgk_shared_object : ref_counted_object
+    {
+        std::optional<dxgk_shared_resource> resource{};
+        uint32_t monitored_fence{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write_optional(this->resource);
+            buffer.write(this->monitored_fence);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read_optional(this->resource);
+            buffer.read(this->monitored_fence);
+        }
+    };
+
+    struct composition_binding
+    {
+        uint64_t id{};
+        uint64_t window{};
+        object_reference present_limit_semaphore{};
+        uint32_t flip_fence{};
+    };
+
+    struct composition_surface : ref_counted_object
+    {
+        composition_binding binding{};
+        uint64_t next_binding_id{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->next_binding_id);
+            buffer.write(this->binding.id);
+            buffer.write(this->binding.window);
+            buffer.write(this->binding.present_limit_semaphore);
+            buffer.write(this->binding.flip_fence);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->next_binding_id);
+            buffer.read(this->binding.id);
+            buffer.read(this->binding.window);
+            buffer.read(this->binding.present_limit_semaphore);
+            buffer.read(this->binding.flip_fence);
         }
     };
 
@@ -499,6 +553,13 @@ namespace sogen
         return class_name;
     }
 
+    enum class nonclient_rendering_policy : uint32_t
+    {
+        use_window_style = 0,
+        disabled = 1,
+        enabled = 2,
+    };
+
     struct window : user_object<USER_WINDOW>
     {
         uint32_t thread_id{};
@@ -514,6 +575,7 @@ namespace sogen
         int32_t y{};
         uint32_t ex_style{};
         uint32_t style{};
+        nonclient_rendering_policy nonclient_policy{};
         bool restore_to_maximized{};
         uint32_t context_help_id{};
         RECT update_rect{};
@@ -530,6 +592,7 @@ namespace sogen
         uint8_t layered_constant_alpha{255};
         bool message_only{};
         bool unicode_proc{};
+        bool pointer_device_notifications_registered{};
 
         window(memory_interface& memory)
             : user_object(memory)
@@ -539,6 +602,15 @@ namespace sogen
         bool is_dialog() const
         {
             return this->class_name == builtin_dialog_class_name;
+        }
+
+        bool nonclient_rendering_enabled() const
+        {
+            if (this->nonclient_policy == nonclient_rendering_policy::use_window_style)
+            {
+                return (this->style & WS_CAPTION) == WS_CAPTION || (this->style & WS_THICKFRAME) != 0;
+            }
+            return this->nonclient_policy == nonclient_rendering_policy::enabled;
         }
 
         RECT nonclient_insets() const
@@ -650,6 +722,7 @@ namespace sogen
             buffer.write(this->y);
             buffer.write(this->ex_style);
             buffer.write(this->style);
+            buffer.write(this->nonclient_policy);
             buffer.write(this->restore_to_maximized);
             buffer.write(this->context_help_id);
             buffer.write(this->update_rect);
@@ -665,6 +738,7 @@ namespace sogen
             buffer.write(this->layered_constant_alpha);
             buffer.write(this->message_only);
             buffer.write(this->unicode_proc);
+            buffer.write(this->pointer_device_notifications_registered);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -683,6 +757,7 @@ namespace sogen
             buffer.read(this->y);
             buffer.read(this->ex_style);
             buffer.read(this->style);
+            buffer.read(this->nonclient_policy);
             buffer.read(this->restore_to_maximized);
             buffer.read(this->context_help_id);
             buffer.read(this->update_rect);
@@ -698,6 +773,7 @@ namespace sogen
             buffer.read(this->layered_constant_alpha);
             buffer.read(this->message_only);
             buffer.read(this->unicode_proc);
+            buffer.read(this->pointer_device_notifications_registered);
         }
     };
 

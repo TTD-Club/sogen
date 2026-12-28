@@ -30,6 +30,9 @@ namespace sogen
         // 32-bit one: every x87 and SSE exception masked, rounding to nearest and the x87's 53-bit precision.
         constexpr uint16_t initial_x87_control = 0x27F;
         constexpr uint32_t initial_mxcsr = 0x1F80;
+        // FXSAVE's abridged tag word of the XSAVE area KiInitializeContextThread zeroes for a new thread: no x87 register
+        // in use.
+        constexpr uint16_t x87_stack_empty = 0;
 
         // What KxContextToKframes keeps of a user context's x87 control word: the exception masks, the precision and
         // rounding controls and the infinity bit.
@@ -49,6 +52,9 @@ namespace sogen
             verified,
             unverified,
         };
+
+        // The 48-bit virtual address space: bit 47 extends into the upper bits of a canonical address.
+        uint64_t canonical_address(uint64_t address);
 
         // Puts a user context's control registers as KxContextToKframes keeps them in the trap frame, where
         // KeContextFromKframes reads them back for an exception's handlers; bit 1 of EFlags stays clear there.

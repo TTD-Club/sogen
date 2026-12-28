@@ -32,6 +32,20 @@ endif()
 
 ##########################################
 
+# Clang-tidy only needs the AST, so its build compiles without optimization. Every other flag stays.
+if(SOGEN_ENABLE_CLANG_TIDY)
+  foreach(lang C CXX)
+    if(MSVC)
+      string(REGEX REPLACE "(^| )/O[0-9xsdgyt]+( |$)" "\\1/Od\\2" flags "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+    else()
+      string(REGEX REPLACE "(^| )-O[0-9sz]+( |$)" "\\1-O0\\2" flags "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+    endif()
+    set(CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${flags}")
+  endforeach()
+endif()
+
+##########################################
+
 if(SOGEN_BUILD_STATIC)
     add_compile_definitions(SOGEN_BUILD_STATIC=1)
 else()
@@ -53,6 +67,18 @@ if(SOGEN_ENABLE_RUST_CODE AND NOT MINGW AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscr
     set(SOGEN_ENABLE_RUST ON)
   else()
     message(STATUS "cargo not found; disabling Rust-backed components")
+  endif()
+endif()
+
+##########################################
+
+# Umi translates x86-64 code to itself in-process, so it needs an x86-64 Windows (MSVC) or Linux host.
+set(SOGEN_ENABLE_UMI OFF)
+if(SOGEN_ENABLE_UMI_BACKEND AND SOGEN_ENABLE_RUST AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(SOGEN_ENABLE_UMI ON)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+    set(SOGEN_ENABLE_UMI ON)
   endif()
 endif()
 
@@ -114,8 +140,11 @@ if(LINUX OR APPLE)
       -Wl,--no-undefined
       -Wl,-z,now
       -Wl,-z,noexecstack
-      -static-libstdc++
     )
+
+    if(NOT SKBUILD)
+      add_link_options(-static-libstdc++)
+    endif()
 
     sogen_add_release_link_options(
       -Wl,--gc-sections

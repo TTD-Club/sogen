@@ -6,7 +6,11 @@ namespace sogen::syscalls
 {
     NTSTATUS handle_NtGdiInit(const syscall_context& c);
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
+    int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
+    int32_t handle_NtGdiIntersectClipRect(const syscall_context& c, hdc dc, LONG left, LONG top, LONG right, LONG bottom);
+    BOOL handle_NtGdiRectVisible(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
     BOOL handle_NtGdiGetAndSetDCDword(const syscall_context& c, hdc dc, uint32_t method, uint32_t value, emulator_pointer result);
+    BOOL handle_NtGdiGetTransform(const syscall_context& c, hdc dc, uint32_t transform, emulator_pointer result);
     BOOL handle_NtGdiTransformPoints(const syscall_context& c, hdc dc, emulator_pointer source, emulator_pointer destination, int32_t count,
                                      uint32_t mode);
     BOOL handle_NtGdiScaleWindowExtEx(const syscall_context& c, hdc dc, int32_t x_numerator, int32_t x_denominator, int32_t y_numerator,
@@ -266,6 +270,21 @@ namespace sogen::test
         };
     }
 
+    TEST_F(GdiMappingTest, ClipBoxPreservesReversedLogicalAxes)
+    {
+        const auto dc = this->dc_in_mode(gdi::k_map_mode_anisotropic, {1, 1}, {-1, -1});
+        const auto c = this->context();
+        const emulator_object<RECT> box{c.emu, this->scratch};
+        ASSERT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetAppClipBox(c, dc, box));
+        const auto bounds = box.read();
+        EXPECT_EQ(std::make_tuple(0, 0, -1, -1), std::make_tuple(bounds.left, bounds.top, bounds.right, bounds.bottom));
+        EXPECT_EQ(TRUE, syscalls::handle_NtGdiRectVisible(c, dc, box));
+        EXPECT_EQ(COMPLEXREGION, syscalls::handle_NtGdiIntersectClipRect(c, dc, 0, 0, -1, -1));
+        EXPECT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetAppClipBox(c, dc, box));
+        EXPECT_EQ(COMPLEXREGION, syscalls::handle_NtGdiIntersectClipRect(c, dc, 3, 3, 1, 1));
+        EXPECT_EQ(NULLREGION, syscalls::handle_NtGdiGetAppClipBox(c, dc, box));
+    }
+
     TEST_F(GdiMappingTest, SetMapModeReplaysTheCapturedSequences)
     {
         EXPECT_EQ((dc_mapping{1, {0, 0}, {0, 0}, {1, 1}, {1, 1}}), this->mapping(this->create_dc()));
@@ -293,6 +312,30 @@ namespace sogen::test
             apply_map_mode(static_cast<uint32_t>(gdi::k_map_mode_text));
             apply_map_mode(sequence.mode);
         }
+    }
+
+    TEST_F(GdiMappingTest, GetTransformReturnsTheForwardAndInverseMatricesOfTheGuestMapping)
+    {
+        const auto dc = this->dc_in_mode(8, {8, 2}, {-4, 8}, {6, 3}, {11, 4});
+        using matrix = std::array<float, 6>;
+        const auto query = [&](const uint32_t transform) {
+            return syscalls::handle_NtGdiGetTransform(this->context(), dc, transform, this->scratch);
+        };
+        const auto result = [&] { return this->emu.memory.read_memory<matrix>(this->scratch); };
+        ASSERT_TRUE(query(0x0203));
+        EXPECT_EQ((matrix{1, 0, 0, 1, 0, 0}), result());
+        for (const auto transform : {0x0204u, 0x0304u})
+        {
+            ASSERT_TRUE(query(transform));
+            EXPECT_EQ((matrix{-0.5f, 0, 0, 4, 14, -8}), result());
+        }
+        ASSERT_TRUE(query(0x0402));
+        const matrix inverse{-2, 0, 0, 0.25f, 28, 2};
+        EXPECT_EQ(inverse, result());
+        EXPECT_FALSE(query(0x0403));
+        EXPECT_EQ(inverse, result());
+        EXPECT_FALSE(syscalls::handle_NtGdiGetTransform(this->context(), dc, 0x0204, 0));
+        EXPECT_FALSE(syscalls::handle_NtGdiGetTransform(this->context(), 0, 0x0204, this->scratch));
     }
 
     TEST_F(GdiMappingTest, TransformPointsReproducesTheCapturedConversions)

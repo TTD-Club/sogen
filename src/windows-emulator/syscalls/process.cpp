@@ -1,9 +1,11 @@
 #include "../std_include.hpp"
 #include "../emulator_utils.hpp"
+#include "../cpu_context.hpp"
 #include "../syscall_utils.hpp"
 #include "../system_processes.hpp"
 #include "../devices/named_pipe.hpp"
 #include "../module/module_mapping.hpp"
+#include "../token.hpp"
 
 #include <utils/finally.hpp>
 
@@ -130,6 +132,7 @@ namespace sogen
             constexpr ULONG windows_cui_subsystem = 3;
             constexpr USHORT executable_large_address_aware_image = 0x0022;
             constexpr ULONG process_create_flags_inherit_handles = 4;
+            constexpr ULONG hard_error_mode_alignment_fault_fixup = 4;
 
             constexpr UCHAR image_dynamically_relocated = 0x04;
 
@@ -728,6 +731,15 @@ namespace sogen
                 return STATUS_INVALID_INFO_CLASS;
             }
 
+            if (return_length)
+            {
+                if (const auto status = probe_range(c.win_emu, return_length.value(), sizeof(uint32_t), memory_permission::write);
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+            }
+
             if (const auto* system = find_system_process(process_handle))
             {
                 return query_system_process(c, *system, info_class, process_information, process_information_length, return_length);
@@ -748,6 +760,37 @@ namespace sogen
                         return handle_query<EmulatorTraits<Emu64>::ULONG_PTR>(
                             c.emu, process_information, process_information_length, return_length,
                             [&](EmulatorTraits<Emu64>::ULONG_PTR& peb32) { peb32 = managed->compatibility_environment; });
+                    }
+
+                    if (info_class == ProcessCommandLineInformation)
+                    {
+                        if (managed->command_line.empty())
+                        {
+                            return STATUS_NOT_FOUND;
+                        }
+
+                        const auto length = static_cast<USHORT>(managed->command_line.size() * sizeof(char16_t));
+                        const auto max_length = static_cast<USHORT>(length + sizeof(char16_t));
+                        const auto required_length = static_cast<uint32_t>(max_length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>));
+                        if (return_length)
+                        {
+                            return_length.write(required_length);
+                        }
+                        if (process_information_length < required_length)
+                        {
+                            return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+
+                        if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                        {
+                            return status;
+                        }
+
+                        const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
+                        c.emu.write_memory(process_information, UNICODE_STRING<EmulatorTraits<Emu64>>{
+                                                                    .Length = length, .MaximumLength = max_length, .Buffer = buffer_start});
+                        c.emu.write_memory(buffer_start, managed->command_line.c_str(), max_length);
+                        return STATUS_SUCCESS;
                     }
 
                     if (info_class == ProcessTimes)
@@ -852,8 +895,6 @@ namespace sogen
                 return process_handle.value.type == handle_types::process ? STATUS_NOT_SUPPORTED : STATUS_OBJECT_TYPE_MISMATCH;
             }
 
-            const auto return_length_info = c.win_emu.memory.get_region_info(return_length.value());
-
             switch (info_class)
             {
             case ProcessExecuteFlags:
@@ -878,6 +919,11 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 const emulator_object<USHORT> info{c.emu, process_information};
                 info.access([](USHORT& group) {
                     group = 0; // The process belongs to processor group 0.
@@ -897,10 +943,13 @@ namespace sogen
                 }
 
                 // Read the policy type from the input buffer using safe emulator memory access
-                const emulator_object<PROCESS_MITIGATION_POLICY> policy_obj{c.emu, process_information};
-                const auto policy = policy_obj.read();
+                PROCESS_MITIGATION_POLICY policy{};
+                if (!c.emu.try_read_memory(process_information, &policy, sizeof(policy)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
-                if (policy != ProcessDynamicCodePolicy && policy != ProcessChildProcessPolicy)
+                if (policy != ProcessDynamicCodePolicy && policy != ProcessChildProcessPolicy && policy != ProcessUserShadowStackPolicy)
                 {
                     return STATUS_NOT_SUPPORTED;
                 }
@@ -972,7 +1021,34 @@ namespace sogen
 
             case ProcessSessionInformation:
                 return query_exact_size<ULONG>(c, process_information, process_information_length, return_length,
-                                               [&](ULONG& session_id) { session_id = c.proc.peb64.read().SessionId; });
+                                               [](ULONG& session_id) { session_id = token_session_id; });
+
+            case ProcessProtectionInformation: {
+                if (return_length)
+                {
+                    if (const auto status = probe_output_buffer(c, return_length.value(), sizeof(uint32_t)); status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+                }
+
+                constexpr uint8_t unprotected = 0;
+                if (process_information_length < sizeof(unprotected))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (const auto status = probe_output_buffer(c, process_information, sizeof(unprotected)); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                c.emu.write_memory(process_information, unprotected);
+                if (return_length)
+                {
+                    return_length.write(sizeof(unprotected));
+                }
+                return STATUS_SUCCESS;
+            }
 
             case ProcessBreakOnTermination:
                 return query_exact_size<ULONG>(c, process_information, process_information_length, return_length, [](ULONG&) {});
@@ -987,25 +1063,29 @@ namespace sogen
                 c.win_emu.callbacks.on_suspicious_activity(std::string("Anti-debug check with ProcessDebugObjectHandle [") + proc_name +
                                                            "]");
 
-                if ((process_information & 3) != 0)
+                if (process_information_length != 0 && (process_information & 3) != 0)
                 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
 
-                if (return_length.value() == 0)
+                if (process_information_length != sizeof(handle))
                 {
-                    return STATUS_PORT_NOT_SET;
+                    return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                if (!return_length_info.is_reserved)
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                if (return_length && !return_length.try_write(static_cast<uint32_t>(sizeof(handle))))
                 {
                     return STATUS_ACCESS_VIOLATION;
                 }
 
-                return handle_query<handle>(c.emu, process_information, process_information_length, return_length, [](handle& h) {
-                    h = NULL_HANDLE;
-                    return STATUS_PORT_NOT_SET;
-                });
+                const auto no_debug_object = NULL_HANDLE;
+                c.emu.write_memory(process_information, &no_debug_object, sizeof(no_debug_object));
+                return STATUS_PORT_NOT_SET;
             }
 
             case ProcessDebugFlags:
@@ -1053,6 +1133,12 @@ namespace sogen
                 {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
+
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 device_map_query_ex response{};
                 if (process_information_length == sizeof(response))
                 {
@@ -1078,9 +1164,7 @@ namespace sogen
             }
 
             case ProcessEnableAlignmentFaultFixup:
-                return handle_query<BOOLEAN>(c.emu, process_information, process_information_length, return_length, [](BOOLEAN& b) {
-                    b = FALSE; //
-                });
+                return STATUS_INVALID_INFO_CLASS;
 
             case ProcessPriorityClass:
                 return handle_query<PROCESS_PRIORITY_CLASS>(c.emu, process_information, process_information_length, return_length,
@@ -1101,6 +1185,7 @@ namespace sogen
 
             case ProcessBasicInformation: {
                 const auto init_basic_info = [&](PROCESS_BASIC_INFORMATION64& basic_info) {
+                    basic_info.ExitStatus = STATUS_PENDING;
                     basic_info.PebBaseAddress = c.proc.peb64.value();
                     const auto processor_count =
                         c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.ActiveProcessorCount; });
@@ -1158,6 +1243,11 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 if (process_information_length == quota_limits64_size)
                 {
                     const auto limits = default_quota_limits<EmulatorTraits<Emu64>>();
@@ -1192,6 +1282,11 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 const std::vector<std::byte> zeroed(process_information_length, std::byte{0});
                 c.emu.write_memory(process_information, zeroed.data(), zeroed.size());
 
@@ -1223,16 +1318,20 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, static_cast<uint32_t>(required_length));
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 write_unicode_string(c.emu, process_information, image_path);
 
                 return STATUS_SUCCESS;
             }
 
             case ProcessImageFileNameWin32: {
-                const auto peb = c.proc.peb64.read();
-                emulator_object<RTL_USER_PROCESS_PARAMETERS64> proc_params{c.emu, peb.ProcessParameters};
-                const auto params = proc_params.read();
-                const auto length = params.ImagePathName.Length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + 2;
+                const auto image_path = c.win_emu.mod_manager.executable->module_path.u16string();
+                const auto length = sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + (image_path.size() + 1) * sizeof(char16_t);
 
                 if (return_length)
                 {
@@ -1244,8 +1343,13 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                const auto image_name = read_unicode_string(c.emu, params.ImagePathName);
-                write_unicode_string(c.emu, process_information, image_name);
+                if (const auto status = probe_output_buffer(c, process_information, static_cast<uint32_t>(length));
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                write_unicode_string(c.emu, process_information, image_path);
 
                 return STATUS_SUCCESS;
             }
@@ -1296,6 +1400,11 @@ namespace sogen
                 const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
                 UNICODE_STRING<EmulatorTraits<Emu64>> info = {.Length = length, .MaximumLength = max_length, .Buffer = buffer_start};
 
+                if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 c.emu.write_memory(process_information, info);
                 try
                 {
@@ -1327,9 +1436,6 @@ namespace sogen
             case ProcessKeepAliveCount:
                 return write_exact_information(c, std::array<ULONG, 2>{}, process_information, process_information_length,
                                                emulator_object<uint32_t>{c.emu, 0});
-
-            case ProcessProtectionInformation:
-                return write_exact_information(c, uint8_t{0}, process_information, process_information_length, return_length);
 
             case ProcessInPrivate:
                 return write_exact_information(c, BOOLEAN{FALSE}, process_information, process_information_length,
@@ -1406,6 +1512,26 @@ namespace sogen
 
             if (!c.proc.is_current_process_handle(process_handle))
             {
+                // kernelbase enables UAC virtualization on a legacy image's child. NtSetInformationToken already
+                // accepts this flag; Sogen does not model UAC redirection.
+                if (info_class == ProcessTokenVirtualizationEnabled)
+                {
+                    if (!c.proc.processes.get(process_handle))
+                    {
+                        return STATUS_INVALID_HANDLE;
+                    }
+                    if (process_information_length != sizeof(ULONG))
+                    {
+                        return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                    ULONG enabled{};
+                    if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    return STATUS_SUCCESS;
+                }
+
                 return STATUS_NOT_SUPPORTED;
             }
 
@@ -1430,6 +1556,23 @@ namespace sogen
                 return process_information_length == sizeof(ULONG) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
             }
 
+            if (info_class == ProcessEnableAlignmentFaultFixup)
+            {
+                BOOLEAN enabled{};
+                if (process_information_length != sizeof(enabled))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                c.proc.hard_error_mode = enabled != FALSE ? c.proc.hard_error_mode | hard_error_mode_alignment_fault_fixup
+                                                          : c.proc.hard_error_mode & ~hard_error_mode_alignment_fault_fixup;
+                c.proc.alignment_fault_fixup = enabled != FALSE || c.proc.is_wow64_process;
+                return STATUS_SUCCESS;
+            }
+
             if (info_class == ProcessDefaultHardErrorMode)
             {
                 if (process_information_length < sizeof(ULONG))
@@ -1439,7 +1582,11 @@ namespace sogen
 
                 ULONG mode{};
                 c.emu.read_memory(process_information, &mode, sizeof(mode));
-                c.proc.hard_error_mode = mode;
+                if (c.proc.hard_error_mode != mode)
+                {
+                    c.proc.hard_error_mode = mode;
+                    c.proc.alignment_fault_fixup = c.proc.is_wow64_process || (mode & hard_error_mode_alignment_fault_fixup) != 0;
+                }
                 return STATUS_SUCCESS;
             }
 
@@ -1603,17 +1750,29 @@ namespace sogen
 
             if (info_class == ProcessInstrumentationCallback)
             {
-                if (process_information_length != sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                // x64 Windows also takes the bare callback pointer, the form it accepted before the structure existed.
+                uint64_t callback{};
+                if (process_information_length == sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                {
+                    callback = c.emu.read_memory<PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION>(process_information).Callback;
+                }
+                else if (process_information_length == sizeof(callback))
+                {
+                    callback = c.emu.read_memory<uint64_t>(process_information);
+                }
+                else
                 {
                     return STATUS_BUFFER_OVERFLOW;
                 }
 
-                PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION info;
+                if (cpu_context::canonical_address(callback) != callback)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
 
-                c.emu.read_memory(process_information, &info, sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION));
                 c.win_emu.callbacks.on_suspicious_activity("Setting ProcessInstrumentationCallback");
 
-                c.proc.instrumentation_callback = info.Callback;
+                c.proc.instrumentation_callback = callback;
 
                 return STATUS_SUCCESS;
             }
@@ -1740,7 +1899,7 @@ namespace sogen
                 {
                     if (&thread != c.vcpu.active_thread)
                     {
-                        c.proc.terminate_thread(thread, exit_status);
+                        c.proc.terminate_thread(c.win_emu, thread, exit_status);
                         registry_notification::end_thread_requests(c, thread.id);
                     }
                 }

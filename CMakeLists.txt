@@ -6,9 +6,11 @@ option(SOGEN_ENABLE_AVX2 "Enable AVX2 support" ON)
 option(SOGEN_ENABLE_SANITIZER "Enable sanitizer" OFF)
 option(SOGEN_ENABLE_FUZZING "Build the host-side handler fuzzers (libFuzzer); instruments all code with coverage. Pair with SOGEN_ENABLE_SANITIZER=On. Requires clang." OFF)
 option(SOGEN_ENABLE_CLANG_TIDY "Enable clang-tidy checks" OFF)
+option(SOGEN_BUILD_GUEST_SAMPLES_ONLY "Configure only the Windows guest test samples" OFF)
 option(SOGEN_ENABLE_LTO "Enable interprocedural optimization (LTO/IPO)" OFF)
 option(SOGEN_DISABLE_FEX "Disable the optional FEX backend" OFF)
 option(SOGEN_ENABLE_RUST_CODE "Enable code parts written in rust" ON)
+option(SOGEN_ENABLE_UMI_BACKEND "Build the umi backend where it can run (x86-64 Windows, MSVC, Rust)" ON)
 option(SOGEN_ENABLE_SYMBOLS "Enable PDB and MAP symbol support" ON)
 option(SOGEN_ENABLE_REFLECTION "Enable reflection using the reflect library" ON)
 option(SOGEN_ENABLE_SCCACHE "Cache compilations with sccache when it is installed" ON)
@@ -141,6 +143,15 @@ include(cmake/compiler-env.cmake)
 sogen_enable_sccache()
 sogen_set_new_artifact_directory()
 
+if(SOGEN_BUILD_GUEST_SAMPLES_ONLY)
+  if(NOT WIN32)
+    message(FATAL_ERROR "Windows guest samples need a Windows toolchain")
+  endif()
+  sogen_add_subdirectory_and_get_targets("src/samples" SAMPLE_TARGETS)
+  sogen_targets_set_warnings_as_errors(${SAMPLE_TARGETS})
+  return()
+endif()
+
 ##########################################
 
 # The Steam bridge generator (in src/) runs under the interpreter find_package(Python3) resolves, and it
@@ -163,11 +174,11 @@ sogen_add_subdirectory_and_get_targets("src" OWN_TARGETS)
 sogen_targets_set_folder("dependencies" ${EXTERNAL_TARGETS})
 
 sogen_targets_exclude_from_all(${EXTERNAL_TARGETS})
-sogen_targets_disable_warnings(${EXTERNAL_TARGETS})
+# Mbed TLS sets warning flags in its own CMAKE_C_FLAGS.
+sogen_targets_disable_warnings(${EXTERNAL_TARGETS} EXCEPT
+  sogen_mbedcrypto sogen_mbedx509 sogen_mbedtls sogen_everest sogen_p256m)
 
 sogen_targets_expose_includes(${OWN_TARGETS})
-sogen_targets_set_warnings_as_errors(${OWN_TARGETS})
-sogen_targets_enable_clang_tidy(${OWN_TARGETS})
 
 if(SOGEN_ENABLE_PYTHON_BINDINGS)
   foreach(_nanobind_target
@@ -178,16 +189,11 @@ if(SOGEN_ENABLE_PYTHON_BINDINGS)
     nanobind-abi3-ft
   )
     if(TARGET ${_nanobind_target})
-      set_target_properties(${_nanobind_target} PROPERTIES
-        C_CLANG_TIDY ""
-        CXX_CLANG_TIDY ""
-      )
-
-      if(MSVC)
-        target_compile_options(${_nanobind_target} PRIVATE /W0)
-      else()
-        target_compile_options(${_nanobind_target} PRIVATE -w)
-      endif()
+      sogen_target_disable_warnings(${_nanobind_target})
+      sogen_target_skip_clang_tidy(${_nanobind_target})
     endif()
   endforeach()
 endif()
+
+sogen_targets_set_warnings_as_errors(${OWN_TARGETS})
+sogen_targets_enable_clang_tidy(${OWN_TARGETS})

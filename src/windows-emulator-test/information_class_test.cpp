@@ -196,6 +196,115 @@ namespace sogen::test
         this->emu->mod_manager.executable = nullptr;
     }
 
+    TEST(ProcessSessionInformationTest, DesktopProcessSharesTheInteractiveLogonSession)
+    {
+        auto emu = create_sample_emulator();
+        emu.setup_process_if_necessary();
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        constexpr uint32_t size = 0x10000;
+        const auto buffer = emu.memory.allocate_memory(size, memory_permission::read_write);
+        const emulator_object<uint32_t> length{emu.memory, buffer + size - sizeof(uint32_t)};
+        const emulator_object<ULONG> token_length{emu.memory, length.value()};
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationToken(c, CURRENT_PROCESS_TOKEN, TokenSessionId, buffer, sizeof(ULONG), token_length));
+        const auto session = emu.memory.read_memory<ULONG>(buffer);
+        ASSERT_NE(0u, session);
+        EXPECT_EQ(session, emu.process.peb64.read().SessionId);
+        if (emu.process.peb32)
+        {
+            EXPECT_EQ(session, emu.process.peb32->read().SessionId);
+        }
+
+        emu.process.peb64.access([](PEB64& peb) { peb.SessionId = 0; });
+        emu.memory.write_memory(buffer, ULONG{0});
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationProcess(c, CURRENT_PROCESS, ProcessSessionInformation, buffer, sizeof(ULONG), length));
+        EXPECT_EQ(session, emu.memory.read_memory<ULONG>(buffer));
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQuerySystemInformation(c, SystemProcessInformation, buffer, size - sizeof(uint32_t), length));
+
+        // The list starts with the system's own processes.
+        using process_information = SYSTEM_PROCESS_INFORMATION<EmulatorTraits<Emu64>>;
+        const auto process_id = emu.process.process_id;
+        auto entry_address = buffer;
+        auto entry = emu.memory.read_memory<process_information>(entry_address);
+        while (static_cast<uint64_t>(entry.UniqueProcessId) != process_id && entry.NextEntryOffset != 0)
+        {
+            entry_address += entry.NextEntryOffset;
+            entry = emu.memory.read_memory<process_information>(entry_address);
+        }
+        ASSERT_EQ(process_id, static_cast<uint64_t>(entry.UniqueProcessId));
+        EXPECT_EQ(session, entry.SessionId);
+    }
+
+    TEST_F(InformationClassTest, TheQueryingProcessIsStillActive)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessBasicInformation,
+                                                      {.address = this->data().address, .length = sizeof(PROCESS_BASIC_INFORMATION64)}));
+        const emulator_object<PROCESS_BASIC_INFORMATION64> information{this->emu->memory, this->data().address};
+        EXPECT_EQ(STATUS_PENDING, information.read().ExitStatus);
+    }
+
+    TEST_F(InformationClassTest, ProcessProtectionWritesOnlyOneByteAndAcceptsLargerBuffers)
+    {
+        const auto address = this->data().address;
+        this->emu->memory.write_memory(address, untouched64);
+        EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {address, 0}));
+        EXPECT_EQ(untouched, this->returned_length());
+        EXPECT_EQ(untouched64, this->emu->memory.read_memory<uint64_t>(address));
+        for (const auto length : {1u, 2u, 4u, 8u})
+        {
+            this->emu->memory.write_memory(address, untouched64);
+            ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {address, length}));
+            EXPECT_EQ(1u, this->returned_length());
+            EXPECT_EQ(untouched64 & ~0xFFull, this->emu->memory.read_memory<uint64_t>(address));
+        }
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {0, 1}));
+        EXPECT_EQ(untouched, this->returned_length());
+    }
+
+    TEST_F(InformationClassTest, QueryProcessReportsABadCallerBufferAsAnAccessViolation)
+    {
+        mapped_module module{};
+        module.module_path = windows_path{"C:\\app.exe"};
+        this->emu->mod_manager.executable = &module;
+
+        struct process_class
+        {
+            uint32_t info_class;
+            uint32_t size;
+        };
+
+        for (const auto [info_class, size] :
+             {process_class{ProcessBasicInformation, 48}, process_class{ProcessQuotaLimits, 48}, process_class{ProcessVmCounters, 96},
+              process_class{ProcessGroupInformation, 2}, process_class{ProcessDeviceMap, 36}, process_class{ProcessImageFileName, 0x100},
+              process_class{ProcessImageFileNameWin32, 0x100}, process_class{ProcessDebugFlags, 4},
+              process_class{ProcessMitigationPolicy, 8}})
+        {
+            EXPECT_EQ(STATUS_ACCESS_VIOLATION, this->query_process(CURRENT_PROCESS, info_class, {.address = bad_pointer, .length = size}))
+                << info_class;
+        }
+
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION,
+                  syscalls::handle_NtQueryInformationProcess(this->context(), CURRENT_PROCESS, ProcessDebugFlags, this->data().address, 4,
+                                                             {this->emu->memory, bad_pointer}));
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
+    TEST_F(InformationClassTest, ProcessImageFileNameWin32DoesNotDependOnThePeb)
+    {
+        mapped_module module{};
+        module.module_path = windows_path{"C:\\app.exe"};
+        this->emu->mod_manager.executable = &module;
+
+        ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessImageFileNameWin32, this->data()));
+        const auto name = emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>>{this->emu->memory, this->data().address}.read();
+        EXPECT_EQ(module.module_path.u16string(), read_unicode_string(this->emu->memory, name));
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);
@@ -273,6 +382,35 @@ namespace sogen::test
         EXPECT_EQ(fields.read(0), fields.read(1));
     }
 
+    TEST_F(InformationClassTest, ProcessDebugObjectHandleOfAnUndebuggedProcessIsNull)
+    {
+        mapped_module module{};
+        this->emu->mod_manager.executable = &module;
+        const emulator_object<handle> debug_object{this->emu->memory, this->data().address};
+
+        for (const uint32_t length : {0u, 4u, 16u})
+        {
+            debug_object.write(garbage_handle);
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH,
+                      this->query_process(CURRENT_PROCESS, ProcessDebugObjectHandle, {.address = this->data().address, .length = length}))
+                << length;
+            EXPECT_EQ(garbage_handle, debug_object.read()) << length;
+        }
+
+        EXPECT_EQ(STATUS_PORT_NOT_SET,
+                  this->query_process(CURRENT_PROCESS, ProcessDebugObjectHandle, {.address = this->data().address, .length = 8}));
+        EXPECT_EQ(NULL_HANDLE, debug_object.read());
+        EXPECT_EQ(8u, this->returned_length());
+
+        debug_object.write(garbage_handle);
+        EXPECT_EQ(STATUS_PORT_NOT_SET,
+                  syscalls::handle_NtQueryInformationProcess(this->context(), CURRENT_PROCESS, ProcessDebugObjectHandle,
+                                                             this->data().address, 8, {this->emu->memory}));
+        EXPECT_EQ(NULL_HANDLE, debug_object.read());
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     // The output's probe takes a guard page's guard and fails the query with STATUS_GUARD_PAGE_VIOLATION; the next query
     // finds an ordinary page (19041 on the host).
     TEST_F(InformationClassTest, QueryProcessOutputOnAGuardPageFailsWithItsGuard)
@@ -308,6 +446,47 @@ namespace sogen::test
                       syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, info_class, this->data().address, 8))
                 << info_class;
         }
+    }
+
+    TEST_F(InformationClassTest, InstrumentationCallbackAcceptsTheStructureAndTheBarePointer)
+    {
+        constexpr uint64_t structure_callback = 0x7FF612340000;
+        constexpr uint64_t pointer_callback = 0x7FF656780000;
+        const auto information = this->data().address;
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = structure_callback;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(structure)));
+        EXPECT_EQ(structure_callback, this->emu->process.instrumentation_callback);
+
+        this->emu->memory.write_memory(information, &pointer_callback, sizeof(pointer_callback));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(pointer_callback)));
+        EXPECT_EQ(pointer_callback, this->emu->process.instrumentation_callback);
+    }
+
+    TEST_F(InformationClassTest, InstrumentationCallbackRejectsANonCanonicalAddressAndKeepsTheInstalledOne)
+    {
+        constexpr uint64_t installed_callback = 0x7FF612340000;
+        constexpr uint64_t non_canonical = 0x0000800000000000;
+        const auto information = this->data().address;
+        this->emu->process.instrumentation_callback = installed_callback;
+
+        this->emu->memory.write_memory(information, &non_canonical, sizeof(non_canonical));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(non_canonical)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = non_canonical;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(structure)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
     }
 
     TEST_F(InformationClassTest, QuerySystemRejectsClassesPastTheLastOneWindowsAnswers)

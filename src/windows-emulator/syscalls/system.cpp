@@ -3,6 +3,7 @@
 #include "../syscall_utils.hpp"
 #include "../system_processes.hpp"
 #include "../smbios.hpp"
+#include "../token.hpp"
 
 #include <unordered_set>
 

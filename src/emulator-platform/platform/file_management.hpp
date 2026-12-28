@@ -74,6 +74,7 @@
 #define FILE_NON_DIRECTORY_FILE        0x00000040
 #define FILE_CREATE_TREE_CONNECTION    0x00000080
 #define FILE_DELETE_ON_CLOSE           0x00001000
+#define FILE_OPEN_BY_FILE_ID           0x00002000
 
 #define FILE_USE_FILE_POINTER_POSITION 0xfffffffe
 #define FILE_WRITE_TO_END_OF_FILE      0xffffffff
@@ -173,6 +174,20 @@ namespace sogen
     } FSINFOCLASS, *PFSINFOCLASS;
 
     using FS_INFORMATION_CLASS = enum _FSINFOCLASS;
+
+    typedef enum _STORAGE_RESERVE_ID
+    {
+        StorageReserveIdNone = 0,
+        StorageReserveIdHard,
+        StorageReserveIdSoft,
+        StorageReserveIdUpdateScratch,
+        StorageReserveIdMax
+    } STORAGE_RESERVE_ID, *PSTORAGE_RESERVE_ID;
+
+    typedef struct _FILE_STORAGE_RESERVE_ID_INFORMATION
+    {
+        STORAGE_RESERVE_ID StorageReserveId;
+    } FILE_STORAGE_RESERVE_ID_INFORMATION, *PFILE_STORAGE_RESERVE_ID_INFORMATION;
 
     typedef enum _FILE_INFORMATION_CLASS
     {

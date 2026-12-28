@@ -2,6 +2,17 @@
 #include "hive_parser.hpp"
 #include <utils/string.hpp>
 
+#if defined(OS_EMSCRIPTEN)
+// Emscripten keeps a lazy std::ifstream read path to avoid eager Wasm heap copies and munmap fd-lifetime issues.
+#elif !defined(OS_WINDOWS)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+
 // Based on this implementation: https://github.com/reahly/windows-hive-parser
 
 namespace sogen
@@ -76,10 +87,7 @@ namespace sogen
 
         void read_file_data(hive_file& file, const uint64_t offset, void* buffer, const size_t size)
         {
-            if (!file.read(offset, buffer, size))
-            {
-                throw std::runtime_error("Failed to read file data");
-            }
+            file.read(offset, buffer, size);
         }
 
         std::vector<std::byte> read_file_data(hive_file& file, const uint64_t offset, const size_t size)
@@ -202,29 +210,96 @@ namespace sogen
         }
     }
 
-    hive_file::hive_file(const std::filesystem::path& path)
-        : file_(path, std::ios::binary)
+    hive_backing::hive_backing(const std::filesystem::path& file_path)
+#ifdef OS_EMSCRIPTEN
+        : file_(file_path, std::ios::binary)
+#endif
     {
-        std::error_code error{};
-        this->size_ = std::filesystem::file_size(path, error);
-        if (error)
+#if defined(OS_EMSCRIPTEN)
+        (void)file_path;
+#elif !defined(OS_WINDOWS)
+        const auto fd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
         {
-            this->size_ = 0;
+            throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to open");
         }
+
+        struct stat st{};
+
+        const auto stat_ok = ::fstat(fd, &st) == 0;
+        if (!stat_ok || st.st_size <= 0)
+        {
+            ::close(fd);
+            return;
+        }
+
+        const auto file_size = static_cast<size_t>(st.st_size);
+        void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED)
+        {
+            throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to mmap");
+        }
+
+        this->mapped_ = mapped;
+        this->mapped_size_ = file_size;
+        this->view_ = {static_cast<const std::byte*>(mapped), file_size};
+#else
+        const HANDLE file = ::CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to open");
+        }
+
+        LARGE_INTEGER size{};
+        const BOOL got_size = ::GetFileSizeEx(file, &size);
+        if (!got_size || size.QuadPart <= 0)
+        {
+            ::CloseHandle(file);
+            if (!got_size)
+            {
+                throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to query size");
+            }
+            return;
+        }
+
+        const HANDLE mapping = ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        ::CloseHandle(file);
+        if (mapping == nullptr)
+        {
+            throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to create file mapping");
+        }
+
+        void* mapped = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        ::CloseHandle(mapping);
+        if (mapped == nullptr)
+        {
+            throw std::runtime_error("Bad hive file '" + file_path.string() + "': Failed to map view");
+        }
+
+        const auto file_size = static_cast<size_t>(size.QuadPart);
+        this->mapped_ = mapped;
+        this->mapped_size_ = file_size;
+        this->view_ = {static_cast<const std::byte*>(mapped), file_size};
+#endif
     }
 
-    hive_file::hive_file(const uint64_t size, ranges contents, const std::filesystem::path& path)
-        : size_(size),
-          recorded_(true),
-          contents_(std::move(contents))
+    hive_backing::~hive_backing()
     {
-        if (!path.empty())
+#ifndef OS_EMSCRIPTEN
+        if (this->mapped_ != nullptr && this->mapped_size_ > 0)
         {
-            this->file_.open(path, std::ios::binary);
+#ifndef OS_WINDOWS
+            ::munmap(this->mapped_, this->mapped_size_);
+#else
+            ::UnmapViewOfFile(this->mapped_);
+#endif
         }
+#endif
     }
 
-    bool hive_file::read(const uint64_t offset, void* buffer, const size_t size)
+    void hive_backing::read_at(const uint64_t offset, void* buffer, const size_t size) const
     {
         // The parser maps fixed-size structs (key/value/subkey-list blocks) onto variable-size hive
         // cells, so a full-size read of a cell near the end of the hive legitimately runs past EOF --
@@ -234,32 +309,104 @@ namespace sogen
         // zeroed block that parses as empty rather than crashing.
         std::memset(buffer, 0, size);
 
-        if (!this->recorded_ && !this->file_.is_open())
+#ifdef OS_EMSCRIPTEN
+        if (this->file_.bad())
         {
-            return false;
+            throw std::runtime_error("Failed to read file data");
         }
 
+        this->file_.clear();
+
+        this->file_.seekg(0, std::ios::end);
+        if (!this->file_.good())
+        {
+            throw std::runtime_error("Failed to read file data");
+        }
+
+        const auto file_size = static_cast<uint64_t>(this->file_.tellg());
+        if (offset >= file_size)
+        {
+            return;
+        }
+
+        const auto available = static_cast<size_t>(file_size - offset);
+        const auto to_read = size < available ? size : available;
+
+        this->file_.seekg(static_cast<std::streamoff>(offset));
+        if (!this->file_.good())
+        {
+            throw std::runtime_error("Failed to read file data");
+        }
+
+        this->file_.read(static_cast<char*>(buffer), static_cast<std::streamsize>(to_read));
+        if (this->file_.bad())
+        {
+            throw std::runtime_error("Failed to read file data");
+        }
+#else
+        if (offset >= this->view_.size())
+        {
+            return;
+        }
+
+        const auto available = this->view_.size() - static_cast<size_t>(offset);
+        const auto to_read = size < available ? size : available;
+        if (to_read > 0)
+        {
+            std::memcpy(buffer, this->view_.data() + static_cast<size_t>(offset), to_read);
+        }
+#endif
+    }
+
+    uint64_t hive_backing::size() const
+    {
+#ifdef OS_EMSCRIPTEN
+        this->file_.clear();
+        this->file_.seekg(0, std::ios::end);
+        return this->file_.good() ? static_cast<uint64_t>(this->file_.tellg()) : 0;
+#else
+        return this->view_.size();
+#endif
+    }
+
+    hive_file::hive_file(const std::filesystem::path& path)
+        : file_(std::make_unique<hive_backing>(path)),
+          size_(this->file_->size())
+    {
+    }
+
+    hive_file::hive_file(const uint64_t size, ranges contents, const std::filesystem::path& path)
+        : size_(size),
+          contents_(std::move(contents))
+    {
+        std::error_code error{};
+        if (!path.empty() && std::filesystem::exists(path, error))
+        {
+            this->file_ = std::make_unique<hive_backing>(path);
+        }
+    }
+
+    void hive_file::read(const uint64_t offset, void* buffer, const size_t size)
+    {
+        // As hive_backing::read_at: cells near the end of a compacted hive read zeros past it.
+        std::memset(buffer, 0, size);
         if (offset >= this->size_)
         {
-            return true; // wholly past EOF: leave the buffer zero-filled
+            return;
         }
 
         const auto length = static_cast<size_t>(std::min<uint64_t>(size, this->size_ - offset));
-        const std::span target(static_cast<std::byte*>(buffer), length);
         auto range = this->contents_.upper_bound(offset);
         const auto in_contents =
             range != this->contents_.begin() && std::prev(range)->first + std::prev(range)->second.size() >= offset + length;
         if (in_contents)
         {
             --range;
-            std::memcpy(target.data(), range->second.data() + (offset - range->first), length);
+            std::memcpy(buffer, range->second.data() + (offset - range->first), length);
         }
-        else if (this->file_.is_open())
+        else if (this->file_)
         {
-            if (!this->read_from_file(offset, target))
-            {
-                return false;
-            }
+            this->file_->read_at(offset, buffer, length);
         }
         else
         {
@@ -268,26 +415,6 @@ namespace sogen
         }
 
         add_range(this->read_, offset, offset + length);
-        return true;
-    }
-
-    bool hive_file::read_from_file(const uint64_t offset, const std::span<std::byte> buffer)
-    {
-        auto& file = this->file_;
-        if (file.bad())
-        {
-            return false;
-        }
-
-        file.clear();
-        file.seekg(static_cast<std::streamoff>(offset));
-        if (!file.good())
-        {
-            return false;
-        }
-
-        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-        return !file.bad();
     }
 
     hive_file::ranges hive_file::known_ranges()
@@ -303,12 +430,9 @@ namespace sogen
         for (const auto& [start, end] : known)
         {
             std::vector<std::byte> bytes(static_cast<size_t>(end - start));
-            if (this->file_.is_open())
+            if (this->file_)
             {
-                if (!this->read_from_file(start, bytes))
-                {
-                    throw std::runtime_error("Failed to read hive data");
-                }
+                this->file_->read_at(start, bytes.data(), bytes.size());
             }
             else
             {

@@ -11,6 +11,7 @@
 #include "../window_hooks.hpp"
 #include "../window_show_orchestrator.hpp"
 #include "windows-emulator/user_callback_dispatch.hpp"
+#include <platform/win_pe_resources.hpp>
 #include <limits>
 #include <unordered_set>
 
@@ -52,12 +53,16 @@ namespace sogen
         constexpr DWORD k_error_global_only_hook = 1429;
         constexpr DWORD k_error_access_denied = 5;
         constexpr DWORD k_error_hook_not_installed = 1431;
+        constexpr DWORD k_error_invalid_show_window_command = 1449;
         constexpr DWORD k_error_not_enough_memory = 8;
         constexpr uint64_t k_hook_index_mask = 0xFFFF;
         constexpr uint64_t k_hook_uniqueness_mask = 0x7FFF;
         constexpr uint32_t k_hook_uniqueness_last = 0x7FFE;
         constexpr size_t k_max_hook_text_length = 0x8000;
         constexpr int k_hcbt_createwnd = 3;
+        constexpr int gclp_hicon = -14;
+        constexpr int gclp_hcursor = -12;
+        constexpr int gclp_hiconsm = -34;
 
         constexpr size_t k_client_pfn_button_wndproc_index = 7;
         constexpr size_t k_client_pfn_dialog_wndproc_index = 10;
@@ -229,8 +234,7 @@ namespace sogen
             return name;
         }
 
-        // user32 answers GetClassLongPtr from the class object, never through a syscall, so it has to carry the
-        // registered values.
+        // user32 reads most GetClassLongPtr values directly from the guest class object.
         void publish_class_to_guest(memory_manager& memory, const process_context::class_entry& entry)
         {
             emulator_object<USER_CLASS>{memory, entry.guest_obj_addr}.access([&](USER_CLASS& cls) {
@@ -374,7 +378,7 @@ namespace sogen
                 return nullptr;
             }
 
-            const auto cls_ptr = process_context::allocate_user_class(c.win_emu.memory, normalized_name);
+            const auto cls_ptr = c.proc.allocate_user_class(c.win_emu.memory, normalized_name);
 
             EMU_WNDCLASSEX wnd_class{};
             wnd_class.cbSize = sizeof(wnd_class);
@@ -436,11 +440,27 @@ namespace sogen
             });
         }
 
+        bool holds_foreground_with_visible_window(const syscall_context& c)
+        {
+            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
+            return foreground != nullptr && foreground->thread_id == c.thread().id && has_visible_window(c, c.thread().id);
+        }
+
+        // win32kfull's xxxEndDeferWindowPosEx.
+        void allow_foreground_activation_if_all_hidden(const syscall_context& c, const bool held_foreground_with_visible_window)
+        {
+            if (held_foreground_with_visible_window && !has_visible_window(c, c.thread().id))
+            {
+                c.thread().foreground_activation_allowed_by_hide = true;
+            }
+        }
+
         // win32kfull's xxxActivateWindow.
         void activate_window_of_calling_thread(const syscall_context& c, const window& win)
         {
             auto& thread = c.thread();
             const bool thread_right = std::exchange(thread.foreground_activation_allowed, false);
+            const bool hide_right = std::exchange(thread.foreground_activation_allowed_by_hide, false);
             const bool process_right = std::exchange(c.proc.foreground_activation_allowed, false);
             const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
 
@@ -448,7 +468,7 @@ namespace sogen
             {
                 c.win_emu.set_foreground_window(win.handle);
             }
-            else if ((thread_right || process_right) && (win.ex_style & WS_EX_NOACTIVATE) == 0)
+            else if ((thread_right || hide_right || process_right) && (win.ex_style & WS_EX_NOACTIVATE) == 0)
             {
                 thread.foreground_activation_allowed = !has_visible_window(c, thread.id);
                 c.win_emu.set_foreground_window(win.handle);
@@ -481,6 +501,44 @@ namespace sogen
             {
                 activate_window_of_calling_thread(c, win);
             }
+        }
+
+        constexpr uint8_t k_shell_no_show_action = 0xFF;
+        constexpr uint8_t k_first_arrangement_command = 17;
+        constexpr uint8_t k_first_arrangement_command_26100 = 15;
+        constexpr uint8_t k_arrangement_command_count = 4;
+
+        struct arrangement_command
+        {
+            LONG min_max_command{};
+            bool keeps_z_order{};
+        };
+
+        // win32kfull's xxxShowWindowEx and xxxMinMaximizeEx: the shell's window arrangement commands maximize and restore a
+        // window without activating it, the second pair without changing its z-order either.
+        std::optional<arrangement_command> get_arrangement_command(const syscall_context& c, const uint8_t command)
+        {
+            const auto first = c.win_emu.version.is_build_after_or_equal(WINDOWS_VERSION::WINDOWS_11_24H2)
+                                   ? k_first_arrangement_command_26100
+                                   : k_first_arrangement_command;
+            if (command < first || command - first >= k_arrangement_command_count)
+            {
+                return std::nullopt;
+            }
+
+            const auto index = command - first;
+            return arrangement_command{.min_max_command = index % 2 == 0 ? SW_SHOWMAXIMIZED : SW_RESTORE, .keeps_z_order = index >= 2};
+        }
+
+        // win32kfull's xxxShowWindowEx: SW_FORCEMINIMIZE minimizes only a visible window.
+        bool command_shows_hidden_window(const syscall_context& c, const uint8_t command)
+        {
+            return (command >= SW_SHOWNORMAL && command <= SW_SHOWDEFAULT) || get_arrangement_command(c, command).has_value();
+        }
+
+        bool is_known_show_command(const syscall_context& c, const uint8_t command)
+        {
+            return command <= SW_FORCEMINIMIZE || command == k_shell_no_show_action || get_arrangement_command(c, command).has_value();
         }
 
         // xxxShowWindowEx: SW_SHOWDEFAULT is SW_SHOWNORMAL for a process started without a show command in its STARTUPINFO.
@@ -561,6 +619,13 @@ namespace sogen
             {
                 c.thread().foreground_activation_allowed = false;
             }
+        }
+
+        void show_hidden_window(const syscall_context& c, window& win, const LONG cmd_show)
+        {
+            update_min_max_style(win, cmd_show);
+            win.style |= WS_VISIBLE;
+            clear_foreground_activation_if_visible_foreground(c, win);
         }
 
         void set_user_handle_owner(const syscall_context& c, const handle h, const uint64_t owner)
@@ -827,6 +892,197 @@ namespace sogen
             return static_cast<uint64_t>(static_cast<uint16_t>(low)) | (static_cast<uint64_t>(static_cast<uint16_t>(high)) << 16);
         }
 
+        bool is_child_window(const window& win)
+        {
+            return (win.style & WS_CHILD) != 0 && (win.style & WS_POPUP) == 0;
+        }
+
+        hwnd non_child_ancestor(const syscall_context& c, const hwnd handle)
+        {
+            const auto* current = c.proc.windows.get(handle);
+            for (size_t depth = 0; current && depth < c.proc.windows.size(); ++depth)
+            {
+                if (!is_child_window(*current))
+                {
+                    return current->handle;
+                }
+                current = c.proc.windows.get(current->parent_handle);
+            }
+            return 0;
+        }
+
+        bool holds_foreground(const syscall_context& c)
+        {
+            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
+            return foreground != nullptr && foreground->thread_id == c.thread().id;
+        }
+
+        uint64_t with_minimized_state(const int activation_state, const window& win)
+        {
+            // Windows passes WS_MINIMIZE as the style's top byte holds it, so a minimized window's high word is 0x20, not 1.
+            constexpr int style_top_byte_shift = 24;
+            return pack_message_lparam(activation_state, static_cast<int>((win.style & WS_MINIMIZE) >> style_top_byte_shift));
+        }
+
+        std::optional<window_show_step> focus_message(const syscall_context& c, const uint32_t message, const hwnd previous,
+                                                      const hwnd next)
+        {
+            const auto& thread = c.thread();
+            const auto target = message == WM_KILLFOCUS ? previous : next;
+            const auto* win = c.proc.windows.get(target);
+            if (!win || win->thread_id != thread.id || thread.focus_window != next)
+            {
+                return std::nullopt;
+            }
+
+            return window_show_step{
+                .handle = target,
+                .message = {.message = message, .wParam = message == WM_KILLFOCUS ? next : previous, .lParam = 0},
+            };
+        }
+
+        void start_window_activation(const syscall_context& c, window_activation_data& activation, const window& win,
+                                     const uint64_t reorder_window_pos)
+        {
+            activation = {};
+            const auto& thread = c.thread();
+            if (is_child_window(win))
+            {
+                activation.window = win.handle;
+                activation.stage = window_activation_stage::notify_child;
+            }
+            else if (win.thread_id == thread.id && !win.message_only && thread.active_window != win.handle)
+            {
+                activation.window = win.handle;
+                activation.previous_active = thread.active_window;
+                activation.reorder_window_pos = reorder_window_pos;
+                activation.notifies_application = !is_application_active(c);
+                activation.stage = window_activation_stage::deactivate_frame;
+            }
+        }
+
+        std::optional<window_show_step> next_window_activation_step(const syscall_context& c, window_activation_data& activation,
+                                                                    const lresult last_result)
+        {
+            auto& thread = c.thread();
+            const auto step = [](const hwnd target, const uint32_t message, const uint64_t w_param, const uint64_t l_param) {
+                return window_show_step{.handle = target, .message = {.message = message, .wParam = w_param, .lParam = l_param}};
+            };
+
+            while (activation.stage != window_activation_stage::idle)
+            {
+                const auto* win = c.proc.windows.get(activation.window);
+                const auto* previous = c.proc.windows.get(activation.previous_active);
+                if (previous && previous->thread_id != thread.id)
+                {
+                    previous = nullptr;
+                }
+                if (!win)
+                {
+                    activation.stage = window_activation_stage::idle;
+                    break;
+                }
+
+                switch (activation.stage)
+                {
+                case window_activation_stage::notify_child:
+                    activation.stage = window_activation_stage::idle;
+                    return step(win->handle, WM_CHILDACTIVATE, 0, 0);
+
+                case window_activation_stage::deactivate_frame:
+                    if (previous)
+                    {
+                        activation.stage = window_activation_stage::deactivate;
+                        return step(previous->handle, WM_NCACTIVATE, with_minimized_state(FALSE, *previous), win->handle);
+                    }
+                    activation.stage = window_activation_stage::change_active_window;
+                    break;
+
+                case window_activation_stage::deactivate:
+                    if (last_result == FALSE)
+                    {
+                        activation.stage = window_activation_stage::idle;
+                        break;
+                    }
+                    activation.stage = window_activation_stage::change_active_window;
+                    if (previous)
+                    {
+                        return step(previous->handle, WM_ACTIVATE, with_minimized_state(WA_INACTIVE, *previous), win->handle);
+                    }
+                    break;
+
+                case window_activation_stage::change_active_window:
+                    if (thread.active_window != activation.previous_active)
+                    {
+                        activation.stage = window_activation_stage::idle;
+                        break;
+                    }
+                    activation.previous_focus = thread.focus_window;
+                    activate_window_of_calling_thread(c, *win);
+                    // xxxLocalActivateWindow moves the focus only after the activation messages.
+                    thread.set_focus_window(activation.previous_focus);
+                    activation.stage =
+                        activation.reorder_window_pos != 0 ? window_activation_stage::reorder : window_activation_stage::notify_application;
+                    break;
+
+                case window_activation_stage::reorder:
+                    activation.stage = window_activation_stage::notify_application;
+                    return step(win->handle, WM_WINDOWPOSCHANGING, 0, activation.reorder_window_pos);
+
+                case window_activation_stage::notify_application:
+                    activation.stage = window_activation_stage::activate_frame;
+                    if (activation.notifies_application)
+                    {
+                        return step(win->handle, WM_ACTIVATEAPP, TRUE, 0);
+                    }
+                    break;
+
+                case window_activation_stage::activate_frame:
+                    activation.stage = window_activation_stage::activate;
+                    return step(win->handle, WM_NCACTIVATE, with_minimized_state(holds_foreground(c) ? TRUE : FALSE, *win),
+                                activation.previous_active);
+
+                case window_activation_stage::activate:
+                    activation.stage = window_activation_stage::move_focus;
+                    return step(win->handle, WM_ACTIVATE, with_minimized_state(WA_ACTIVE, *win), activation.previous_active);
+
+                case window_activation_stage::move_focus: {
+                    activation.stage = window_activation_stage::idle;
+                    const auto* active = c.proc.windows.get(thread.active_window);
+                    if (non_child_ancestor(c, thread.focus_window) != thread.active_window)
+                    {
+                        activation.previous_focus = thread.focus_window;
+                        activation.next_focus = active && (active->style & WS_MINIMIZE) == 0 ? active->handle : 0;
+                        thread.set_focus_window(activation.next_focus);
+                        activation.stage = window_activation_stage::kill_focus;
+                    }
+                    break;
+                }
+
+                case window_activation_stage::kill_focus:
+                    activation.stage = window_activation_stage::set_focus;
+                    if (auto message = focus_message(c, WM_KILLFOCUS, activation.previous_focus, activation.next_focus))
+                    {
+                        return message;
+                    }
+                    break;
+
+                case window_activation_stage::set_focus:
+                    activation.stage = window_activation_stage::idle;
+                    if (auto message = focus_message(c, WM_SETFOCUS, activation.previous_focus, activation.next_focus))
+                    {
+                        return message;
+                    }
+                    break;
+
+                case window_activation_stage::idle:
+                    break;
+                }
+            }
+
+            return std::nullopt;
+        }
+
         void refresh_geometry_messages(const window& win, std::vector<qmsg>& message_queue)
         {
             for (auto& message : message_queue)
@@ -934,6 +1190,16 @@ namespace sogen
 
         void invalidate_window_tree(const syscall_context& c, window& win);
 
+        void hide_window(const syscall_context& c, window& win)
+        {
+            win.style &= ~WS_VISIBLE;
+            win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
+            if (win.host_surface_window)
+            {
+                c.win_emu.ui().set_window_visible(win.handle, false);
+            }
+        }
+
         void apply_set_window_position(const syscall_context& c, window& win, window_position_state& state, const EMU_WINDOWPOS& position)
         {
             const auto old_x = win.x;
@@ -948,12 +1214,7 @@ namespace sogen
 
             if ((position.flags & SWP_HIDEWINDOW) != 0)
             {
-                win.style &= ~WS_VISIBLE;
-                win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
-                if (win.host_surface_window)
-                {
-                    c.win_emu.ui().set_window_visible(win.handle, false);
-                }
+                hide_window(c, win);
             }
             else if (showing_hidden_window)
             {
@@ -980,6 +1241,14 @@ namespace sogen
                     {.message = WM_WINDOWPOSCHANGED, .wParam = 0, .lParam = state.changed_window_pos_alloc.address()});
             }
             state.position_applied = true;
+        }
+
+        void activate_requested_window(const syscall_context& c, const window& win, window_position_state& state)
+        {
+            if (std::exchange(state.activation_window, 0) == win.handle)
+            {
+                start_window_activation(c, state.activation, win, 0);
+            }
         }
 
         RECT union_update_rect(const RECT& a, const RECT& b)
@@ -1143,6 +1412,19 @@ namespace sogen
             return c.win_emu.memory.try_write_memory(result_info, &result, sizeof(result));
         }
 
+        uint64_t allocate_text_buffer(const syscall_context& c, const uint64_t count, const size_t character_size)
+        {
+            if (count == 0 || count > (std::numeric_limits<size_t>::max() - 0xFFF) / character_size)
+            {
+                return 0;
+            }
+            const auto size = static_cast<size_t>(page_align_up(count * character_size));
+            const auto start = c.proc.is_wow64_process ? DEFAULT_ALLOCATION_ADDRESS_32BIT : 0;
+            const auto highest_address = c.proc.is_wow64_process ? uint64_t{0xFFFFFFFF} : MAX_ALLOCATION_ADDRESS;
+            return c.win_emu.memory.allocate_memory(size, memory_permission::read_write, false, start,
+                                                    memory_region_kind::private_allocation, highest_address);
+        }
+
         uint64_t copy_text_to_buffer(const syscall_context& c, const std::u16string_view text, const uint64_t character_count,
                                      const uint64_t buffer, const bool ansi)
         {
@@ -1153,8 +1435,9 @@ namespace sogen
 
             if (ansi)
             {
-                const auto narrow = u16_to_cp1252(text);
-                const auto copy_count = std::min<uint64_t>(narrow.size(), character_count - 1);
+                const auto maximum_bytes = static_cast<size_t>(std::min<uint64_t>(character_count - 1, std::numeric_limits<size_t>::max()));
+                const auto narrow = c.proc.ansi_code_page.encode(text, maximum_bytes);
+                const auto copy_count = narrow.size();
                 if (copy_count != 0 && !c.win_emu.memory.try_write_memory(buffer, narrow.data(), static_cast<size_t>(copy_count)))
                 {
                     return 0;
@@ -1196,6 +1479,34 @@ namespace sogen
         {
             switch (msg)
             {
+            case WM_NCHITTEST:
+                return HTCLIENT;
+
+            case WM_SYSCOMMAND:
+                if ((w_param & 0xFFF0) == SC_MOVE && c.proc.is_surface_root(win) && win.host_surface_window && !c.proc.moving_window &&
+                    (win.style & (WS_DISABLED | WS_MINIMIZE)) == 0)
+                {
+                    const auto release = (w_param & 0xF) == HTCAPTION ? c.thread().take_caption_release(c.proc, win.handle) : std::nullopt;
+                    if (!release && (c.proc.key_state[VK_LBUTTON] & 0x80) == 0)
+                    {
+                        return 0;
+                    }
+                    c.win_emu.change_mouse_capture(win.handle);
+                    const auto position = l_param ? l_param : c.thread().current_message_position;
+                    const POINT anchor = position || release
+                                             ? POINT{.x = static_cast<int16_t>(position), .y = static_cast<int16_t>(position >> 16)}
+                                             : POINT{.x = c.proc.cursor_x, .y = c.proc.cursor_y};
+                    c.proc.moving_window = process_context::caption_move{
+                        .start = {.x = win.x, .y = win.y}, .anchor = anchor, .maximized = (win.style & WS_MAXIMIZE) != 0};
+                    c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE, .wParam = 0, .lParam = 0});
+                    if (release)
+                    {
+                        c.win_emu.update_caption_move(win, *release, false);
+                        c.win_emu.change_mouse_capture(0);
+                    }
+                }
+                return 0;
+
             case WM_SETTEXT:
                 if (l_param == 0)
                 {
@@ -1203,7 +1514,7 @@ namespace sogen
                 }
                 else if (ansi)
                 {
-                    update_window_title(c, win, cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param)));
+                    update_window_title(c, win, c.proc.ansi_code_page.decode(read_string<char>(c.win_emu.memory, l_param)));
                 }
                 else
                 {
@@ -1214,10 +1525,10 @@ namespace sogen
             case WM_GETTEXT:
                 return copy_def_window_text(c, win, w_param, l_param, ansi != FALSE);
 
-            case WM_GETTEXTLENGTH:
-                // CP-1252 is 1:1 with UTF-16 code units, so the ANSI byte count equals the code-unit
-                // count; no need to encode just to measure it.
-                return read_guest_window_text(c, win).size();
+            case WM_GETTEXTLENGTH: {
+                const auto text = read_guest_window_text(c, win);
+                return ansi ? c.proc.ansi_code_page.encoded_size(text) : text.size();
+            }
 
             case WM_ERASEBKGND:
                 return syscalls::erase_window_background(c, win, static_cast<hdc>(w_param));
@@ -1583,6 +1894,18 @@ namespace sogen
             dispatch_window_message(c, id, std::forward<T>(state), win, m.message, m.wParam, m.lParam);
         }
 
+        template <typename T>
+        void dispatch_window_step(const syscall_context& c, callback_id id, T&& state, const window_show_step& step)
+        {
+            const auto* target = c.proc.windows.get(step.handle);
+            if (!target)
+            {
+                throw std::runtime_error("Cannot dispatch a message to a window that no longer exists");
+            }
+
+            dispatch_window_message(c, id, std::forward<T>(state), *target, step.message.message, step.message.wParam, step.message.lParam);
+        }
+
         void complete_window_destroy_step(const syscall_context& c, window_destroy_data& state)
         {
             if (state.frames.empty())
@@ -1599,7 +1922,10 @@ namespace sogen
             if (auto* win = c.proc.windows.get(frame.handle))
             {
                 const auto position = resolve_window_position_callback(c, frame.pending_window_pos_address);
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_window_position_change(c, *win, position, frame.changed_window_pos_alloc, frame.message_queue, true);
+                hide_window(c, *win);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
             }
             frame.pending_window_pos_address = 0;
         }
@@ -1626,10 +1952,43 @@ namespace sogen
             return {};
         }
 
-        BOOL advance_window_show(const syscall_context& c, window_show_state& state)
+        std::optional<window_show_step> next_show_step(const syscall_context& c, window_show_data& data, const lresult last_result)
         {
-            window_show_orchestrator orchestrator{state.data, c};
-            const auto step = orchestrator.advance();
+            if (data.activation_queue_size == data.message_queue.size())
+            {
+                data.activation_queue_size.reset();
+                if (const auto* win = c.proc.windows.get(data.handle))
+                {
+                    start_window_activation(c, data.activation, *win, data.activation_window_pos_alloc.address());
+                }
+            }
+
+            if (auto step = next_window_activation_step(c, data.activation, last_result))
+            {
+                if (step->message.message == WM_WINDOWPOSCHANGING)
+                {
+                    data.pending_window_pos_address = step->message.lParam;
+                }
+                return step;
+            }
+
+            if (!data.activation_queue_size && data.show_command_after_activation)
+            {
+                if (auto* win = c.proc.windows.get(data.handle))
+                {
+                    show_hidden_window(c, *win, *data.show_command_after_activation);
+                    win->guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win->style; });
+                    invalidate_window_tree(c, *win);
+                }
+                data.show_command_after_activation.reset();
+            }
+
+            return window_show_orchestrator{data, c}.advance();
+        }
+
+        BOOL advance_window_show(const syscall_context& c, window_show_state& state, const lresult last_result)
+        {
+            const auto step = next_show_step(c, state.data, last_result);
             if (!step)
             {
                 return state.was_visible ? TRUE : FALSE;
@@ -1638,12 +1997,139 @@ namespace sogen
             auto* win = c.proc.windows.get(step->handle);
             if (!win)
             {
-                return advance_window_show(c, state);
+                return advance_window_show(c, state, last_result);
             }
 
             dispatch_window_message(c, callback_id::NtUserShowWindow, std::move(state), *win, step->message.message, step->message.wParam,
                                     step->message.lParam);
             return {};
+        }
+
+        bool show_window(const syscall_context& c, window& win, const LONG cmd_show, const bool activate_window, const bool keeps_z_order,
+                         window_show_data& data)
+        {
+            const window_show_orchestrator orchestrator{data, c};
+            const bool want_visible = cmd_show != SW_HIDE;
+            const bool was_visible = (win.style & WS_VISIBLE) != 0;
+            const bool is_child = (win.style & WS_CHILD) != 0 && (win.style & WS_POPUP) == 0;
+
+            if (want_visible == was_visible)
+            {
+                const bool counted = counts_as_visible_window(c, win);
+                const auto min_max = win.style & (WS_MINIMIZE | WS_MAXIMIZE);
+                const bool activates = activate_window && !win.message_only;
+                update_min_max_style(win, cmd_show);
+                win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
+                if (!counted)
+                {
+                    clear_foreground_activation_if_visible_foreground(c, win);
+                }
+                if ((win.style & (WS_MINIMIZE | WS_MAXIMIZE)) != min_max)
+                {
+                    const bool restored = (min_max & WS_MINIMIZE) != 0 && (win.style & WS_MINIMIZE) == 0 && !is_child;
+                    activate_after_min_max_change(c, win, restored, activates);
+                }
+                return false;
+            }
+
+            const bool activates_before_show =
+                want_visible && activate_window && !win.message_only && activates_before_visible(c, win, cmd_show);
+
+            uint32_t visibility_flags{};
+            if (want_visible)
+            {
+                visibility_flags = SWP_SHOWWINDOW;
+                if (!activate_window || activates_before_show)
+                {
+                    visibility_flags |= SWP_NOACTIVATE;
+                }
+                if (is_child || keeps_z_order || activates_before_show)
+                {
+                    visibility_flags |= SWP_NOZORDER;
+                }
+            }
+            else
+            {
+                visibility_flags = SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOACTIVATE;
+            }
+
+            if (win.host_surface_window)
+            {
+                if (want_visible && win.is_dialog())
+                {
+                    sync_child_control_titles_from_guest(c, win);
+                }
+                c.win_emu.ui().set_window_visible(win.handle, want_visible);
+            }
+
+            if (want_visible)
+            {
+                orchestrator.start_show(win, visibility_flags, activate_window, !is_child, activates_before_show);
+
+                if (is_child && win.parent_handle != 0)
+                {
+                    // A combo box moves its drop-down list under the desktop window, whose window procedure lives outside
+                    // the process, so the process can neither repaint nor erase it. Any other parent is repainted, and
+                    // erased right away only when its procedure runs on this thread.
+                    if (auto* parent_win = c.proc.windows.get(win.parent_handle); parent_win && parent_win->wnd_proc != 0)
+                    {
+                        invalidate_window(c, *parent_win, std::nullopt, true);
+                        if (parent_win->thread_id == c.thread().id)
+                        {
+                            orchestrator.set_parent_erase_window(parent_win->handle);
+                        }
+                    }
+                }
+
+                if (activates_before_show)
+                {
+                    data.show_command_after_activation = cmd_show;
+                }
+                else
+                {
+                    show_hidden_window(c, win, cmd_show);
+                }
+            }
+            else
+            {
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
+                orchestrator.start_hide(win, visibility_flags);
+                win.style &= ~WS_VISIBLE;
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
+            }
+
+            win.guest.access([&](USER_WINDOW& guest_win) { //
+                guest_win.dwStyle = win.style;
+            });
+
+            if (want_visible && !activates_before_show)
+            {
+                // Now that this window is visible, repaint it and any visible child controls that
+                // were created (and skipped painting) while their ancestor chain was still hidden.
+                invalidate_window_tree(c, win);
+            }
+
+            return true;
+        }
+
+        // win32kfull's xxxCreateWindowEx: a window created with WS_VISIBLE is shown by xxxShowWindowEx once its creation
+        // messages ran, from the state they left it in.
+        void show_created_window(const syscall_context& c, window& win, const uint8_t command, window_show_data& data)
+        {
+            if (!is_known_show_command(c, command))
+            {
+                set_guest_last_error(c, k_error_invalid_show_window_command);
+                return;
+            }
+
+            if ((win.style & WS_VISIBLE) == 0 && !command_shows_hidden_window(c, command))
+            {
+                return;
+            }
+
+            const auto arrangement = get_arrangement_command(c, command);
+            (void)show_window(c, win, arrangement ? arrangement->min_max_command : command, show_activates_window(win, command),
+                              arrangement && arrangement->keeps_z_order, data);
         }
 
         uint64_t ensure_win32_thread_info(const syscall_context& c)
@@ -1876,7 +2362,7 @@ namespace sogen
                 return resolve_atom_name(c, static_cast<uint16_t>(str_obj.value()));
             }
 
-            return read_large_string(str_obj, index);
+            return read_large_string(str_obj, c.proc.ansi_code_page, index);
         }
 
         std::optional<uint64_t> convert_create_struct_text(const syscall_context& c, const emulator_object<LARGE_STRING> text,
@@ -1893,17 +2379,20 @@ namespace sogen
                 return std::nullopt;
             }
 
-            const auto decoded = read_large_string(text);
+            const auto decoded = read_large_string(text, c.proc.ansi_code_page);
             const auto write = [&](const void* data, const size_t size) {
-                const auto address =
-                    c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(size)), memory_permission::read_write);
+                const auto address = allocate_text_buffer(c, size, sizeof(char));
+                if (address == 0)
+                {
+                    throw std::runtime_error("Cannot allocate converted window text");
+                }
                 c.win_emu.memory.write_memory(address, data, size);
                 return address;
             };
 
             if (ansi)
             {
-                const auto narrow = u16_to_cp1252(decoded);
+                const auto narrow = c.proc.ansi_code_page.encode(decoded);
                 return write(narrow.c_str(), narrow.size() + 1);
             }
 
@@ -1920,59 +2409,32 @@ namespace sogen
             state.converted_create_struct_text.clear();
         }
 
-        std::u16string read_def_set_text_string(const syscall_context& c, const emulator_object<LARGE_STRING> text)
+        std::optional<std::u16string> read_def_set_text_string(const syscall_context& c, const emulator_object<LARGE_STRING> text)
         {
             if (!text)
             {
-                return {};
+                return std::u16string{};
             }
-
-            if (const auto str = text.try_read())
+            const auto str = text.try_read();
+            if (!str)
             {
-                constexpr ULONG k_max_reasonable_text_bytes = 0x10000;
-                const auto length = str->Length;
-                const auto max_length = str->MaximumLength;
-                const auto has_valid_empty_string = length == 0;
-                std::byte last_byte{};
-                const auto has_valid_buffer = str->Buffer != 0 && length <= k_max_reasonable_text_bytes && length <= max_length &&
-                                              length > 0 &&
-                                              c.win_emu.memory.try_read_memory(str->Buffer + length - 1, &last_byte, sizeof(last_byte));
-                if (has_valid_empty_string)
-                {
-                    return {};
-                }
-
-                if (has_valid_buffer)
-                {
-                    // bAnsi is reliable: handle_NtUserMessageCall re-encodes WM_SETTEXT to the target
-                    // proc's encoding, so the buffer agrees with bAnsi here (byte-sniffing would
-                    // mis-handle non-ASCII Unicode such as a CJK title).
-                    if (str->bAnsi)
-                    {
-                        return cp1252_to_u16(read_string<char>(c.win_emu.memory, str->Buffer, length));
-                    }
-
-                    return read_string<char16_t>(c.win_emu.memory, str->Buffer, length / sizeof(char16_t));
-                }
+                return std::nullopt;
             }
-
-            std::array<uint8_t, 2> first_bytes{};
-            if (!c.win_emu.memory.try_read_memory(text.value(), first_bytes.data(), first_bytes.size()))
+            const auto length = str->Length;
+            if (length == 0)
             {
-                return {};
+                return std::u16string{};
             }
-
-            if (first_bytes[0] >= 0x20 && first_bytes[0] < 0x7F && first_bytes[1] == 0)
+            if (str->Buffer == 0 || length > 0x10000 || length > str->MaximumLength || (!str->bAnsi && length % sizeof(char16_t) != 0) ||
+                str->Buffer > std::numeric_limits<uint64_t>::max() - length || !is_memory_readable(c.win_emu.memory, str->Buffer, length))
             {
-                return read_string<char16_t>(c.win_emu.memory, text.value());
+                return std::nullopt;
             }
-
-            if (first_bytes[0] >= 0x20 && first_bytes[0] < 0x7F)
+            if (str->bAnsi)
             {
-                return cp1252_to_u16(read_string<char>(c.win_emu.memory, text.value()));
+                return c.proc.ansi_code_page.decode(read_string<char>(c.win_emu.memory, str->Buffer, length));
             }
-
-            return read_string<char16_t>(c.win_emu.memory, text.value());
+            return read_string<char16_t>(c.win_emu.memory, str->Buffer, length / sizeof(char16_t));
         }
 
         std::u16string standard_dialog_button_caption(const uint64_t id)
@@ -2009,7 +2471,7 @@ namespace sogen
             const auto raw = window_name.read();
             if (raw.bAnsi)
             {
-                return read_large_string(window_name);
+                return read_large_string(window_name, c.proc.ansi_code_page);
             }
 
             if (raw.Buffer == 0 || raw.Length == 0)
@@ -2033,7 +2495,7 @@ namespace sogen
                 }
             }
 
-            return read_large_string(window_name);
+            return read_large_string(window_name, c.proc.ansi_code_page);
         }
 
         hmenu ensure_system_menu(const syscall_context& c, window& win)
@@ -2157,6 +2619,24 @@ namespace sogen
             }
         }
 
+        bool focus_is_within_target(const process_context& proc, hwnd focused, const hwnd target)
+        {
+            for (size_t depth = 0; focused && depth < proc.windows.size(); ++depth)
+            {
+                if (focused == target)
+                {
+                    return true;
+                }
+                const auto* win = proc.windows.get(focused);
+                if (!win || proc.is_surface_root(*win))
+                {
+                    break;
+                }
+                focused = win->parent_handle;
+            }
+            return false;
+        }
+
     }
 
     namespace syscalls
@@ -2174,6 +2654,8 @@ namespace sogen
         uint64_t handle_NtGdiSelectBrushLocal(const syscall_context& c, hdc dc, uint32_t brush, emulator_pointer old_brush_ptr);
         gdi_bitmap_surface* get_dc_present_surface(const syscall_context& c, hdc dc, uint32_t& present_handle);
         void draw_system_button_glyph(const syscall_context& c, hdc dc, int x, int y, uint32_t index);
+        BOOL draw_icon_bitmap(const syscall_context& c, hdc dc, int x, int y, hbitmap color_handle, hbitmap mask_handle, uint32_t cx,
+                              uint32_t cy, uint64_t flicker_brush, bool draw_mask, bool draw_image);
         BOOL handle_NtUserRemoveMenu(const syscall_context& c, hmenu menu, UINT position, UINT flags);
         BOOL handle_NtUserSetDialogPointer(const syscall_context& c, hwnd hwnd, emulator_pointer ptr);
         BOOL handle_NtUserSetDialogSystemMenu(const syscall_context& c, hwnd hwnd);
@@ -2647,14 +3129,14 @@ namespace sogen
             const auto previous = c.proc.mouse_capture_window;
             if (window == 0 || c.proc.windows.get(window))
             {
-                c.proc.set_mouse_capture(window);
+                c.win_emu.change_mouse_capture(window);
             }
             return previous;
         }
 
         BOOL handle_NtUserReleaseCapture(const syscall_context& c)
         {
-            c.proc.set_mouse_capture(0);
+            c.win_emu.change_mouse_capture(0);
             return TRUE;
         }
 
@@ -3043,7 +3525,12 @@ namespace sogen
                 return FALSE;
             }
 
-            update_window_title(c, *win, read_def_set_text_string(c, text));
+            const auto decoded = read_def_set_text_string(c, text);
+            if (!decoded)
+            {
+                return FALSE;
+            }
+            update_window_title(c, *win, *decoded);
             return TRUE;
         }
 
@@ -3150,6 +3637,11 @@ namespace sogen
                 ps.fRestore = FALSE;
                 ps.fIncUpdate = FALSE;
                 paint_struct.write(ps);
+            }
+
+            if (const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc)); dc_state != c.proc.gdi_dc_states.end())
+            {
+                dc_state->second.paint_update_rect = win->update_pending ? win->update_rect : RECT{};
             }
 
             validate_window(*win);
@@ -3298,6 +3790,18 @@ namespace sogen
             return TRUE;
         }
 
+        void notify_nonclient_rendering(const syscall_context& c, const window& win)
+        {
+            if (auto* thread = c.proc.find_thread_by_id(win.thread_id))
+            {
+                sogen::msg notification{};
+                notification.window = win.handle;
+                notification.message = WM_DWMNCRENDERINGCHANGED;
+                notification.wParam = win.nonclient_rendering_enabled() ? TRUE : FALSE;
+                thread->post_message(c.win_emu, notification);
+            }
+        }
+
         BOOL handle_NtUserGetWindowCompositionAttribute(const syscall_context& c, const hwnd window,
                                                         const emulator_object<USER_WINDOWCOMPOSITIONATTRIBDATA> attribute_data)
         {
@@ -3317,8 +3821,9 @@ namespace sogen
             }
 
             const auto* win = c.proc.windows.get(window);
-            if (!win)
+            if (!win || !c.proc.is_surface_root(*win))
             {
+                set_guest_last_error(c, 6); // ERROR_INVALID_HANDLE
                 return FALSE;
             }
 
@@ -3327,12 +3832,12 @@ namespace sogen
             case WCA_NCRENDERING_ENABLED: {
                 if (cb_data < sizeof(uint32_t))
                 {
+                    set_guest_last_error(c, 122); // ERROR_INSUFFICIENT_BUFFER
                     return FALSE;
                 }
 
-                constexpr BOOL value = TRUE;
-                c.emu.write_memory(pv_data, &value, sizeof(value));
-                return TRUE;
+                const BOOL value = win->nonclient_rendering_enabled() ? TRUE : FALSE;
+                return c.emu.try_write_memory(pv_data, &value, sizeof(value)) ? TRUE : FALSE;
             }
             case WCA_CLOAKED: {
                 if (cb_data < sizeof(uint32_t))
@@ -3380,21 +3885,39 @@ namespace sogen
                 return FALSE;
             }
 
-            const auto* win = c.proc.windows.get(window);
-            if (!win)
+            auto* win = c.proc.windows.get(window);
+            if (!win || !c.proc.is_surface_root(*win))
             {
+                set_guest_last_error(c, 6); // ERROR_INVALID_HANDLE
                 return FALSE;
             }
 
-            if (attrib == WCA_NCRENDERING_ENABLED || attrib == WCA_NCRENDERING_POLICY)
+            if (attrib == WCA_NCRENDERING_ENABLED)
             {
-                // We don't track DWM state right now, so let's at least report the current hard-coded value.
-                sogen::msg queued_message{};
-                queued_message.window = window;
-                queued_message.message = WM_DWMNCRENDERINGCHANGED;
-                queued_message.wParam = 1;
-                queued_message.lParam = 0;
-                c.vcpu.active_thread->post_message(c.win_emu, queued_message);
+                set_guest_last_error(c, 87); // ERROR_INVALID_PARAMETER
+                return FALSE;
+            }
+            if (attrib == WCA_NCRENDERING_POLICY)
+            {
+                nonclient_rendering_policy policy{};
+                if (cb_data < sizeof(policy))
+                {
+                    set_guest_last_error(c, 122); // ERROR_INSUFFICIENT_BUFFER
+                    return FALSE;
+                }
+                if (!c.emu.try_read_memory(pv_data, &policy, sizeof(policy)))
+                {
+                    return FALSE;
+                }
+
+                const bool was_enabled = win->nonclient_rendering_enabled();
+                win->nonclient_policy = policy;
+                const bool enabled = win->nonclient_rendering_enabled();
+                if (enabled != was_enabled)
+                {
+                    c.win_emu.ui().set_window_nonclient_rendering(window, enabled);
+                    notify_nonclient_rendering(c, *win);
+                }
             }
 
             return TRUE;
@@ -3608,6 +4131,96 @@ namespace sogen
                         (id >= k_idc_no && id <= k_idc_last_system) || id == k_idc_pin || id == k_idc_person);
             }
 
+            bool decode_stock_icon(const std::span<const std::byte> image, gdi_bitmap_surface& color, gdi_bitmap_surface& mask)
+            {
+                constexpr auto side = k_stock_cursor_size;
+                constexpr auto stride = side * sizeof(uint32_t);
+                constexpr auto mask_stride = side / 8;
+                EMU_BITMAPINFOHEADER dib{};
+                if (image.size() < sizeof(dib) + side * (stride + mask_stride))
+                {
+                    return false;
+                }
+                std::memcpy(&dib, image.data(), sizeof(dib));
+                if (dib.biSize != sizeof(dib) || dib.biWidth != side || dib.biHeight != side * 2 || dib.biBitCount != 32 ||
+                    dib.biCompression != 0)
+                {
+                    return false;
+                }
+
+                const auto pixels = image.subspan(sizeof(dib));
+                const auto bits = pixels.subspan(side * stride);
+                for (uint32_t y = 0; y < side; ++y)
+                {
+                    const auto row = side - 1 - y;
+                    std::memcpy(color.pixels.data() + y * side, pixels.data() + row * stride, stride);
+                    for (uint32_t x = 0; x < side; ++x)
+                    {
+                        const auto byte = std::to_integer<uint8_t>(bits[row * mask_stride + x / 8]);
+                        mask.pixels[y * side + x] = (byte & (0x80u >> (x % 8))) ? 0xFFFFFFFFu : 0xFF000000u;
+                    }
+                }
+                return true;
+            }
+
+            void load_icon_group(const std::span<const std::byte> image, const uint16_t group_id, gdi_bitmap_surface& color,
+                                 gdi_bitmap_surface& mask)
+            {
+                constexpr uint32_t group_icon = 14;
+                constexpr uint32_t icon = 3;
+                constexpr auto language = winpe::resource_position::first_numeric;
+
+                const winpe::resource_reader resources{image};
+                const auto group = resources.find(group_icon, group_id, language);
+
+                std::array<uint16_t, 3> header{};
+                if (!group || group->size() < sizeof(header))
+                {
+                    return;
+                }
+                std::memcpy(header.data(), group->data(), sizeof(header));
+                const auto entries = group->subspan(sizeof(header));
+
+                constexpr size_t entry_size = 14;
+                if (header[0] != 0 || header[1] != 1 || header[2] > entries.size() / entry_size)
+                {
+                    return;
+                }
+
+                for (size_t i = 0; i < header[2]; ++i)
+                {
+                    const utils::safe_buffer_accessor<const std::byte> entry{entries.subspan(i * entry_size, entry_size)};
+                    if (entry.as<uint8_t>(0).get() != color.width || entry.as<uint8_t>(1).get() != color.height ||
+                        entry.as<uint16_t>(6).get() != 32)
+                    {
+                        continue;
+                    }
+
+                    const auto icon_image = resources.find(icon, entry.as<uint16_t>(12).get(), language);
+                    if (icon_image && decode_stock_icon(*icon_image, color, mask))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            void load_stock_icon(const syscall_context& c, const cursor_icon& cursor)
+            {
+                // USER32's RT_GROUP_ICON order differs from the OIC_* numbering for warning and error.
+                constexpr std::array<uint16_t, 7> groups{100, 103, 102, 101, 104, 105, 106};
+
+                const auto* module = c.win_emu.mod_manager.find_by_name("user32.dll");
+                if (!module || !cursor.color || !cursor.mask)
+                {
+                    return;
+                }
+
+                const auto image = c.win_emu.file_sys.read_file(module->module_path);
+                auto& surfaces = c.proc.gdi_bitmap_surfaces;
+                load_icon_group(image, groups.at(cursor.resource_id - k_oic_sample), surfaces.at(static_cast<uint32_t>(cursor.color)),
+                                surfaces.at(static_cast<uint32_t>(cursor.mask)));
+            }
+
             hicon create_stock_cursor(const syscall_context& c, const uint16_t type, cursor_resource resource)
             {
                 auto [handle, cursor] = c.proc.cursor_icons.create(c.win_emu.memory);
@@ -3623,6 +4236,7 @@ namespace sogen
                 cursor.color = handle_NtGdiCreateBitmap(c, cursor.width, k_stock_cursor_size, 1, 32, 0);
                 if (cursor.type == k_cursor_type_icon)
                 {
+                    load_stock_icon(c, cursor);
                     cursor.hotspot_x = k_stock_cursor_size / 2;
                     cursor.hotspot_y = k_stock_cursor_size / 2;
                 }
@@ -3837,13 +4451,32 @@ namespace sogen
             return TRUE;
         }
 
-        // Minimal stub: report success so icon/static (SS_ICON) paint completes. Rendering the actual
-        // system icon pixels is a separate task; for now the icon area is left unpainted.
-        BOOL handle_NtUserDrawIconEx(const syscall_context&, const hdc /*dc*/, const int /*x*/, const int /*y*/, const hicon icon,
-                                     const int /*cx*/, const int /*cy*/, const UINT /*istep*/, const uint64_t /*flicker_brush*/,
-                                     const UINT /*di_flags*/)
+        BOOL handle_NtUserDrawIconEx(const syscall_context& c, const hdc dc, const int x, const int y, const hicon icon, const int cx,
+                                     const int cy, const UINT /*istep*/, const uint64_t flicker_brush, const UINT di_flags)
         {
-            return icon != 0 ? TRUE : FALSE;
+            constexpr UINT di_mask = 1;
+            constexpr UINT di_image = 2;
+            constexpr UINT di_defaultsize = 8;
+            const auto* cursor = c.proc.cursor_icons.get(icon);
+            if (!cursor || cx < 0 || cy < 0)
+            {
+                return FALSE;
+            }
+
+            // TODO: Stock cursor handles select a host cursor, but their bitmaps currently have no decoded pixels.
+            if (cursor->type == k_cursor_type_cursor && (cursor->flags & k_cursorf_lrshared) != 0 &&
+                cursor->module_name == k_stock_cursor_module && cursor->resource_name.empty() &&
+                is_system_resource_id(cursor->type, cursor->resource_id))
+            {
+                return TRUE;
+            }
+
+            const auto default_size = (di_flags & di_defaultsize) ? k_stock_cursor_size : 0u;
+            const auto width = cx ? static_cast<uint32_t>(cx) : default_size;
+            const auto height = cy ? static_cast<uint32_t>(cy) : default_size;
+            (void)handle_NtGdiFlush(c);
+            return draw_icon_bitmap(c, dc, x, y, cursor->color, cursor->mask, width, height, flicker_brush, (di_flags & di_mask) != 0,
+                                    (di_flags & di_image) != 0);
         }
 
         uint64_t handle_NtUserFindWindowEx(const syscall_context& c, const hwnd parent, const hwnd child_after,
@@ -4245,8 +4878,7 @@ namespace sogen
             }
             else if (class_size <= desktop_heap_size)
             {
-                cls_ptr =
-                    process_context::allocate_user_class(c.win_emu.memory, class_name_str, static_cast<uint32_t>(wnd_class.cbClsExtra));
+                cls_ptr = c.proc.allocate_user_class(c.win_emu.memory, class_name_str, static_cast<uint32_t>(wnd_class.cbClsExtra));
             }
 
             if (!cls_ptr)
@@ -4358,6 +4990,35 @@ namespace sogen
             }
 
             return entry->atom;
+        }
+
+        emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, const handle hWnd, const int index)
+        {
+            const auto* win = c.proc.windows.get(hWnd);
+            if (!win)
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return 0;
+            }
+
+            const auto entry = c.proc.classes.find(win->class_key);
+            if (entry == c.proc.classes.end())
+            {
+                return 0;
+            }
+
+            const auto& cls = entry->second.wnd_class;
+            switch (index)
+            {
+            case gclp_hicon:
+                return cls.hIcon;
+            case gclp_hcursor:
+                return cls.hCursor;
+            case gclp_hiconsm:
+                return cls.hIconSm;
+            default:
+                return 0;
+            }
         }
 
         int handle_NtUserGetClassName(const syscall_context& c, const hwnd win_hwnd, const BOOL /*real*/,
@@ -4893,7 +5554,6 @@ namespace sogen
 
             update_window_geometry(c, win, win.x, win.y, size.width, size.height, (win.style & WS_VISIBLE) != 0);
             refresh_geometry_messages(win, state.message_queue);
-            refresh_geometry_messages(win, state.show_data.message_queue);
         }
 
         hwnd handle_NtUserCreateWindowEx(const syscall_context& c, const DWORD ex_style, const emulator_object<LARGE_STRING> class_name,
@@ -4902,8 +5562,22 @@ namespace sogen
                                          const hmenu menu, const hinstance instance, const pointer l_param, const DWORD /*flags*/,
                                          const pointer /*acbi_buffer*/)
         {
-            const auto style = created_window_style(requested_style);
+            const auto created_style = created_window_style(requested_style);
             constexpr int cw_usedefault = static_cast<int>(0x80000000);
+            constexpr int cw_usedefault16 = 0x8000;
+
+            // win32kfull's xxxCreateWindowEx, whose xxxShowWindowEx takes only the command's low byte.
+            const bool y_is_show_command = (created_style & (WS_CHILD | WS_POPUP)) == 0 && (x == cw_usedefault || x == cw_usedefault16) &&
+                                           y != cw_usedefault && y != cw_usedefault16;
+            const auto show_command = static_cast<uint8_t>(y_is_show_command ? y : SW_SHOW);
+            // xxxCreateWindowEx gives the window WS_VISIBLE only when it shows it, after the creation messages.
+            const bool shown_after_creation = (created_style & (WS_CHILD | WS_POPUP)) != WS_CHILD && (created_style & WS_VISIBLE) != 0;
+            auto style = created_style;
+            if (shown_after_creation)
+            {
+                style &= ~WS_VISIBLE;
+            }
+
             if (x == cw_usedefault)
             {
                 x = 64;
@@ -4988,6 +5662,9 @@ namespace sogen
                 }
             }
 
+            // The desktop and the shell windows have no window procedure in the guest.
+            const bool parent_takes_messages = parent_win && parent_win->wnd_proc != 0;
+
             const auto class_obj_addr = cls_it->second.guest_obj_addr;
             const auto* wnd_class = &cls_it->second.wnd_class;
 
@@ -5031,7 +5708,7 @@ namespace sogen
             }
             else
             {
-                win.name = read_large_string(window_name);
+                win.name = read_large_string(window_name, c.proc.ansi_code_page);
             }
 
             if (c.win_emu.callbacks.on_generic_activity && !win.name.empty())
@@ -5163,6 +5840,7 @@ namespace sogen
                     .visible = (style & WS_VISIBLE) != 0,
                     .enabled = (style & WS_DISABLED) == 0,
                     .top_level = !hosted_child,
+                    .nonclient_rendering = win.nonclient_rendering_enabled(),
                 });
 
                 if (has_child_parent)
@@ -5172,14 +5850,9 @@ namespace sogen
                         invalidate_window(c, win);
                     }
                 }
-                else
+                else if (win.nonclient_rendering_enabled())
                 {
-                    sogen::msg queued_message{};
-                    queued_message.window = handle.bits;
-                    queued_message.message = WM_DWMNCRENDERINGCHANGED;
-                    queued_message.wParam = 1;
-                    queued_message.lParam = 0;
-                    c.vcpu.active_thread->post_message(c.win_emu, queued_message);
+                    notify_nonclient_rendering(c, win);
                 }
             }
 
@@ -5216,7 +5889,7 @@ namespace sogen
             cs.cx = width;
             cs.y = y;
             cs.x = x;
-            cs.style = static_cast<LONG>(style);
+            cs.style = static_cast<LONG>(created_style);
             cs.lpszName =
                 window_name && window_name.value() > std::numeric_limits<uint16_t>::max() ? window_name.read().Buffer : window_name.value();
             cs.lpszClass =
@@ -5250,7 +5923,7 @@ namespace sogen
                 {.message = WM_NCCALCSIZE, .wParam = 0, .lParam = state.window_rect_alloc.address()},
                 {.message = WM_NCCREATE, .wParam = 0, .lParam = state.create_struct_alloc.address()},
             };
-            const bool notify_parent = has_child_parent && (ex_style & WS_EX_NOPARENTNOTIFY) == 0;
+            const bool notify_parent = has_child_parent && parent_takes_messages && (ex_style & WS_EX_NOPARENTNOTIFY) == 0;
             const auto parent_notify_wparam = static_cast<uint64_t>(WM_CREATE) | (static_cast<uint64_t>(menu & 0xFFFF) << 16);
             if (!has_child_parent || has_min_track_size(win))
             {
@@ -5277,11 +5950,9 @@ namespace sogen
                 child_messages.push_back({.message = WM_SIZE, .wParam = 0, .lParam = size_lparam});
                 state.message_queue.insert(state.message_queue.begin(), child_messages.begin(), child_messages.end());
             }
-            else if (initially_visible)
+            else if (shown_after_creation)
             {
-                invalidate_window(c, win);
-                window_show_orchestrator{state.show_data, c}.start_show(win, SWP_SHOWWINDOW, true, true,
-                                                                        !win.message_only && !is_application_active(c));
+                state.show_command = show_command;
             }
 
             if (c.win_emu.callbacks.on_generic_activity)
@@ -5398,7 +6069,13 @@ namespace sogen
                 return {};
             }
 
-            while (const auto step = show_orchestrator.advance())
+            if (const auto command = std::exchange(s.show_command, std::nullopt))
+            {
+                show_created_window(c, *win, *command, s.show_data);
+            }
+
+            const auto last_result = c.get_callback_result<lresult>();
+            while (const auto step = next_show_step(c, s.show_data, last_result))
             {
                 if (auto* target = c.proc.windows.get(step->handle))
                 {
@@ -5553,117 +6230,15 @@ namespace sogen
                 return FALSE;
             }
 
-            const bool want_visible = (cmd_show != 0); // SW_HIDE
-            const bool was_visible = (win->style & WS_VISIBLE) != 0;
             const bool is_child = (win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0;
-            const bool command_allows_activation = cmd_show != SW_SHOWNOACTIVATE && cmd_show != SW_SHOWMINNOACTIVE && cmd_show != SW_SHOWNA;
-            const bool activate_window = command_allows_activation && !is_child;
-
-            if (want_visible == was_visible)
-            {
-                const bool counted = counts_as_visible_window(c, *win);
-                const auto min_max = win->style & (WS_MINIMIZE | WS_MAXIMIZE);
-                const bool activates = activate_window && !win->message_only && show_activates_window(*win, cmd_show);
-                update_min_max_style(*win, cmd_show);
-                win->guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win->style; });
-                if (!counted)
-                {
-                    clear_foreground_activation_if_visible_foreground(c, *win);
-                }
-                if ((win->style & (WS_MINIMIZE | WS_MAXIMIZE)) != min_max)
-                {
-                    const bool restored = (min_max & WS_MINIMIZE) != 0 && (win->style & WS_MINIMIZE) == 0 && !is_child;
-                    activate_after_min_max_change(c, *win, restored, activates);
-                }
-                return was_visible ? TRUE : FALSE;
-            }
-
             window_show_state state{};
-            state.was_visible = was_visible;
-            auto orchestrator = window_show_orchestrator{state.data, c};
-
-            uint32_t visibility_flags{};
-            if (want_visible)
+            state.was_visible = (win->style & WS_VISIBLE) != 0;
+            if (!show_window(c, *win, cmd_show, !is_child && show_activates_window(*win, cmd_show), false, state.data))
             {
-                visibility_flags = SWP_SHOWWINDOW;
-                if (is_child || !command_allows_activation)
-                {
-                    visibility_flags |= SWP_NOACTIVATE;
-                }
-                if (is_child)
-                {
-                    visibility_flags |= SWP_NOZORDER;
-                }
-            }
-            else
-            {
-                visibility_flags = SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOACTIVATE;
+                return state.was_visible ? TRUE : FALSE;
             }
 
-            if (win->host_surface_window)
-            {
-                if (want_visible && win->is_dialog())
-                {
-                    sync_child_control_titles_from_guest(c, *win);
-                }
-                c.win_emu.ui().set_window_visible(hwnd, want_visible);
-            }
-
-            if (want_visible)
-            {
-                const bool activates = activate_window && !win->message_only && show_activates_window(*win, cmd_show);
-                const bool activates_first = activates && activates_before_visible(c, *win, cmd_show);
-                const bool emit_activate_app = activate_window && !win->message_only && !is_application_active(c);
-
-                if (activates_first)
-                {
-                    activate_window_of_calling_thread(c, *win);
-                }
-
-                orchestrator.start_show(*win, visibility_flags, activate_window, !is_child, emit_activate_app);
-
-                if (is_child && win->parent_handle != 0)
-                {
-                    // A combo box moves its drop-down list under the desktop window, whose window procedure lives outside
-                    // the process, so the process can neither repaint nor erase it. Any other parent is repainted, and
-                    // erased right away only when its procedure runs on this thread.
-                    if (auto* parent_win = c.proc.windows.get(win->parent_handle); parent_win && parent_win->wnd_proc != 0)
-                    {
-                        invalidate_window(c, *parent_win, std::nullopt, true);
-                        if (parent_win->thread_id == c.thread().id)
-                        {
-                            orchestrator.set_parent_erase_window(parent_win->handle);
-                        }
-                    }
-                }
-
-                update_min_max_style(*win, cmd_show);
-                win->style |= WS_VISIBLE;
-                clear_foreground_activation_if_visible_foreground(c, *win);
-
-                if (activates && !activates_first && c.thread().active_window != win->handle)
-                {
-                    activate_window_of_calling_thread(c, *win);
-                }
-            }
-            else
-            {
-                orchestrator.start_hide(*win, visibility_flags);
-                win->style &= ~WS_VISIBLE;
-            }
-
-            win->guest.access([&](USER_WINDOW& guest_win) { //
-                guest_win.dwStyle = win->style;
-            });
-
-            if (want_visible)
-            {
-                // Now that this window is visible, repaint it and any visible child controls that
-                // were created (and skipped painting) while their ancestor chain was still hidden.
-                invalidate_window_tree(c, *win);
-            }
-
-            return advance_window_show(c, state);
+            return advance_window_show(c, state, 0);
         }
 
         BOOL completion_NtUserShowWindow(const syscall_context& c, const hwnd /*hwnd*/, const LONG /*cmd_show*/)
@@ -5689,13 +6264,13 @@ namespace sogen
                 orchestrator.window_position_completed(activation_position);
             }
 
-            return advance_window_show(c, s);
+            return advance_window_show(c, s, c.get_callback_result<lresult>());
         }
 
-        uint64_t prepare_message_text(const syscall_context& c, window& win, const UINT msg, const uint64_t w_param, const uint64_t l_param,
-                                      const BOOL ansi)
+        std::optional<window_message_text> prepare_message_text(const syscall_context& c, window& win, const UINT msg,
+                                                                const uint64_t w_param, const uint64_t l_param, const BOOL ansi)
         {
-            uint64_t scratch_text = 0;
+            window_message_text result{.target_unicode = win.unicode_proc};
             const bool caller_unicode = ansi == FALSE;
 
             if (msg == WM_SETTEXT)
@@ -5706,7 +6281,7 @@ namespace sogen
                 }
                 else if (ansi)
                 {
-                    update_window_title(c, win, cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param)));
+                    update_window_title(c, win, c.proc.ansi_code_page.decode(read_string<char>(c.win_emu.memory, l_param)));
                 }
                 else
                 {
@@ -5720,44 +6295,77 @@ namespace sogen
                 {
                     if (win.unicode_proc)
                     {
-                        const auto wide = cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param));
-                        const auto bytes = (wide.size() + 1) * sizeof(char16_t);
-                        scratch_text =
-                            c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
-                        c.win_emu.memory.write_memory(scratch_text, wide.c_str(), bytes);
+                        const auto wide = c.proc.ansi_code_page.decode(read_string<char>(c.win_emu.memory, l_param));
+                        result.scratch_text = allocate_text_buffer(c, wide.size() + 1, sizeof(char16_t));
+                        if (result.scratch_text == 0)
+                        {
+                            return {};
+                        }
+                        c.win_emu.memory.write_memory(result.scratch_text, wide.c_str(), (wide.size() + 1) * sizeof(char16_t));
                     }
                     else
                     {
-                        const auto narrow = u16_to_cp1252(read_string<char16_t>(c.win_emu.memory, l_param));
-                        const auto bytes = narrow.size() + 1;
-                        scratch_text =
-                            c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
-                        c.win_emu.memory.write_memory(scratch_text, narrow.c_str(), bytes);
+                        const auto narrow = c.proc.ansi_code_page.encode(read_string<char16_t>(c.win_emu.memory, l_param));
+                        result.scratch_text = allocate_text_buffer(c, narrow.size() + 1, sizeof(char));
+                        if (result.scratch_text == 0)
+                        {
+                            return {};
+                        }
+                        c.win_emu.memory.write_memory(result.scratch_text, narrow.c_str(), narrow.size() + 1);
                     }
                 }
             }
             else if (msg == WM_GETTEXT && l_param != 0 && w_param != 0 && caller_unicode != win.unicode_proc)
             {
-                const auto proc_char_size = win.unicode_proc ? sizeof(char16_t) : sizeof(char);
-                const auto bytes = (w_param + 1) * proc_char_size;
-                scratch_text = c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
+                result.scratch_capacity = w_param;
+                if (caller_unicode)
+                {
+                    if (w_param > std::numeric_limits<uint64_t>::max() / 2)
+                    {
+                        return {};
+                    }
+                    result.scratch_capacity = 2 * w_param;
+                }
+                result.scratch_text = allocate_text_buffer(c, result.scratch_capacity, win.unicode_proc ? sizeof(char16_t) : sizeof(char));
+                if (result.scratch_text == 0)
+                {
+                    return {};
+                }
             }
 
-            return scratch_text;
+            return result;
         }
 
         std::optional<uint64_t> copy_message_text_result(const syscall_context& c, const UINT msg, const uint64_t w_param,
-                                                         const uint64_t l_param, const BOOL ansi, const uint64_t scratch_text)
+                                                         const uint64_t l_param, const BOOL ansi, const window_message_text& conversion,
+                                                         const uint64_t result_length)
         {
-            if (msg != WM_GETTEXT || scratch_text == 0)
+            if (msg != WM_GETTEXT || conversion.scratch_text == 0)
             {
                 return std::nullopt;
             }
-            const auto capacity = static_cast<size_t>(std::min<uint64_t>(w_param, std::numeric_limits<size_t>::max()));
-            auto text = ansi ? read_string<char16_t>(c.win_emu.memory, scratch_text, capacity)
-                             : cp1252_to_u16(read_string<char>(c.win_emu.memory, scratch_text, capacity));
+            const auto capacity = static_cast<size_t>(std::min(result_length, conversion.scratch_capacity - 1));
+            auto text = conversion.target_unicode
+                            ? read_string<char16_t>(c.win_emu.memory, conversion.scratch_text, capacity)
+                            : c.proc.ansi_code_page.decode(read_string<char>(c.win_emu.memory, conversion.scratch_text, capacity));
             text.erase(std::min(text.find(u'\0'), text.size()));
             return copy_text_to_buffer(c, text, w_param, l_param, ansi != FALSE);
+        }
+
+        uint64_t convert_message_result(const syscall_context& c, const UINT msg, const uint64_t w_param, const uint64_t l_param,
+                                        const BOOL ansi, const window_message_text& conversion, const uint64_t result)
+        {
+            if (msg == WM_GETTEXTLENGTH && ansi && conversion.target_unicode)
+            {
+                const auto maximum_size = c.proc.ansi_code_page.maximum_character_size();
+                if (result > std::numeric_limits<uint64_t>::max() / maximum_size)
+                {
+                    set_guest_last_error(c, 534);
+                    return 0;
+                }
+                return result * maximum_size;
+            }
+            return copy_message_text_result(c, msg, w_param, l_param, ansi, conversion, result).value_or(result);
         }
 
         void complete_sent_window_message(const syscall_context& c, sent_window_message& message, const uint64_t result)
@@ -5782,21 +6390,28 @@ namespace sogen
                     complete_sent_window_message(c, message, 0);
                     continue;
                 }
-                message.scratch_text = prepare_message_text(c, *win, message.message, message.w_param, message.l_param, message.ansi);
+                const auto prepared = prepare_message_text(c, *win, message.message, message.w_param, message.l_param, message.ansi);
+                if (!prepared)
+                {
+                    complete_sent_window_message(c, message, 0);
+                    continue;
+                }
+                message.text = *prepared;
                 thread.active_sent_messages.push_back(message);
                 thread.publish_client_thread_info();
-                const auto param = message.scratch_text != 0 ? message.scratch_text : message.l_param;
+                const auto w_param = message.text.target_w_param(message.w_param);
+                const auto l_param = message.text.target_l_param(message.l_param);
                 if (completion_callback == callback_id::NtUserMessageCall)
                 {
                     message_call_state state{};
                     state.dispatching_nested_send = true;
-                    dispatch_window_message(c, completion_callback, std::move(state), *win, message.message, message.w_param, param);
+                    dispatch_window_message(c, completion_callback, std::move(state), *win, message.message, w_param, l_param);
                 }
                 else
                 {
                     message_retrieval_state state{};
                     state.callback = message_retrieval_callback::sent_message;
-                    dispatch_window_message(c, completion_callback, std::move(state), *win, message.message, message.w_param, param);
+                    dispatch_window_message(c, completion_callback, std::move(state), *win, message.message, w_param, l_param);
                 }
                 return true;
             }
@@ -5815,13 +6430,13 @@ namespace sogen
             c.thread().publish_client_thread_info();
             if (!message.replied)
             {
-                const auto converted =
-                    copy_message_text_result(c, message.message, message.w_param, message.l_param, message.ansi, message.scratch_text);
-                complete_sent_window_message(c, message, converted.value_or(c.get_callback_result<uint64_t>()));
+                const auto result = convert_message_result(c, message.message, message.w_param, message.l_param, message.ansi, message.text,
+                                                           c.get_callback_result<uint64_t>());
+                complete_sent_window_message(c, message, result);
             }
-            if (message.scratch_text != 0)
+            if (message.text.scratch_text != 0)
             {
-                c.win_emu.memory.release_memory(message.scratch_text, 0);
+                c.win_emu.memory.release_memory(message.text.scratch_text, 0);
             }
         }
 
@@ -5885,6 +6500,16 @@ namespace sogen
                     return advance_window_destroy(c, state, state.destruction, callback_id::NtUserMessageCall);
                 }
 
+                if (msg == WM_NCLBUTTONDOWN && w_param == HTCAPTION && win->wnd_proc != 0)
+                {
+                    message_call_state state{};
+                    state.window = hwnd;
+                    state.message = WM_SYSCOMMAND;
+                    dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, WM_SYSCOMMAND, SC_MOVE | HTCAPTION,
+                                            l_param);
+                    return {};
+                }
+
                 if (msg == WM_WINDOWPOSCHANGING && win->wnd_proc != 0 && dispatch_min_max_info_query(c, *win, l_param, result_info))
                 {
                     return {};
@@ -5941,13 +6566,18 @@ namespace sogen
                 return 0;
             }
 
-            const auto scratch_text = prepare_message_text(c, *win, msg, w_param, l_param, ansi);
+            const auto prepared = prepare_message_text(c, *win, msg, w_param, l_param, ansi);
+            if (!prepared)
+            {
+                return 0;
+            }
+
             message_call_state state{};
             state.window = hwnd;
             state.message = msg;
-            state.scratch_text = scratch_text;
-            dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, msg, w_param,
-                                    scratch_text != 0 ? scratch_text : l_param);
+            state.text = *prepared;
+            dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, msg, prepared->target_w_param(w_param),
+                                    prepared->target_l_param(l_param));
             return {};
         }
 
@@ -5955,6 +6585,11 @@ namespace sogen
                                               const uint64_t l_param, const uint64_t result_info, const DWORD type, const BOOL ansi)
         {
             auto& state = c.get_completion_state<message_call_state>();
+
+            if (type == FNID_DEFWINDOW && msg == WM_NCLBUTTONDOWN)
+            {
+                return write_message_call_result(c, result_info, 0) ? TRUE : FALSE;
+            }
 
             if (state.dispatching_nested_send)
             {
@@ -5983,11 +6618,17 @@ namespace sogen
                 return write_message_call_result(c, result_info, 0) ? TRUE : FALSE;
             }
 
-            const auto converted_text_length = copy_message_text_result(c, state.message, w_param, l_param, ansi, state.scratch_text);
-            if (state.scratch_text != 0)
+            if (type == FNID_SENDMESSAGECALLBACK && state.dispatching_result_callback)
             {
-                c.win_emu.memory.release_memory(state.scratch_text, 0);
-                state.scratch_text = 0;
+                return TRUE;
+            }
+
+            const auto result =
+                convert_message_result(c, state.message, w_param, l_param, ansi, state.text, c.get_callback_result<uint64_t>());
+            if (state.text.scratch_text != 0)
+            {
+                c.win_emu.memory.release_memory(state.text.scratch_text, 0);
+                state.text.scratch_text = 0;
             }
             if (state.message == WM_PAINT)
             {
@@ -6000,11 +6641,6 @@ namespace sogen
 
             if (type == FNID_SENDMESSAGECALLBACK)
             {
-                if (state.dispatching_result_callback)
-                {
-                    return TRUE;
-                }
-
                 if (result_info != 0)
                 {
                     const auto* win = c.proc.windows.get(hwnd);
@@ -6020,7 +6656,7 @@ namespace sogen
                         args.pwnd = win->guest.value();
                         args.msg = msg;
                         args.wParam = callback_info.data;
-                        args.lParam = c.get_callback_result<uint64_t>();
+                        args.lParam = result;
                         args.xParam = callback_info.callback;
                         args.xpfnProc = c.proc.dispatch_client_message;
 
@@ -6033,7 +6669,7 @@ namespace sogen
                 return TRUE;
             }
 
-            return converted_text_length.value_or(c.get_callback_result<uint64_t>());
+            return result;
         }
 
         bool read_combo_box_info(const syscall_context& c, const emulator_pointer combo_box_info, const size_t required_size,
@@ -6239,6 +6875,66 @@ namespace sogen
             return c.vcpu.active_thread ? c.vcpu.active_thread->current_message_position : 0;
         }
 
+        lparam pack_mouse_position(const LONG x, const LONG y)
+        {
+            return static_cast<uint16_t>(x) | (static_cast<uint64_t>(static_cast<uint16_t>(y)) << 16);
+        }
+
+        bool dispatch_pointer_hit_test(const syscall_context& c, const callback_id callback)
+        {
+            auto& thread = c.thread();
+            while (auto* click = thread.pending_hit_test())
+            {
+                if (click->hit_test == emulator_thread::hit_test_state::active)
+                {
+                    break;
+                }
+                const auto* win = c.proc.windows.get(click->window);
+                if (!win || !win->wnd_proc || c.proc.mouse_capture_window)
+                {
+                    click->hit_test = emulator_thread::hit_test_state::none;
+                    continue;
+                }
+                click->hit_test = emulator_thread::hit_test_state::active;
+                message_retrieval_state state{};
+                state.callback = message_retrieval_callback::hit_test;
+                const auto point = pack_mouse_position(click->pt.x, click->pt.y);
+                dispatch_window_message(c, callback, std::move(state), *win, WM_NCHITTEST, 0, point);
+                return true;
+            }
+            return false;
+        }
+
+        void complete_pointer_hit_test(const syscall_context& c)
+        {
+            auto* click = c.thread().pending_hit_test();
+            if (!click || click->hit_test != emulator_thread::hit_test_state::active)
+            {
+                return;
+            }
+            click->hit_test = emulator_thread::hit_test_state::none;
+            const auto hit = static_cast<int32_t>(c.get_callback_result<uint64_t>());
+            if (hit == HTTRANSPARENT)
+            {
+                const auto* win = c.proc.windows.get(click->window);
+                const auto* parent = win && !c.proc.is_surface_root(*win) ? c.proc.windows.get(win->parent_handle) : nullptr;
+                if (parent && parent->thread_id == c.thread().id)
+                {
+                    click->window = parent->handle;
+                    const auto x = static_cast<int16_t>(click->lParam) + win->client_x();
+                    const auto y = static_cast<int16_t>(click->lParam >> 16) + win->client_y();
+                    click->lParam = pack_mouse_position(x, y);
+                    click->hit_test = emulator_thread::hit_test_state::pending;
+                }
+            }
+            else if (hit == HTCAPTION)
+            {
+                click->message = WM_NCLBUTTONDOWN;
+                click->wParam = static_cast<uint32_t>(hit);
+                click->lParam = pack_mouse_position(click->pt.x, click->pt.y);
+            }
+        }
+
         BOOL handle_NtUserGetMessage(const syscall_context& c, const emulator_object<msg> message, const hwnd hwnd,
                                      const UINT msg_filter_min, const UINT msg_filter_max)
         {
@@ -6253,6 +6949,11 @@ namespace sogen
             }
 
             auto& t = c.thread();
+            c.win_emu.apply_input_activation(t);
+            if (dispatch_pointer_hit_test(c, callback_id::NtUserGetMessage))
+            {
+                return {};
+            }
 
             if (auto pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, message_retrieval_mode::get))
             {
@@ -6284,7 +6985,12 @@ namespace sogen
                 return hooked.message != WM_QUIT ? TRUE : FALSE;
             }
 
-            if (c.current_completion_state)
+            if (c.current_completion_state &&
+                c.get_completion_state<message_retrieval_state>().callback == message_retrieval_callback::hit_test)
+            {
+                complete_pointer_hit_test(c);
+            }
+            else if (c.current_completion_state)
             {
                 complete_active_sent_window_message(c);
             }
@@ -6309,6 +7015,11 @@ namespace sogen
             }
 
             auto& t = c.thread();
+            c.win_emu.apply_input_activation(t);
+            if (dispatch_pointer_hit_test(c, callback_id::NtUserPeekMessage))
+            {
+                return {};
+            }
 
             const bool should_remove = (remove_message & PM_REMOVE) != 0;
             const auto mode = should_remove ? message_retrieval_mode::remove : message_retrieval_mode::peek;
@@ -6339,7 +7050,12 @@ namespace sogen
                 return TRUE;
             }
 
-            if (c.current_completion_state)
+            if (c.current_completion_state &&
+                c.get_completion_state<message_retrieval_state>().callback == message_retrieval_callback::hit_test)
+            {
+                complete_pointer_hit_test(c);
+            }
+            else if (c.current_completion_state)
             {
                 complete_active_sent_window_message(c);
             }
@@ -6348,6 +7064,40 @@ namespace sogen
                 complete_low_level_hook(c);
             }
             return handle_NtUserPeekMessage(c, message, hwnd, msg_filter_min, msg_filter_max, remove_message);
+        }
+
+        DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, const uint32_t process_id, const DWORD timeout, const BOOL shared_wow)
+        {
+            // user32 passes PROCESS_BASIC_INFORMATION.UniqueProcessId, not the caller's process handle.
+            auto* manager = c.win_emu.processes();
+            if (!manager || shared_wow || process_id == c.proc.process_id)
+            {
+                return std::numeric_limits<DWORD>::max();
+            }
+            const auto target = manager->open_process(process_id);
+            if (!target)
+            {
+                return std::numeric_limits<DWORD>::max();
+            }
+
+            auto& thread = c.thread();
+            if (const auto result = thread.input_idle_result(manager->poll_exit_status(target.process.handle)))
+            {
+                return static_cast<DWORD>(*result);
+            }
+            if (timeout == 0)
+            {
+                return STATUS_TIMEOUT;
+            }
+
+            thread.await_input_idle = target.process.handle.value;
+            thread.await_time_absolute = false;
+            if (timeout != std::numeric_limits<DWORD>::max())
+            {
+                thread.await_time = c.win_emu.clock().steady_now() + std::chrono::milliseconds{timeout};
+            }
+            c.win_emu.yield_thread(c.vcpu, false);
+            return {};
         }
 
         BOOL handle_NtUserWaitMessage(const syscall_context& c)
@@ -6392,7 +7142,9 @@ namespace sogen
                 return FALSE;
             }
 
-            copy_message_text_result(c, message.message, message.w_param, message.l_param, message.ansi, message.scratch_text);
+            // ReplyMessage supplies an explicit LRESULT, not necessarily a character count.
+            copy_message_text_result(c, message.message, message.w_param, message.l_param, message.ansi, message.text,
+                                     std::numeric_limits<uint64_t>::max());
             complete_sent_window_message(c, message, result);
             return TRUE;
         }
@@ -6686,7 +7438,11 @@ namespace sogen
         }
 
         constexpr uint32_t k_display_bits_per_pixel = 32;
-        constexpr uint32_t k_display_frequency = 60;
+        constexpr DWORD dm_bitsperpel = 0x40000;
+        constexpr DWORD dm_pelswidth = 0x80000;
+        constexpr DWORD dm_pelsheight = 0x100000;
+        constexpr DWORD dm_displayflags = 0x200000;
+        constexpr DWORD dm_displayfrequency = 0x400000;
 
         NTSTATUS handle_NtUserEnumDisplaySettings(const syscall_context& c,
                                                   const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> device_name,
@@ -6706,17 +7462,13 @@ namespace sogen
 
             const auto fill_mode = [&](const uint32_t width, const uint32_t height) {
                 dev_mode.access([&](EMU_DEVMODEW& dm) {
-                    // Real EnumDisplaySettings fills the whole structure. Clear it first so fields the
-                    // caller did not initialize (notably dmDisplayFlags, which holds DM_INTERLACED) do
-                    // not leak stale stack data; DXVK rejects every mode whose dmDisplayFlags reports
-                    // an interlaced mode.
                     dm = EMU_DEVMODEW{};
                     dm.dmSize = sizeof(EMU_DEVMODEW);
-                    dm.dmFields = 0x5C0000; // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+                    dm.dmFields = dm_bitsperpel | dm_pelswidth | dm_pelsheight | dm_displayflags | dm_displayfrequency;
                     dm.dmPelsWidth = width;
                     dm.dmPelsHeight = height;
                     dm.dmBitsPerPel = k_display_bits_per_pixel;
-                    dm.dmDisplayFrequency = k_display_frequency;
+                    dm.dmDisplayFrequency = c.proc.display_refresh_rate;
                 });
             };
 
@@ -6761,10 +7513,7 @@ namespace sogen
             constexpr DWORD cds_updateregistry = 0x1;
             constexpr DWORD cds_test = 0x2;
             constexpr DWORD cds_noreset = 0x10000000;
-            constexpr DWORD dm_bitsperpel = 0x40000;
-            constexpr DWORD dm_pelswidth = 0x80000;
-            constexpr DWORD dm_pelsheight = 0x100000;
-            constexpr DWORD dm_displayfrequency = 0x400000;
+            constexpr DWORD dm_interlaced = 0x2;
 
             if (const auto name = device_name ? read_unicode_string(c.emu, device_name) : u""; !name.empty() && name != u"\\\\.\\DISPLAY1")
             {
@@ -6781,8 +7530,9 @@ namespace sogen
 
                 // A frequency of 0 or 1 asks for the display's default.
                 if (((mode.dmFields & dm_bitsperpel) != 0 && mode.dmBitsPerPel != k_display_bits_per_pixel) ||
+                    ((mode.dmFields & dm_displayflags) != 0 && (mode.u2.dmDisplayFlags & dm_interlaced) != 0) ||
                     ((mode.dmFields & dm_displayfrequency) != 0 && mode.dmDisplayFrequency > 1 &&
-                     mode.dmDisplayFrequency != k_display_frequency))
+                     mode.dmDisplayFrequency != c.proc.display_refresh_rate))
                 {
                     return disp_change_badmode;
                 }
@@ -7150,6 +7900,25 @@ namespace sogen
             return old_parent;
         }
 
+        BOOL continue_window_position_change(const syscall_context& c, const callback_id completion_id, window_position_state& state,
+                                             const window& win, const lresult last_result)
+        {
+            if (const auto step = next_window_activation_step(c, state.activation, last_result))
+            {
+                dispatch_window_step(c, completion_id, std::move(state), *step);
+                return {};
+            }
+
+            if (!state.message_queue.empty())
+            {
+                dispatch_next_message(c, completion_id, std::move(state), win, state.message_queue);
+                return {};
+            }
+
+            release_window_position_allocations(c, state);
+            return TRUE;
+        }
+
         BOOL begin_window_position_change(const syscall_context& c, const callback_id completion_id, const hwnd hWnd,
                                           const hwnd hwnd_insert_after, const int x, const int y, const int cx, const int cy,
                                           const UINT flags)
@@ -7172,6 +7941,7 @@ namespace sogen
 
             window_position_state state{};
             state.window_pos_alloc = c.emu.push_stack(position);
+            state.activation_window = (flags & SWP_NOACTIVATE) == 0 ? hWnd : 0;
 
             if ((flags & SWP_NOSENDCHANGING) == 0)
             {
@@ -7180,15 +7950,11 @@ namespace sogen
             }
             else
             {
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_set_window_position(c, *win, state, position);
-
-                if (state.message_queue.empty())
-                {
-                    release_window_position_allocations(c, state);
-                    return TRUE;
-                }
-
-                dispatch_next_message(c, completion_id, std::move(state), *win, state.message_queue);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
+                activate_requested_window(c, *win, state);
+                return continue_window_position_change(c, completion_id, state, *win, 0);
             }
 
             return {};
@@ -7207,17 +7973,13 @@ namespace sogen
             if (!state.position_applied)
             {
                 const auto position = resolve_window_position_callback(c, state.window_pos_alloc.address());
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_set_window_position(c, *win, state, position);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
+                activate_requested_window(c, *win, state);
             }
 
-            if (!state.message_queue.empty())
-            {
-                dispatch_next_message(c, completion_id, std::move(state), *win, state.message_queue);
-                return {};
-            }
-
-            release_window_position_allocations(c, state);
-            return TRUE;
+            return continue_window_position_change(c, completion_id, state, *win, c.get_callback_result<lresult>());
         }
 
         BOOL handle_NtUserSetWindowPos(const syscall_context& c, const hwnd hWnd, const hwnd hwnd_insert_after, const int x, const int y,
@@ -7296,38 +8058,66 @@ namespace sogen
             return batch_handle;
         }
 
-        BOOL advance_deferred_window_positions(const syscall_context& c, deferred_window_position_state& state)
+        void apply_deferred_window_positions(const syscall_context& c, deferred_window_position_state& state)
+        {
+            const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
+            state.changes.resize(state.positions.size());
+            for (size_t index = 0; index < state.positions.size(); ++index)
+            {
+                if (auto* win = c.proc.windows.get(state.positions[index].hwnd))
+                {
+                    apply_set_window_position(c, *win, state.changes[index], state.positions[index]);
+                }
+            }
+
+            allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
+        }
+
+        // win32kfull's xxxEndDeferWindowPosEx.
+        BOOL advance_deferred_window_positions(const syscall_context& c, deferred_window_position_state& state, const lresult last_result)
         {
             while (state.next_position < state.positions.size())
             {
                 const auto& position = state.positions[state.next_position++];
                 auto* win = c.proc.windows.get(position.hwnd);
-                if (!win)
+                if (win && (position.flags & SWP_NOSENDCHANGING) == 0)
                 {
-                    continue;
-                }
-
-                state.current_window = position.hwnd;
-                state.window_pos_alloc = c.emu.push_stack(position);
-                state.changed_window_pos_alloc = {};
-                state.message_queue.clear();
-                state.position_applied = false;
-
-                if ((position.flags & SWP_NOSENDCHANGING) == 0)
-                {
+                    state.window_pos_alloc = c.emu.push_stack(position);
                     dispatch_window_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, WM_WINDOWPOSCHANGING, 0,
                                             state.window_pos_alloc.address());
                     return {};
                 }
+            }
 
-                apply_set_window_position(c, *win, state, position);
-                if (!state.message_queue.empty())
+            if (state.changes.empty())
+            {
+                apply_deferred_window_positions(c, state);
+                if (const auto* activated = c.proc.windows.get(state.activation_window))
                 {
-                    dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, state.message_queue);
+                    start_window_activation(c, state.activation, *activated, 0);
+                }
+            }
+
+            if (const auto step = next_window_activation_step(c, state.activation, last_result))
+            {
+                dispatch_window_step(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *step);
+                return {};
+            }
+
+            for (; state.next_change < state.changes.size(); ++state.next_change)
+            {
+                auto& change = state.changes[state.next_change];
+                auto* win = c.proc.windows.get(state.positions[state.next_change].hwnd);
+                if (win && !change.message_queue.empty())
+                {
+                    dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, change.message_queue);
                     return {};
                 }
+            }
 
-                release_window_position_allocations(c, state);
+            for (auto& change : std::ranges::reverse_view(state.changes))
+            {
+                release_window_position_allocations(c, change);
             }
 
             return TRUE;
@@ -7344,60 +8134,200 @@ namespace sogen
 
             deferred_window_position_state state{};
             state.positions = std::move(batch->positions);
+            if (const auto activated = std::ranges::find_if(state.positions,
+                                                            [&](const EMU_WINDOWPOS& position) {
+                                                                return (position.flags & SWP_NOACTIVATE) == 0 &&
+                                                                       c.proc.windows.get(position.hwnd) != nullptr;
+                                                            });
+                activated != state.positions.end())
+            {
+                state.activation_window = activated->hwnd;
+            }
             c.proc.deferred_window_position_batches.erase(batch_handle);
-            return advance_deferred_window_positions(c, state);
+            return advance_deferred_window_positions(c, state, 0);
         }
 
         BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, const uint64_t /*batch_handle*/, const BOOL /*async*/)
         {
             auto& state = c.get_completion_state<deferred_window_position_state>();
-            auto* win = c.proc.windows.get(state.current_window);
-            if (!win)
+            if (state.changes.empty())
             {
-                release_window_position_allocations(c, state);
-                return advance_deferred_window_positions(c, state);
+                state.positions[state.next_position - 1] = resolve_window_position_callback(c, state.window_pos_alloc.address());
+                c.emu.pop_stack(state.window_pos_alloc);
             }
 
-            if (!state.position_applied)
-            {
-                const auto position = resolve_window_position_callback(c, state.window_pos_alloc.address());
-                apply_set_window_position(c, *win, state, position);
-            }
-
-            if (!state.message_queue.empty())
-            {
-                dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, state.message_queue);
-                return {};
-            }
-
-            release_window_position_allocations(c, state);
-            return advance_deferred_window_positions(c, state);
+            return advance_deferred_window_positions(c, state, c.get_callback_result<lresult>());
         }
 
-        BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, const hwnd hwnd)
+        BOOL continue_foreground_activation(const syscall_context& c, foreground_activation_state state)
         {
-            const auto* win = c.proc.windows.get(hwnd);
+            using phase = foreground_activation_state::phase;
+
+            const auto send = [&](const window* win, const UINT message, const wparam w_param, const lparam l_param = 0) {
+                if (!win || win->thread_id != c.thread().id)
+                {
+                    return false;
+                }
+                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *win, message, w_param, l_param);
+                return true;
+            };
+
+            const auto window_activation_word = [&](const window& win, const uint32_t action) {
+                return action | ((win.style & WS_MINIMIZE) != 0 ? 0x10000u : 0u);
+            };
+
+            while (const auto* target = c.proc.windows.get(state.target))
+            {
+                const bool changing_foreground = state.next == phase::deactivate_window || state.next == phase::change_foreground;
+                const auto expected = changing_foreground ? state.previous : state.target;
+                if (c.proc.foreground_window != expected)
+                {
+                    return c.proc.foreground_window == state.target;
+                }
+
+                switch (state.next)
+                {
+                case phase::deactivate_window:
+                    state.next = phase::change_foreground;
+                    if (const auto* previous = c.proc.windows.get(state.previous);
+                        previous && send(previous, WM_ACTIVATE, window_activation_word(*previous, WA_INACTIVE), state.target))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::change_foreground:
+                    c.win_emu.set_foreground_window(state.target, /*update_focus=*/false);
+                    state.next = phase::activate_application;
+                    break;
+                case phase::activate_application: {
+                    if (state.app_windows.empty())
+                    {
+                        state.next = phase::activate_frame;
+                        break;
+                    }
+                    const auto recipient = state.app_windows.back();
+                    state.app_windows.pop_back();
+                    if (send(c.proc.windows.get(recipient), WM_ACTIVATEAPP, TRUE))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                }
+                case phase::activate_frame:
+                    state.next = phase::activate_window;
+                    if (send(target, WM_NCACTIVATE, TRUE, state.previous))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::activate_window:
+                    state.next = phase::change_focus;
+                    if (send(target, WM_ACTIVATE, window_activation_word(*target, WA_ACTIVE), state.previous))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::change_focus: {
+                    if ((target->style & (WS_MINIMIZE | WS_DISABLED)) != 0)
+                    {
+                        return TRUE;
+                    }
+                    if (focus_is_within_target(c.proc, c.thread().focus_window, state.target))
+                    {
+                        return TRUE;
+                    }
+                    state.previous_focus = c.thread().focus_window;
+                    c.thread().set_focus_window(state.target);
+                    state.next = phase::notify_focus;
+                    if (send(c.proc.windows.get(state.previous_focus), WM_KILLFOCUS, state.target))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                }
+                case phase::notify_focus:
+                    state.next = phase::done;
+                    if (c.thread().focus_window == state.target && send(target, WM_SETFOCUS, state.previous_focus))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::done:
+                    return TRUE;
+                }
+            }
+            return FALSE;
+        }
+
+        BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, const hwnd window_handle)
+        {
+            const auto* win = c.proc.windows.get(window_handle);
             if (!win)
             {
                 set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
                 return FALSE;
             }
 
-            if ((win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0)
+            if (win->message_only || ((win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0))
             {
                 return FALSE;
             }
 
-            // win32kfull's xxxSetForegroundWindowWithOptions.
-            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
-            if (foreground == nullptr || foreground->thread_id != win->thread_id)
+            const auto previous = c.proc.foreground_window;
+            if (previous == window_handle)
+            {
+                c.win_emu.cancel_input_activations();
+                return TRUE;
+            }
+
+            const auto* foreground = c.proc.windows.get(previous);
+            if (!foreground || foreground->thread_id != win->thread_id)
             {
                 c.thread().foreground_activation_allowed = false;
+                c.thread().foreground_activation_allowed_by_hide = false;
                 c.proc.foreground_activation_allowed = false;
             }
 
-            c.win_emu.set_foreground_window(hwnd);
-            return TRUE;
+            // TODO: Queue activation, deactivation, and focus notifications on the threads that own the windows.
+            //       When either window belongs to a thread other than the caller, we currently update the foreground,
+            //       active window, and focus state immediately.
+            if (win->thread_id != c.thread().id || (foreground && foreground->thread_id != c.thread().id))
+            {
+                c.win_emu.set_foreground_window(window_handle);
+                return TRUE;
+            }
+
+            foreground_activation_state state{};
+            state.target = window_handle;
+            state.previous = previous;
+            if (foreground)
+            {
+                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *foreground, WM_NCACTIVATE, FALSE,
+                                        window_handle);
+                return FALSE;
+            }
+
+            for (const auto& candidate : c.proc.windows | std::views::values)
+            {
+                const bool is_child = (candidate.style & WS_CHILD) != 0 && (candidate.style & WS_POPUP) == 0;
+                if (candidate.thread_id == c.thread().id && !candidate.message_only && !is_child &&
+                    candidate.handle != c.proc.default_desktop_window_handle.bits)
+                {
+                    state.app_windows.push_back(candidate.handle);
+                }
+            }
+            state.next = foreground_activation_state::phase::change_foreground;
+            return continue_foreground_activation(c, std::move(state));
+        }
+
+        BOOL completion_NtUserSetForegroundWindow(const syscall_context& c)
+        {
+            auto& state = c.get_completion_state<foreground_activation_state>();
+            if (state.next == foreground_activation_state::phase::deactivate_window && !c.get_callback_result<uint64_t>())
+            {
+                return FALSE;
+            }
+            return continue_foreground_activation(c, std::move(state));
         }
 
         hwnd find_foreground_window(const syscall_context& c)
@@ -7431,30 +8361,20 @@ namespace sogen
         // window, so each message is only sent while its window exists and the focus change it reports is still current.
         hwnd continue_focus_change(const syscall_context& c, focus_change_state state)
         {
-            const auto& thread = c.thread();
-            const auto notifies = [&](const uint64_t window) -> const sogen::window* {
-                const auto* win = c.proc.windows.get(window);
-                return win && win->thread_id == thread.id && thread.focus_window == state.next ? win : nullptr;
-            };
-
-            if (!state.kill_focus_sent)
+            if (!std::exchange(state.kill_focus_sent, true))
             {
-                state.kill_focus_sent = true;
-                if (const auto* old_focus = notifies(state.previous))
+                if (const auto message = focus_message(c, WM_KILLFOCUS, state.previous, state.next))
                 {
-                    const auto new_focus = state.next;
-                    dispatch_window_message(c, callback_id::NtUserSetFocus, std::move(state), *old_focus, WM_KILLFOCUS, new_focus);
+                    dispatch_window_step(c, callback_id::NtUserSetFocus, std::move(state), *message);
                     return {};
                 }
             }
 
-            if (!state.set_focus_sent)
+            if (!std::exchange(state.set_focus_sent, true))
             {
-                state.set_focus_sent = true;
-                if (const auto* new_focus = notifies(state.next))
+                if (const auto message = focus_message(c, WM_SETFOCUS, state.previous, state.next))
                 {
-                    const auto old_focus = state.previous;
-                    dispatch_window_message(c, callback_id::NtUserSetFocus, std::move(state), *new_focus, WM_SETFOCUS, old_focus);
+                    dispatch_window_step(c, callback_id::NtUserSetFocus, std::move(state), *message);
                     return {};
                 }
             }
@@ -7557,10 +8477,7 @@ namespace sogen
             constexpr int gcl_style = -26;
             constexpr int gclp_wndproc = -24;
             constexpr int gclp_hmodule = -16;
-            constexpr int gclp_hicon = -14;
-            constexpr int gclp_hcursor = -12;
             constexpr int gclp_hbrbackground = -10;
-            constexpr int gclp_hiconsm = -34;
 
             switch (nIndex)
             {
@@ -7634,6 +8551,51 @@ namespace sogen
             dispatch_window_message(c, callback, std::move(state), *win, WM_STYLECHANGING,
                                     static_cast<uint64_t>(static_cast<int64_t>(nIndex)), address);
             return 0;
+        }
+
+        uint16_t handle_NtUserSetWindowWord(const syscall_context& c, const handle window_handle, const int index, const uint16_t value)
+        {
+            constexpr DWORD error_invalid_window_handle = 1400;
+            constexpr DWORD error_invalid_index = 1413;
+            auto* win = c.proc.windows.get(window_handle);
+            if (!win)
+            {
+                set_guest_last_error(c, error_invalid_window_handle);
+                return 0;
+            }
+
+            if (index == GWL_STYLE)
+            {
+                const auto previous = static_cast<uint16_t>(win->style);
+                win->style = (win->style & 0xFFFF0000u) | value;
+                win->guest.access([&](USER_WINDOW& guest) { guest.dwStyle = win->style; });
+                return previous;
+            }
+
+            if (index == GWLP_USERDATA)
+            {
+                uint16_t previous{};
+                win->guest.access([&](USER_WINDOW& guest) {
+                    previous = static_cast<uint16_t>(guest.userData);
+                    const auto updated = static_cast<int32_t>((guest.userData & 0xFFFF0000u) | value);
+                    guest.userData = static_cast<uint64_t>(updated);
+                });
+                return previous;
+            }
+
+            const auto guest = win->guest.read();
+            const auto offset = static_cast<uint32_t>(index);
+            if (index < 0 || offset < guest.wndExtraOffset || (offset - guest.wndExtraOffset) + sizeof(value) > guest.cbWndExtra ||
+                !guest.pExtraBytes)
+            {
+                set_guest_last_error(c, error_invalid_index);
+                return 0;
+            }
+
+            const auto address = guest.pExtraBytes + (offset - guest.wndExtraOffset);
+            const auto previous = c.win_emu.memory.read_memory<uint16_t>(address);
+            c.win_emu.memory.write_memory(address, value);
+            return previous;
         }
 
         emulator_pointer handle_NtUserSetWindowLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
@@ -8293,12 +9255,12 @@ namespace sogen
             } internal_path{};
 
             internal_path.flags = 0x2000000000020003ULL;
-            internal_path.adapterId = {.LowPart = 0x1000, .HighPart = 0};
+            internal_path.adapterId = dxgk_state::warp_adapter_luid;
             internal_path.sourceId = 0;
             internal_path.targetId = 0;
             internal_path.targetSignalInfo.pixelRate = 148500000;
             internal_path.targetSignalInfo.hSyncFreq = {.Numerator = 67500, .Denominator = 1};
-            internal_path.targetSignalInfo.vSyncFreq = {.Numerator = 60, .Denominator = 1};
+            internal_path.targetSignalInfo.vSyncFreq = {.Numerator = c.proc.display_refresh_rate, .Denominator = 1};
             internal_path.targetSignalInfo.activeSize = {.cx = c.proc.display_width, .cy = c.proc.display_height};
             internal_path.targetSignalInfo.totalSize = {.cx = 2200, .cy = 1125};
             internal_path.targetSignalInfo.scanLineOrdering = 1; // PROGRESSIVE
@@ -8382,7 +9344,7 @@ namespace sogen
                 const emulator_object<EMU_DISPLAYCONFIG_GET_SOURCE_FROM_HASH> source_from_hash{c.emu, packet};
 
                 source_from_hash.access([](EMU_DISPLAYCONFIG_GET_SOURCE_FROM_HASH& req) {
-                    req.adapterId = {.LowPart = 0x1000, .HighPart = 0}; // Must match k_dxgk_adapter_luid!
+                    req.adapterId = dxgk_state::warp_adapter_luid;
                     req.sourceId = 0;
                 });
 
@@ -8398,8 +9360,7 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO> display_info{c.emu, packet};
 
                 display_info.access([](EMU_GET_DISPLAY_INFO& info) {
-                    const bool known_adapter =
-                        info.adapterId.LowPart == 0x1000 && info.adapterId.HighPart == 0; // Must match k_dxgk_adapter_luid!
+                    const bool known_adapter = dxgk_state::is_warp_adapter_luid(info.adapterId);
 
                     if (!known_adapter)
                     {
@@ -8435,9 +9396,8 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO_EX> display_info{c.emu, packet};
 
                 display_info.access([&](EMU_GET_DISPLAY_INFO_EX& info) {
-                    const bool known_adapter =
-                        info.adapterId.LowPart == 0x1000 && info.adapterId.HighPart == 0; // Must match k_dxgk_adapter_luid!
-                    const bool known_source = info.sourceId == 0;
+                    const bool known_adapter = dxgk_state::is_warp_adapter_luid(info.adapterId);
+                    const bool known_source = info.sourceId == 0 || info.sourceId == std::numeric_limits<UINT32>::max();
 
                     info.FailurePoint = 0;
 
@@ -8446,14 +9406,21 @@ namespace sogen
                         return;
                     }
 
-                    info.VendorID = emulated_display::vendor_id;
-                    info.DeviceID = emulated_display::device_id;
-                    info.SubSysID0 = 0;
-                    info.SubSysID1 = 0;
-                    info.RevisionID = emulated_display::revision_id;
-                    info.WddmVersion = 2700;
+                    const auto fill_block = [](EMU_DISPLAY_INFO_DEVICE_BLOCK& block) {
+                        block.Valid = 3;
+                        block.VendorID = emulated_display::vendor_id;
+                        block.DeviceID = emulated_display::device_id;
+                        block.SubSystemVendorID = 0;
+                        block.SubSystemID = 0;
+                        block.RevisionID = emulated_display::revision_id;
+                        block.WddmVersion = 3200;
 
-                    utils::string::copy(info.AdapterDesc, emulated_display::description);
+                        utils::string::copy(block.AdapterDesc, emulated_display::description);
+                        utils::string::copy(block.AdapterDevicePath, emulated_display::interface_path);
+                    };
+
+                    fill_block(info.DisplayAdapter);
+                    fill_block(info.RenderAdapter);
 
                     info.DisplayLeft = 0;
                     info.DisplayTop = 0;
@@ -9689,9 +10656,15 @@ namespace sogen
             return 500;
         }
 
-        uint32_t handle_NtUserGetCaretBlinkTime()
+        uint32_t handle_NtUserGetCaretBlinkTime(const syscall_context& c)
         {
-            return 530;
+            return c.proc.accessibility.caret_blink_time;
+        }
+
+        BOOL handle_NtUserSetCaretBlinkTime(const syscall_context& c, const uint32_t milliseconds)
+        {
+            c.proc.accessibility.caret_blink_time = milliseconds;
+            return TRUE;
         }
 
         BOOL handle_NtUserFlashWindowEx()
@@ -10022,19 +10995,9 @@ namespace sogen
                 return static_cast<LONG>((static_cast<int64_t>(value) * dpi + k_default_dpi / 2) / k_default_dpi);
             }
 
-            // The metrics and logfonts a Windows 11 desktop reports at 96 DPI.
-            void fill_ui_logfont(EMU_LOGFONTW& font, const uint32_t dpi)
-            {
-                font.lfHeight = -static_cast<LONG>(9ull * dpi / 72ull);
-                font.lfWeight = FW_NORMAL;
-                font.lfCharSet = DEFAULT_CHARSET;
-                std::ranges::copy(u"Segoe UI", font.lfFaceName);
-            }
-
             BOOL write_icontitle_logfont(const syscall_context& c, const emulator_pointer value, const uint32_t dpi)
             {
-                EMU_LOGFONTW font{};
-                fill_ui_logfont(font, dpi);
+                const auto font = system_parameters::ui_font(dpi);
                 return write_output(c, value, &font, sizeof(font));
             }
 
@@ -10045,7 +11008,7 @@ namespace sogen
                 metrics.iHorzSpacing = scale_to_dpi(75, dpi);
                 metrics.iVertSpacing = scale_to_dpi(75, dpi);
                 metrics.iTitleWrap = TRUE;
-                fill_ui_logfont(metrics.lfFont, dpi);
+                metrics.lfFont = system_parameters::ui_font(dpi);
                 return write_output(c, value, &metrics, sizeof(metrics));
             }
 
@@ -10072,11 +11035,12 @@ namespace sogen
                 metrics.iMenuWidth = scale_to_dpi(19, dpi);
                 metrics.iMenuHeight = scale_to_dpi(19, dpi);
                 metrics.iPaddedBorderWidth = padded_border_width;
-                fill_ui_logfont(metrics.lfCaptionFont, dpi);
-                fill_ui_logfont(metrics.lfSmCaptionFont, dpi);
-                fill_ui_logfont(metrics.lfMenuFont, dpi);
-                fill_ui_logfont(metrics.lfStatusFont, dpi);
-                fill_ui_logfont(metrics.lfMessageFont, dpi);
+                const auto font = system_parameters::ui_font(dpi);
+                metrics.lfCaptionFont = font;
+                metrics.lfSmCaptionFont = font;
+                metrics.lfMenuFont = font;
+                metrics.lfStatusFont = font;
+                metrics.lfMessageFont = font;
 
                 return write_output(c, value, &metrics, length);
             }
@@ -10813,6 +11777,24 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL handle_NtUserRegisterPointerDeviceNotifications(const syscall_context& c, const hwnd window, const BOOL /*notify_range*/)
+        {
+            auto* win = c.proc.windows.get(window);
+            if (!win)
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return FALSE;
+            }
+
+            if (win->pointer_device_notifications_registered)
+            {
+                return FALSE;
+            }
+
+            win->pointer_device_notifications_registered = true;
+            return TRUE;
+        }
+
         BOOL handle_NtUserGetGUIThreadInfo(const syscall_context& c, const uint32_t thread_id, const emulator_pointer info_address)
         {
             if (info_address == 0)
@@ -10882,9 +11864,51 @@ namespace sogen
             return FALSE;
         }
 
-        BOOL handle_NtUserHwndQueryRedirectionInfo()
+        BOOL handle_NtUserHwndQueryRedirectionInfo(const syscall_context& c, const hwnd window, const uint32_t flags,
+                                                   const emulator_pointer info_pointer, const emulator_pointer size_pointer)
         {
-            return FALSE;
+            struct redirection_info
+            {
+                uint32_t format;
+                uint32_t flags;
+                uint64_t surface_context;
+                uint64_t surface_id;
+                uint64_t shared_surface_handle;
+            };
+
+            static_assert(sizeof(redirection_info) == 32);
+
+            const auto* win = c.proc.windows.get(window);
+            if (flags != 0 || !win || !win->host_surface_window || !c.proc.is_window_effectively_visible(window))
+            {
+                return FALSE;
+            }
+
+            const emulator_object<uint32_t> size(c.emu, size_pointer);
+            const emulator_object<redirection_info> info(c.emu, info_pointer);
+            const auto requested_size = size.try_read();
+            if (!requested_size || *requested_size < sizeof(redirection_info) || !info)
+            {
+                return FALSE;
+            }
+
+            constexpr uint32_t kDxgiFormatB8G8R8A8Unorm = 87;
+            constexpr uint32_t kSharedSurfaceHandleTag = 0x80000000;
+            const auto surface_id = static_cast<uint32_t>(window);
+            const auto shared_surface_handle = static_cast<uint64_t>(kSharedSurfaceHandleTag | (surface_id & 0x7FFFFFFFu));
+
+            if (!info.try_write({
+                    .format = kDxgiFormatB8G8R8A8Unorm,
+                    .flags = 8,
+                    .surface_context = 0,
+                    .surface_id = window,
+                    .shared_surface_handle = shared_surface_handle,
+                }))
+            {
+                return FALSE;
+            }
+
+            return static_cast<BOOL>(size.try_write(sizeof(redirection_info)));
         }
 
         BOOL handle_NtUserEnableNonClientDpiScaling()
@@ -11008,6 +12032,10 @@ namespace sogen
             surface.width = surface_width;
             surface.height = surface_height;
             surface.pixels.assign(static_cast<size_t>(surface_width) * surface_height, 0);
+            if (!c.proc.is_surface_root(*win))
+            {
+                surface.presented_rects = {{.left = 0, .top = 0, .right = win->client_width(), .bottom = win->client_height()}};
+            }
 
             for (uint32_t row = 0; row < surface_height; ++row)
             {

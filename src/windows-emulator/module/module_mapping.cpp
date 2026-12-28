@@ -558,8 +558,7 @@ namespace sogen
             {
                 const auto relocation = read_mapped_object<IMAGE_BASE_RELOCATION>(memory, binary.image_base + relocation_offset);
 
-                if (relocation.VirtualAddress <= 0 || relocation.SizeOfBlock <= sizeof(IMAGE_BASE_RELOCATION) ||
-                    relocation.SizeOfBlock > relocation_end - relocation_offset)
+                if (relocation.SizeOfBlock <= sizeof(IMAGE_BASE_RELOCATION) || relocation.SizeOfBlock > relocation_end - relocation_offset)
                 {
                     break;
                 }
@@ -1201,6 +1200,7 @@ namespace sogen
         binary.machine = static_cast<uint16_t>(nt_headers.FileHeader.Machine);
         binary.characteristics = nt_headers.FileHeader.Characteristics;
         binary.dll_characteristics = optional_header.DllCharacteristics;
+        binary.subsystem = optional_header.Subsystem;
         binary.subsystem_major_version = optional_header.MajorSubsystemVersion;
         binary.size_of_stack_reserve = optional_header.SizeOfStackReserve;
         binary.size_of_stack_commit = optional_header.SizeOfStackCommit;
@@ -1328,6 +1328,7 @@ namespace sogen
             binary.machine = static_cast<uint16_t>(nt_headers.FileHeader.Machine);
             binary.characteristics = nt_headers.FileHeader.Characteristics;
             binary.dll_characteristics = optional_header.DllCharacteristics;
+            binary.subsystem = optional_header.Subsystem;
             binary.subsystem_major_version = optional_header.MajorSubsystemVersion;
             binary.size_of_stack_reserve = optional_header.SizeOfStackReserve;
             binary.size_of_stack_commit = optional_header.SizeOfStackCommit;

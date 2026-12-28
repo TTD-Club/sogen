@@ -5,6 +5,7 @@
 
 #include "memory_manager.hpp"
 #include "memory_utils.hpp"
+#include "code_page.hpp"
 #include "address_utils.hpp"
 #include "x86_register.hpp"
 #include "segment_utils.hpp"
@@ -12,6 +13,7 @@
 #include <utils/time.hpp>
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -460,7 +462,8 @@ namespace sogen
         });
     }
 
-    inline std::u16string read_large_string(const emulator_object<LARGE_STRING> str_obj, const size_t index = 0)
+    inline std::u16string read_large_string(const emulator_object<LARGE_STRING> str_obj, const code_page& ansi_code_page,
+                                            const size_t index = 0)
     {
         if (!str_obj)
         {
@@ -474,10 +477,11 @@ namespace sogen
         }
 
         const auto ansi_string = read_string<char>(*str_obj.get_memory_interface(), str.Buffer, str.Length);
-        return cp1252_to_u16(ansi_string);
+        return ansi_code_page.decode(ansi_string);
     }
 
-    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index,
+                                                       const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         switch (index)
         {
@@ -489,19 +493,22 @@ namespace sogen
             return emu.reg(x86_register::r8);
         case 3:
             return emu.reg(x86_register::r9);
-        default:
-            return emu.read_stack(index + 1);
+        default: {
+            const auto stack = argument_stack_pointer ? *argument_stack_pointer : emu.read_stack_pointer();
+            return emu.read_memory<uint64_t>(stack + (index + 1) * sizeof(uint64_t));
+        }
         }
     }
 
-    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index,
+                                                      const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         if (index == 0)
         {
             return emu.reg(x86_register::r10);
         }
 
-        return get_function_argument_x64_fastcall(emu, index);
+        return get_function_argument_x64_fastcall(emu, index, argument_stack_pointer);
     }
 
     inline bool is_32bit_code_segment(x86_64_cpu& emu)

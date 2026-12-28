@@ -368,8 +368,8 @@ namespace sogen
                 return std::nullopt;
             }
 
-            // What the host knows of an open file or directory: a file through its stream, a directory by its path (left
-            // empty where that fails, as for a volume).
+            // What the host knows of an open file or directory: a file through its stream, a directory by its path while that
+            // still leads to the directory opened, else as it was then (left empty without either, as for a volume).
             bool stat_open_file(const file& f, struct compat_stat& file_stat)
             {
                 if (f.handle)
@@ -384,7 +384,13 @@ namespace sogen
                     return true;
                 }
 
-                if (!compat_stat(f.host_path, &file_stat))
+                const auto opened = f.handle.stat();
+                const auto found = compat_stat(f.host_path, &file_stat);
+                if (opened && (!found || file_stat.st_ino != opened->st_ino || file_stat.st_dev != opened->st_dev))
+                {
+                    file_stat = *opened;
+                }
+                else if (!found)
                 {
                     constexpr uint32_t writable_directory = S_IFDIR | 0700;
                     file_stat = {};
@@ -563,6 +569,119 @@ namespace sogen
                 f.handle.mark_delete_pending(posix_semantics);
                 return STATUS_SUCCESS;
             }
+
+            NTSTATUS parse_file_id(const std::u16string_view name, uint64_t& file_id)
+            {
+                constexpr size_t id_chars = sizeof(uint64_t) / sizeof(char16_t);
+
+                if (name.empty())
+                {
+                    return STATUS_OBJECT_NAME_INVALID;
+                }
+
+                const size_t leading_chars = name.size() % id_chars == 1 ? 1 : 0;
+                const auto id_part = name.substr(leading_chars);
+                if (id_part.size() != id_chars && id_part.size() != 2 * id_chars)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                std::array<uint64_t, 2> id{};
+                std::memcpy(id.data(), id_part.data(), id_part.size() * sizeof(char16_t));
+
+                if (id[1] != 0)
+                {
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+
+                if (id[0] == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                file_id = id[0];
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS validate_object_name_length(const syscall_context& c, const OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>& attributes)
+            {
+                constexpr USHORT rejected_name_length = 0xFFFE;
+
+                const auto name = emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>>{c.emu, attributes.ObjectName}.try_read();
+                if (name && (name->Length % sizeof(char16_t) != 0 || name->Length == rejected_name_length))
+                {
+                    return STATUS_OBJECT_NAME_INVALID;
+                }
+
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS resolve_file_id_name(const syscall_context& c, const OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>& attributes,
+                                          std::u16string& filename)
+            {
+                char drive{};
+                if (attributes.RootDirectory)
+                {
+                    const auto* volume = c.proc.files.get(attributes.RootDirectory);
+                    if (!volume)
+                    {
+                        handle hint{};
+                        hint.bits = attributes.RootDirectory;
+                        return c.proc.reference_of(hint) ? STATUS_OBJECT_TYPE_MISMATCH : STATUS_INVALID_HANDLE;
+                    }
+
+                    drive = static_cast<char>('a' + volume->drive_number - 1);
+                }
+
+                const auto name = emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>>{c.emu, attributes.ObjectName}.try_read();
+                if (!name)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                std::u16string text(name->Length / sizeof(char16_t), u'\0');
+                if (!text.empty() && !c.emu.try_read_memory(name->Buffer, text.data(), text.size() * sizeof(char16_t)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                std::u16string_view ntfs_name = text;
+                if (!attributes.RootDirectory)
+                {
+                    constexpr std::u16string_view dos_device_prefix = u"\\??\\";
+                    constexpr size_t drive_prefix_chars = dos_device_prefix.size() + 2;
+
+                    if (!ntfs_name.starts_with(dos_device_prefix) || ntfs_name.size() <= drive_prefix_chars ||
+                        ntfs_name[drive_prefix_chars - 1] != u':' || ntfs_name[drive_prefix_chars] != u'\\')
+                    {
+                        return STATUS_OBJECT_PATH_SYNTAX_BAD;
+                    }
+
+                    const auto letter = ntfs_name[drive_prefix_chars - 2] | 0x20;
+                    if (letter < u'a' || letter > u'z')
+                    {
+                        return STATUS_OBJECT_PATH_SYNTAX_BAD;
+                    }
+
+                    drive = static_cast<char>(letter);
+                    ntfs_name.remove_prefix(drive_prefix_chars);
+                }
+
+                uint64_t file_id{};
+                if (const auto status = parse_file_id(ntfs_name, file_id); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                const auto path = c.win_emu.file_sys.find_by_file_id(drive, file_id);
+                if (!path)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                filename = path->to_spelled_unc_path();
+                return STATUS_SUCCESS;
+            }
         }
 
         NTSTATUS handle_NtGetCachedSigningLevel(const syscall_context&, handle, emulator_object<ULONG>, emulator_object<UCHAR>, uint64_t,
@@ -675,6 +794,28 @@ namespace sogen
                 return STATUS_ACCESS_DENIED;
             }
 
+            if (info_class == FileShortNameInformation)
+            {
+                if (length < sizeof(FILE_NAME_INFORMATION))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                if (!(f->access_mask & (DELETE | GENERIC_ALL)))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+
+                const auto info = emulator_object<FILE_NAME_INFORMATION>{c.emu, file_information}.try_read();
+                if (!info)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                // The guest filesystem does not generate short-name aliases to remove.
+                return info->FileNameLength == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+            }
+
             if (info_class == FileBasicInformation)
             {
                 if (length < sizeof(FILE_BASIC_INFORMATION))
@@ -709,6 +850,38 @@ namespace sogen
                     {
                         return STATUS_ACCESS_DENIED;
                     }
+                }
+
+                return STATUS_SUCCESS;
+            }
+
+            if (info_class == FileStorageReserveIdInformation)
+            {
+                if (length < sizeof(FILE_STORAGE_RESERVE_ID_INFORMATION))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                if (!(f->access_mask & (FILE_WRITE_ATTRIBUTES | GENERIC_WRITE | GENERIC_ALL)))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+
+                const auto info = emulator_object<FILE_STORAGE_RESERVE_ID_INFORMATION>{c.emu, file_information}.try_read();
+                if (!info)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                if (info->StorageReserveId >= StorageReserveIdMax)
+                {
+                    constexpr NTSTATUS storage_reserve_id_invalid{0xC00004AD};
+                    return storage_reserve_id_invalid;
+                }
+
+                if (io_status_block && !io_status_block.try_write({}))
+                {
+                    return STATUS_ACCESS_VIOLATION;
                 }
 
                 return STATUS_SUCCESS;
@@ -962,8 +1135,7 @@ namespace sogen
                 const windows_path file_path{f->name};
                 for (const auto& view : c.proc.file_section_views | std::views::values)
                 {
-                    if (windows_path{view.file_name} == file_path &&
-                        static_cast<uint64_t>(info.EndOfFile.QuadPart) < view.offset + view.length)
+                    if (windows_path{view.file_name} == file_path && static_cast<uint64_t>(info.EndOfFile.QuadPart) < view.section_size)
                     {
                         return status_user_mapped_file;
                     }
@@ -1091,6 +1263,21 @@ namespace sogen
             }
 
             return convert_timespec_to_filetime(ts);
+        }
+
+        LONGLONG file_allocation_size(const LONGLONG end_of_file)
+        {
+            return static_cast<LONGLONG>(align_up(end_of_file, 512));
+        }
+
+        void fill_network_open_information(FILE_NETWORK_OPEN_INFORMATION& info, const struct compat_stat& file_stat,
+                                           const bool deterministic)
+        {
+            info.CreationTime = get_file_time(deterministic, file_stat.st_ctimespec);
+            info.LastAccessTime = get_file_time(deterministic, file_stat.st_atimespec);
+            info.LastWriteTime = get_file_time(deterministic, file_stat.st_mtimespec);
+            info.ChangeTime = info.LastWriteTime;
+            info.FileAttributes = host_file_attributes(file_stat);
         }
 
         std::vector<file_entry> scan_directory(const file_system& file_sys, const windows_path& win_path,
@@ -1360,7 +1547,8 @@ namespace sogen
                 return STATUS_INVALID_INFO_CLASS;
             }
 
-            if (info_class == FileCompressionInformation && length < sizeof(FILE_COMPRESSION_INFORMATION))
+            if ((info_class == FileCompressionInformation && length < sizeof(FILE_COMPRESSION_INFORMATION)) ||
+                (info_class == FileNetworkOpenInformation && length < sizeof(FILE_NETWORK_OPEN_INFORMATION)))
             {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -1597,6 +1785,33 @@ namespace sogen
                 return ret(STATUS_SUCCESS, required_length);
             }
 
+            if (info_class == FileStorageReserveIdInformation || info_class == FileNetworkOpenInformation)
+            {
+                if (!(f->access_mask & (FILE_READ_ATTRIBUTES | GENERIC_READ | GENERIC_ALL)))
+                {
+                    return ret(STATUS_ACCESS_DENIED);
+                }
+
+                if (info_class == FileNetworkOpenInformation)
+                {
+                    struct compat_stat file_stat{};
+                    if (!stat_open_file(*f, file_stat))
+                    {
+                        return ret(STATUS_INVALID_HANDLE);
+                    }
+
+                    FILE_NETWORK_OPEN_INFORMATION info{};
+                    fill_network_open_information(info, file_stat, c.win_emu.uses_relative_time());
+                    info.FileAttributes = with_reparse_attribute(info.FileAttributes, reparse_tag_at(c, f->name));
+                    info.EndOfFile.QuadPart = f->is_directory() ? 0LL : static_cast<LONGLONG>(file_stat.st_size);
+                    info.AllocationSize.QuadPart = file_allocation_size(info.EndOfFile.QuadPart);
+                    return write_information(file_information, &info, sizeof(info));
+                }
+
+                const FILE_STORAGE_RESERVE_ID_INFORMATION info{StorageReserveIdNone};
+                return write_information(file_information, &info, sizeof(info));
+            }
+
             if (info_class == FileCompressionInformation)
             {
                 FILE_COMPRESSION_INFORMATION info{};
@@ -1696,39 +1911,6 @@ namespace sogen
                 return ret(STATUS_SUCCESS, required_length);
             }
 
-            if (info_class == FileNetworkOpenInformation)
-            {
-                constexpr auto required_length = sizeof(FILE_NETWORK_OPEN_INFORMATION);
-                if (length < required_length)
-                {
-                    return ret(STATUS_INFO_LENGTH_MISMATCH);
-                }
-
-                struct compat_stat file_stat{};
-                if (!stat_open_file(*f, file_stat))
-                {
-                    return STATUS_INVALID_HANDLE;
-                }
-
-                const auto deterministic_time = c.win_emu.uses_relative_time();
-
-                FILE_NETWORK_OPEN_INFORMATION info{};
-                info.CreationTime = get_file_time(deterministic_time, file_stat.st_ctimespec);
-                info.LastAccessTime = get_file_time(deterministic_time, file_stat.st_atimespec);
-                info.LastWriteTime = get_file_time(deterministic_time, file_stat.st_mtimespec);
-                info.ChangeTime = info.LastWriteTime;
-                info.FileAttributes = with_reparse_attribute(host_file_attributes(file_stat), reparse_tag_at(c, f->name));
-
-                if (f->handle)
-                {
-                    info.EndOfFile.QuadPart = f->handle.size();
-                    info.AllocationSize.QuadPart = static_cast<LONGLONG>(align_up(info.EndOfFile.QuadPart, 512));
-                }
-
-                c.emu.write_memory(file_information, info);
-                return ret(STATUS_SUCCESS, required_length);
-            }
-
             const auto all_info = info_class == FileAllInformation;
             size_t all_length = 0;
 
@@ -1803,7 +1985,7 @@ namespace sogen
                 if (f->handle)
                 {
                     i.EndOfFile.QuadPart = f->handle.size();
-                    i.AllocationSize.QuadPart = static_cast<LONGLONG>(align_up(i.EndOfFile.QuadPart, 512));
+                    i.AllocationSize.QuadPart = file_allocation_size(i.EndOfFile.QuadPart);
                 }
 
                 info.write(i);
@@ -2140,7 +2322,7 @@ namespace sogen
 
                 const auto file_size = is_directory ? 0LL : file_stat.st_size;
                 i.EndOfFile.QuadPart = file_size;
-                i.AllocationSize.QuadPart = static_cast<LONGLONG>(align_up(file_size, 512));
+                i.AllocationSize.QuadPart = file_allocation_size(file_size);
 
                 c.emu.write_memory(file_information, i);
 
@@ -2516,10 +2698,28 @@ namespace sogen
 
                 if (cancelled != 0)
                 {
-                    c.win_emu.wake_idle_vcpu();
+                    c.win_emu.wake_idle_vcpus(c.win_emu.ready_unlisted_waiters(directory));
                 }
 
                 return cancelled;
+            }
+
+            // On Windows the file cache and the file's mapped views share pages, so a write shows in its views.
+            void write_to_mapped_views(const syscall_context& c, const guest_file& file, const int64_t position,
+                                       const std::span<const std::byte> written)
+            {
+                if (written.empty() || position < 0 || !c.proc.section_views.has_file_storages())
+                {
+                    return;
+                }
+
+                const auto identity = file.get_identity();
+                const auto info = file.stat();
+                if (identity && info)
+                {
+                    c.proc.section_views.write_file_storage(*identity, static_cast<uint64_t>(position), written,
+                                                            section_view_manager::get_file_stamp(*info));
+                }
             }
         }
 
@@ -2677,9 +2877,12 @@ namespace sogen
                 }
             }
 
-            const auto bytes_written = f->handle.write(std::as_bytes(std::span(temp_buffer)));
+            const auto position = f->handle.tell();
+            const auto data = std::as_bytes(std::span(temp_buffer));
+            const auto bytes_written = f->handle.write(data);
             const auto flushed = f->handle.flush();
             const auto status = flushed && bytes_written == temp_buffer.size() ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            write_to_mapped_views(c, f->handle, position, data.first(bytes_written));
 
             if (io_status_block)
             {
@@ -2734,8 +2937,11 @@ namespace sogen
                 }
             }
 
-            const auto bytes_written = destination->handle.write(std::as_bytes(std::span(temp_buffer).first(bytes_read)));
+            const auto position = destination->handle.tell();
+            const auto chunk = std::as_bytes(std::span(temp_buffer).first(bytes_read));
+            const auto bytes_written = destination->handle.write(chunk);
             (void)destination->handle.flush();
+            write_to_mapped_views(c, destination->handle, position, chunk.first(bytes_written));
 
             if (io_status_block)
             {
@@ -3077,8 +3283,30 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            const auto attributes = object_attributes.read();
-            auto filename = read_unicode_string(c.emu, attributes.ObjectName);
+            auto attributes = object_attributes.read();
+            if (attributes.ObjectName)
+            {
+                if (const auto status = validate_object_name_length(c, attributes); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+            }
+
+            std::u16string filename{};
+
+            if (create_options & FILE_OPEN_BY_FILE_ID)
+            {
+                if (const auto status = resolve_file_id_name(c, attributes, filename); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                attributes.RootDirectory = 0;
+            }
+            else
+            {
+                filename = read_unicode_string(c.emu, attributes.ObjectName);
+            }
 
             // \DosDevices\ is another name of \??\ (WaitNamedPipe opens \DosDevices\pipe\).
             if (constexpr std::u16string_view dos_devices = u"\\DosDevices\\";
@@ -3524,16 +3752,11 @@ namespace sogen
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
 
-            const auto& file_stat = *file_stat_result;
-
             file_information.access([&](FILE_NETWORK_OPEN_INFORMATION& info) {
-                info.CreationTime = get_file_time(c.win_emu.uses_relative_time(), file_stat.st_ctimespec);
-                info.LastAccessTime = get_file_time(c.win_emu.uses_relative_time(), file_stat.st_atimespec);
-                info.LastWriteTime = get_file_time(c.win_emu.uses_relative_time(), file_stat.st_mtimespec);
-                info.AllocationSize.QuadPart = static_cast<LONGLONG>(file_stat.st_size);
-                info.EndOfFile.QuadPart = static_cast<LONGLONG>(file_stat.st_size);
-                info.ChangeTime = info.LastWriteTime;
-                info.FileAttributes = with_reparse_attribute(host_file_attributes(file_stat), reparse_tag_at(c, filename));
+                fill_network_open_information(info, *file_stat_result, c.win_emu.uses_relative_time());
+                info.EndOfFile.QuadPart = static_cast<LONGLONG>(file_stat_result->st_size);
+                info.AllocationSize = info.EndOfFile;
+                info.FileAttributes = with_reparse_attribute(info.FileAttributes, reparse_tag_at(c, filename));
             });
 
             return STATUS_SUCCESS;
@@ -4150,7 +4373,7 @@ namespace sogen
                 }
 
                 c.win_emu.log.warn("NtFsControlFile on non-device handle (control code 0x%X)\n", static_cast<uint32_t>(fs_control_code));
-                return STATUS_INVALID_HANDLE;
+                return c.proc.files.get(file_handle) ? STATUS_INVALID_DEVICE_REQUEST : STATUS_INVALID_HANDLE;
             }
 
             if (event.bits != 0 && !event.value.is_pseudo)

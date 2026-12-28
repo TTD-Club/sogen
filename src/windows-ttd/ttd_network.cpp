@@ -206,7 +206,8 @@ namespace sogen::ttd
             answer result{.value = size};
             if (size > 0)
             {
-                result.data.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(std::min(static_cast<size_t>(size), data.size())));
+                result.data.assign(data.begin(),
+                                   data.begin() + static_cast<std::ptrdiff_t>(std::min(static_cast<size_t>(size), data.size())));
             }
             return result;
         }

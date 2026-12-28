@@ -73,6 +73,17 @@ namespace sogen
         }
 #endif
 
+        bool is_gpu_bridge_disabled()
+        {
+            const char* env = std::getenv("SOGEN_DISABLE_GPU");
+            if (env == nullptr || env[0] == '\0')
+            {
+                return false;
+            }
+            const std::string_view value{env};
+            return value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES";
+        }
+
         // Host endpoint of the GPU paravirtualization bridge. The guest reaches it by opening
         // \\.\SogenGpu and issuing IOCTLs; each control code maps to one bridge command, with the
         // payload carried in the input/output buffers. Real Vulkan objects live on the host (behind
@@ -88,18 +99,34 @@ namespace sogen
             ~gpu_bridge_device() override
             {
                 this->release_command_ring();
+                if (this->emulator_)
+                {
+                    this->release_guest_mappings(*this->emulator_);
+                }
+            }
+
+            void create(windows_emulator& win_emu, const io_device_creation_data&) override
+            {
+                this->emulator_ = &win_emu;
             }
 
             NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override
             {
-                // The bridge thread runs the command ring without the kernel lock; vulkan_ is shared with it under this.
-                const std::scoped_lock bridge(this->bridge_mutex_);
-                this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
-                this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
-
-                // A call answers as of everything the guest did before it, including the records it queued.
+                // The bridge thread runs the command ring without the kernel lock; vulkan_ is shared with it under this. A call
+                // that only reads a fence's or a semaphore's state shares nothing with the records, which never touch either
+                // nor the tables they are looked up in, so it neither waits for the bridge thread nor runs the queued records:
+                // a failed record is reported at the next submission. The call that made the fence or semaphore loaded vulkan_.
+                std::unique_lock bridge(this->bridge_mutex_, std::defer_lock);
                 if (queued_records_can_change_the_answer(context.io_control_code))
                 {
+                    bridge.lock();
+                    if (!is_gpu_bridge_disabled())
+                    {
+                        this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                    }
+                    this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
+
+                    // A call answers as of everything the guest did before it, including the records it queued.
                     this->run_command_ring(win_emu);
                 }
 
@@ -530,12 +557,13 @@ namespace sogen
                 buffer.read(this->restored_ring_.failed_records);
             }
 
-            // A restore unmaps the guest's memory and puts the snapshot's back, so the ring is unmapped first, while its range
-            // is still the ring's; the restored device maps its own (restore_after_state_restore).
+            // A restore unmaps the guest's memory and puts the snapshot's back, so the ring and the device memory mapped into
+            // the guest are unmapped first, while their ranges are still theirs; the restored device maps its own
+            // (restore_after_state_restore).
             void prepare_for_state_restore(windows_emulator& win_emu) override
             {
-                (void)win_emu;
                 this->release_command_ring();
+                this->release_guest_mappings(win_emu);
             }
 
             // The Vulkan objects are re-created only once the guest memory imported memory aliases is back, and the
@@ -543,6 +571,7 @@ namespace sogen
             // and where it had got to, since the guest keeps its own copy of the head.
             void restore_after_state_restore(windows_emulator& win_emu) override
             {
+                this->emulator_ = &win_emu;
                 if (const auto ring = std::exchange(this->restored_ring_, {});
                     ring.guest_address != 0 && !this->create_command_ring(win_emu, ring))
                 {
@@ -554,7 +583,10 @@ namespace sogen
                     return;
                 }
 
-                this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                if (!is_gpu_bridge_disabled())
+                {
+                    this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                }
                 this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
 
                 utils::buffer_deserializer buffer{this->restored_vulkan_state_};
@@ -1075,6 +1107,8 @@ namespace sogen
 
             std::unordered_map<uint64_t, imported_memory> imported_memory_{};
 
+            windows_emulator* emulator_{};
+
             struct observed_semaphore
             {
                 uint64_t device{};
@@ -1215,6 +1249,14 @@ namespace sogen
                 }
             }
 
+            // A fence or semaphore poll runs without bridge_mutex_ (see io_control), yet the imported memory it invalidates is
+            // shared with the bridge thread.
+            void invalidate_imported_memory_after_poll(windows_emulator& win_emu)
+            {
+                const std::scoped_lock bridge(this->bridge_mutex_);
+                this->invalidate_imported_memory(win_emu);
+            }
+
             template <typename Predicate>
             void release_imported_memory(windows_emulator& win_emu, const Predicate& released)
             {
@@ -1229,6 +1271,22 @@ namespace sogen
                     win_emu.memory.release_memory(it->second.guest_address, static_cast<size_t>(it->second.size));
                     it = this->imported_memory_.erase(it);
                 }
+            }
+
+            // A device may use the guest memory imported into it until it is destroyed, so that memory goes after its device.
+            void release_guest_mappings(windows_emulator& win_emu)
+            {
+                for (const auto& [memory, mapping] : this->direct_mappings_)
+                {
+                    this->release_direct_mapping(win_emu, memory, mapping);
+                }
+                this->direct_mappings_.clear();
+
+                for (const auto& imported : this->imported_memory_ | std::views::values)
+                {
+                    this->vulkan_.destroy_device(imported.device);
+                }
+                this->release_imported_memory(win_emu, [](const imported_memory&) { return true; });
             }
 
             // Before the host GPU reads guest-produced data, make the guest's writes to every directly-aliased
@@ -1364,8 +1422,12 @@ namespace sogen
                 }
 
                 uint64_t instance = gpu_bridge::null_object;
-                auto& ui = win_emu.ui();
-                const auto extensions = this->run_unlocked(win_emu, [&ui] { return ui.vulkan_instance_extensions(); });
+                std::vector<std::string> extensions{};
+                if (!is_gpu_bridge_disabled())
+                {
+                    auto& ui = win_emu.ui();
+                    extensions = this->run_unlocked(win_emu, [&ui] { return ui.vulkan_instance_extensions(); });
+                }
                 const int32_t result = this->vulkan_.create_instance(extensions, instance);
 
                 const gpu_bridge::create_instance_response response{
@@ -2086,7 +2148,7 @@ namespace sogen
                     if (value > observed.value)
                     {
                         observed = {.device = request.device, .value = value};
-                        this->invalidate_imported_memory(win_emu);
+                        this->invalidate_imported_memory_after_poll(win_emu);
                     }
                 }
                 return write_output(win_emu, context,
@@ -2132,7 +2194,7 @@ namespace sogen
                 {
                     if (poll == vk_success)
                     {
-                        this->invalidate_imported_memory(win_emu);
+                        this->invalidate_imported_memory_after_poll(win_emu);
                     }
                     return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = poll, .reserved = 0});
                 }
@@ -2358,7 +2420,7 @@ namespace sogen
                 const int32_t result = this->vulkan_.get_fence_status(request.fence);
                 if (result == vk_success)
                 {
-                    this->invalidate_imported_memory(win_emu);
+                    this->invalidate_imported_memory_after_poll(win_emu);
                 }
                 return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = result, .reserved = 0});
             }
@@ -2859,6 +2921,7 @@ namespace sogen
                 {
                     this->vulkan_.unmap_memory(mapping.device, memory);
                     win_emu.memory.release_memory(mapping.guest_address, static_cast<size_t>(mapping.size));
+                    win_emu.memory.release_placed_host_range(mapping.guest_address, mapping.size);
                 }
                 else
                 {
@@ -3970,6 +4033,7 @@ namespace sogen
                     .subpass = request.subpass,
                     .pipeline_layout = request.pipeline_layout,
                     .stages = stages,
+                    .depth_clip_negative_one_to_one = request.depth_clip_negative_one_to_one != 0,
                     .tessellation = tessellation,
                     .flags = request.flags,
                     .library_parts = request.library_parts,

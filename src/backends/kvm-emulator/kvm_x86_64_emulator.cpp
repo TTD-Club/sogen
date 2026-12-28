@@ -408,6 +408,7 @@ namespace sogen::kvm
             uint64_t lstar{};
             uint64_t star{};
             uint64_t sfmask{};
+            kvm_vcpu_events events{};
         };
 
         register_mapping map_register(x86_register reg);
@@ -470,17 +471,26 @@ namespace sogen::kvm
 
                 this->stop_requested_ = false;
                 this->vcpu_thread_.store(pthread_self(), std::memory_order_release);
-                this->run_->immediate_exit = 0;
+                auto immediate_exit = std::atomic_ref(this->run_->immediate_exit);
+                immediate_exit.store(0);
 
                 // The access of a KVM_EXIT_MMIO is only carried out by the next KVM_RUN, on whatever register state the
                 // vCPU holds then. Returning before that would hand the access to the next thread scheduled on this vCPU,
                 // so a stop waits for one more KVM_RUN: stop sets immediate_exit, and KVM completes pending MMIO before it
                 // honours immediate_exit.
                 bool mmio_completion_pending = false;
-                while (!this->stop_requested_ || mmio_completion_pending)
+                for (;;)
                 {
                     const auto step_rip = this->read_instruction_pointer();
-                    if (this->handle_pre_run_instruction())
+                    const bool stopping = this->stop_requested_;
+                    const bool finish_exception =
+                        stopping && step_rip >= this->exception_stub_page_ && step_rip - this->exception_stub_page_ < page_size;
+                    if (stopping && !mmio_completion_pending && !finish_exception)
+                    {
+                        return;
+                    }
+
+                    if (!finish_exception && this->handle_pre_run_instruction())
                     {
                         this->run_memory_execution_hooks(step_rip);
                         if (single_step)
@@ -495,6 +505,15 @@ namespace sogen::kvm
                     this->flush_dirty_mappings();
                     this->flush_register_cache();
 
+                    // Finish using the shared IST frame before a scheduler stop can hand the vCPU to another thread.
+                    // KVM's host single-step exit lets us finish IRETQ without executing the next guest instruction.
+                    const bool step_exception = finish_exception && step_rip >= this->iretq_trampoline_;
+                    const scoped_guest_debug exception_debug(this->vcpu_fd_.get(), step_exception && !single_step);
+                    if (finish_exception)
+                    {
+                        immediate_exit.store(0);
+                    }
+
                     this->run_active_ = true;
                     const auto rc = ::ioctl(this->vcpu_fd_.get(), KVM_RUN, 0);
                     this->run_active_ = false;
@@ -503,11 +522,6 @@ namespace sogen::kvm
 
                     if (rc < 0)
                     {
-                        if (errno == EINTR && this->stop_requested_)
-                        {
-                            return;
-                        }
-
                         if (errno == EINTR)
                         {
                             continue;
@@ -565,6 +579,10 @@ namespace sogen::kvm
 
                         return;
                     case KVM_EXIT_DEBUG:
+                        if (step_exception)
+                        {
+                            continue;
+                        }
                         if (single_step)
                         {
                             this->run_memory_execution_hooks(step_rip);
@@ -578,11 +596,6 @@ namespace sogen::kvm
 
                         return;
                     case KVM_EXIT_INTR:
-                        if (this->stop_requested_)
-                        {
-                            return;
-                        }
-
                         continue;
                     case KVM_EXIT_SHUTDOWN:
                         throw std::runtime_error("KVM guest triple-faulted (SHUTDOWN) at " +
@@ -605,7 +618,7 @@ namespace sogen::kvm
                 {
                     // Honoured at the next KVM_RUN entry; covers the race where the vCPU has not
                     // entered guest mode yet.
-                    this->run_->immediate_exit = 1;
+                    std::atomic_ref(this->run_->immediate_exit).store(1);
                 }
 
                 if (this->run_active_)
@@ -924,6 +937,13 @@ namespace sogen::kvm
             std::vector<std::byte> save_registers() const override
             {
                 register_snapshot snapshot{};
+
+                // KVM_GET_VCPU_EVENTS delivers a queued #PF payload into CR2 unless KVM_CAP_EXCEPTION_PAYLOAD is on, so
+                // the registers are read after it, from the vCPU instead of a cache that predates the call.
+                this->flush_register_cache();
+                snapshot.events = this->get_vcpu_events();
+                this->invalidate_register_cache();
+
                 snapshot.regs = this->get_regs();
                 snapshot.sregs = this->get_sregs();
                 snapshot.xsave = this->get_xsave();
@@ -951,6 +971,26 @@ namespace sogen::kvm
                 this->set_msr(MSR_STAR, snapshot.star);
                 this->set_msr(MSR_LSTAR, snapshot.lstar);
                 this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+
+                // An exception or interrupt that KVM has queued but not delivered yet belongs to the thread that was
+                // interrupted, not to the one that runs next. The thread's registers have to be in place first, as
+                // KVM_SET_SREGS rewrites CR2.
+                this->flush_register_cache();
+                this->set_vcpu_events(snapshot.events);
+            }
+
+            void discard_pending_exception() override
+            {
+                this->flush_register_cache();
+
+                auto events = this->get_vcpu_events();
+                events.exception.injected = 0;
+                events.exception.pending = 0;
+                events.exception.has_error_code = 0;
+                events.exception.error_code = 0;
+                events.exception_has_payload = 0;
+                events.exception_payload = 0;
+                this->set_vcpu_events(events);
             }
 
             bool has_violation() const override
@@ -2184,6 +2224,18 @@ namespace sogen::kvm
                 return result.handled;
             }
 
+            kvm_vcpu_events get_vcpu_events() const
+            {
+                kvm_vcpu_events events{};
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_VCPU_EVENTS, &events), "KVM_GET_VCPU_EVENTS");
+                return events;
+            }
+
+            void set_vcpu_events(kvm_vcpu_events events) const
+            {
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events), "KVM_SET_VCPU_EVENTS");
+            }
+
             void clear_pending_exception_state()
             {
                 // After the synthetic IDT has delivered an exception and we have rewound the vCPU to the
@@ -2367,7 +2419,7 @@ namespace sogen::kvm
                 this->sregs_cache_dirty_ = true;
             }
 
-            void flush_register_cache()
+            void flush_register_cache() const
             {
                 if (this->regs_cache_dirty_)
                 {
@@ -2381,7 +2433,7 @@ namespace sogen::kvm
                 }
             }
 
-            void invalidate_register_cache()
+            void invalidate_register_cache() const
             {
                 this->regs_cache_valid_ = false;
                 this->sregs_cache_valid_ = false;
@@ -2566,8 +2618,8 @@ namespace sogen::kvm
             mutable kvm_sregs sregs_cache_{};
             mutable bool regs_cache_valid_ = false;
             mutable bool sregs_cache_valid_ = false;
-            bool regs_cache_dirty_ = false;
-            bool sregs_cache_dirty_ = false;
+            mutable bool regs_cache_dirty_ = false;
+            mutable bool sregs_cache_dirty_ = false;
 
             struct installed_memslot
             {

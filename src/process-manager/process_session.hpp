@@ -72,8 +72,9 @@ namespace sogen
         process_exit_status_result exit_status(const std::shared_ptr<session_process>& process) const;
         process_exit_status_result poll_exit_status(const std::shared_ptr<session_process>& process) const;
         process_session_lookup_result register_process(process_identity identity, uint32_t initial_thread_id = {});
-        process_session_lookup_result publish_process(process_identity identity);
+        process_session_lookup_result publish_process(const process_identity& identity);
         process_session_lookup_result lookup(uint32_t process_id) const;
+        process_error mark_input_idle(uint32_t process_id, bool console_process = false);
         process_error mark_exit(uint32_t process_id, const process_exit& exit);
 
       private:

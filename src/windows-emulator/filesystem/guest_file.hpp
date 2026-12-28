@@ -47,6 +47,7 @@ namespace sogen
         [[nodiscard]] int64_t size() const;
         bool resize(uint64_t size) const;
         [[nodiscard]] std::optional<struct compat_stat> stat() const;
+        [[nodiscard]] std::optional<file_identity> get_identity() const;
 
         void defer_rename(const windows_path& new_path, std::u16string spelled = {});
         void set_delete_on_close(bool delete_on_close);
@@ -62,12 +63,16 @@ namespace sogen
         windows_path path_{};
         std::u16string mode_{};
         std::unique_ptr<i_file> io_{};
+        // Taken at open, as a file object takes its file's section pointers: a provider can number the file differently
+        // once its name is deleted or replaced, while the handle stays on the same file.
+        std::optional<file_identity> identity_{};
         std::optional<windows_path> rename_target_{};
         std::u16string rename_spelling_{};
         bool delete_on_close_{false};
         // Opened as the host reparse point itself (compat_open_reparse_point), which the host cannot follow.
         bool host_reparse_point_{false};
         std::shared_ptr<file_state> state_{};
+        std::optional<struct compat_stat> opened_stat_{};
         uint64_t posix_owner_{0};
 
         std::unique_ptr<i_file> reopen() const;

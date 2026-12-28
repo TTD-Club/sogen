@@ -794,7 +794,7 @@ namespace sogen
         return this->session_.endpoint();
     }
 
-    void subprocess_process_manager::initialize_current_process(const process_identity identity, const uint32_t initial_thread_id)
+    void subprocess_process_manager::initialize_current_process(const process_identity& identity, const uint32_t initial_thread_id)
     {
         if (identity.process_id == 0)
         {
@@ -814,6 +814,7 @@ namespace sogen
         }
         this->current_process_id_ = identity.process_id;
         this->current_process_exited_ = false;
+        this->input_idle_reported_ = false;
     }
 
     std::optional<guest_id_result> subprocess_process_manager::allocate_thread_id(const uint32_t requested_id)
@@ -827,6 +828,14 @@ namespace sogen
             process_error::none)
         {
             this->current_process_exited_ = true;
+        }
+    }
+
+    void subprocess_process_manager::notify_input_idle(const bool console_process)
+    {
+        if (!this->input_idle_reported_ && this->current_process_id_ != 0)
+        {
+            this->input_idle_reported_ = this->session_.mark_input_idle(this->current_process_id_, console_process) == process_error::none;
         }
     }
 
@@ -980,7 +989,8 @@ namespace sogen
         const process_identity identity{.process_id = request.process_id,
                                         .parent_process_id = request.parent_process_id,
                                         .native_environment = process_started.native_environment,
-                                        .compatibility_environment = process_started.compatibility_environment};
+                                        .compatibility_environment = process_started.compatibility_environment,
+                                        .command_line = request.command_line};
         const std::scoped_lock publication(this->publication_mutex_);
         const auto registration = this->session_.publish_process(identity);
         if (!registration)
@@ -1443,7 +1453,11 @@ namespace sogen
             {
                 return process_error::none;
             }
-            entry->termination_code = exit_code;
+            // The first termination decides the exit code, also while the process is still shutting down.
+            if (!entry->termination_code)
+            {
+                entry->termination_code = exit_code;
+            }
         }
         entry->kill();
         return process_error::none;

@@ -3,22 +3,142 @@
 #include "../emulated_display_adapter.hpp"
 #include "../emulator_utils.hpp"
 #include "../gdi_clip.hpp"
+#include "../gdi_charset.hpp"
 #include "../gdi_font_signature.hpp"
+#include "../gdi_text.hpp"
 #include "../gdi_mapping.hpp"
 #include "../syscall_utils.hpp"
 
 #include <array>
 #include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <utils/buffer_accessor.hpp>
+#include <utils/finally.hpp>
 
 // #define ENABLE_DXGK_LOGGING
 
 namespace sogen
 {
 
+    namespace gdi
+    {
+        const window* resolve_surface_root(const process_context& proc, const window& target, POINT& origin)
+        {
+            origin = {};
+            const auto* win = &target;
+            for (size_t depth = 0; win && depth < proc.windows.size(); ++depth)
+            {
+                if (proc.is_surface_root(*win))
+                {
+                    return win->host_surface_window ? win : nullptr;
+                }
+
+                origin.x += win->client_x();
+                origin.y += win->client_y();
+                win = proc.windows.get(win->parent_handle);
+            }
+            return nullptr;
+        }
+
+        namespace
+        {
+            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
+            template <typename Visitor>
+            void for_each_child_in_z_order(windows_emulator& emu, const window& parent, Visitor&& visit)
+            {
+                uint64_t next = 0;
+                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
+                for (size_t guard = 0; next != 0 && guard < emu.process.windows.size(); ++guard)
+                {
+                    USER_WINDOW guest_child{};
+                    emu.memory.read_memory(next, &guest_child, sizeof(guest_child));
+                    next = guest_child.spwndNext;
+                    const auto* child = emu.process.windows.get(guest_child.hWnd);
+                    if (child && !visit(*child))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
+            {
+                return {.left = parent_client_origin.x + win.x,
+                        .top = parent_client_origin.y + win.y,
+                        .right = parent_client_origin.x + win.x + win.width,
+                        .bottom = parent_client_origin.y + win.y + win.height};
+            }
+
+            void subtract_siblings_in_front(windows_emulator& emu, clip_region& visible, const window& win, const window& parent,
+                                            const POINT parent_client_origin)
+            {
+                for_each_child_in_z_order(emu, parent, [&](const window& sibling) {
+                    if (&sibling == &win)
+                    {
+                        return false;
+                    }
+                    if ((sibling.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
+                    }
+                    return true;
+                });
+            }
+        }
+
+        clip_region window_clip(windows_emulator& emu, const window& target, POINT origin, const window_clip_mode mode)
+        {
+            const auto& proc = emu.process;
+            auto visible = clip_region{RECT{
+                .left = origin.x, .top = origin.y, .right = origin.x + target.client_width(), .bottom = origin.y + target.client_height()}};
+            if ((target.style & WS_CLIPCHILDREN) != 0)
+            {
+                for_each_child_in_z_order(emu, target, [&](const window& child) {
+                    if ((child.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(child, origin));
+                    }
+                    return true;
+                });
+            }
+
+            const auto* win = &target;
+            while (!visible.rects().empty())
+            {
+                if (mode == window_clip_mode::child_present && (win->style & WS_VISIBLE) == 0)
+                {
+                    return {};
+                }
+                if (proc.is_surface_root(*win))
+                {
+                    break;
+                }
+
+                const auto* parent = proc.windows.get(win->parent_handle);
+                origin.x -= win->client_x();
+                origin.y -= win->client_y();
+                visible.intersect({.left = origin.x,
+                                   .top = origin.y,
+                                   .right = origin.x + parent->client_width(),
+                                   .bottom = origin.y + parent->client_height()});
+                if (mode == window_clip_mode::child_present || (win->style & WS_CLIPSIBLINGS) != 0)
+                {
+                    subtract_siblings_in_front(emu, visible, *win, *parent, origin);
+                }
+                win = parent;
+            }
+            return visible;
+        }
+    }
+
     namespace syscalls
     {
+
+        NTSTATUS handle_NtWaitForSingleObject(const syscall_context& c, handle h, BOOLEAN alertable,
+                                              emulator_object<LARGE_INTEGER> timeout);
         uint32_t handle_NtGdiDeleteObjectApp(const syscall_context& c, uint32_t handle_value);
 
         namespace
@@ -35,6 +155,9 @@ namespace sogen
             constexpr int32_t k_gdi_dc_object_brush = 0x100000;
             constexpr int32_t k_gdi_dc_object_pen = 0x300000;
 
+            constexpr uint32_t k_gdi_dc_attr_charset_offset = 0x04;
+            constexpr uint32_t k_gdi_dc_attr_dirty_offset = 0x98;
+            constexpr uint32_t k_gdi_dirty_charset = 0x10;
             constexpr uint32_t k_gdi_dc_attr_size = 0x1C0;
             constexpr uint32_t k_gdi_brush_attr_size = 0x20;
             constexpr uint32_t k_gdi_pen_attr_size = 0x20;
@@ -55,6 +178,13 @@ namespace sogen
 
             constexpr uint32_t k_gdi_dc_attr_hbrush_offset = 0xA0;
             constexpr uint32_t k_gdi_dc_attr_hpen_offset = 0xA8;
+            constexpr uint32_t k_gdi_dc_attr_dpi_scale_value_offset = 0x88;
+            constexpr uint32_t k_gdi_dc_attr_graphics_mode_offset = 0xD0;
+            constexpr uint32_t k_gdi_dc_attr_background_mode_byte_offset = 0xD5;
+            constexpr uint32_t k_gdi_dc_attr_fill_mode_byte_offset = 0xD6;
+            constexpr uint32_t k_gdi_dc_attr_stretch_mode_byte_offset = 0xD7;
+            constexpr uint32_t k_gdi_dc_attr_fill_mode_offset = 0xE4;
+            constexpr uint32_t k_gdi_dc_attr_stretch_mode_offset = 0xE8;
             constexpr uint32_t k_gdi_dc_attr_dc_brush_color_offset = 0xC4; // SetDCBrushColor
             constexpr uint32_t k_gdi_dc_attr_dc_pen_color_offset = 0xCC;   // SetDCPenColor
             constexpr uint32_t k_gdi_dc_attr_realized_background_color_offset = 0xB0;
@@ -64,6 +194,28 @@ namespace sogen
             constexpr uint32_t k_gdi_dc_attr_pt_current_offset = 0xD8;
             constexpr uint32_t k_gdi_dc_attr_text_align_offset = 0x110; // DC_ATTR.lTextAlign (SetTextAlign)
             constexpr uint32_t k_gdi_dc_attr_font_offset = 0x128;
+            // gdi32's GetBkMode reads the mode from DC_ATTR+0xE0 without a syscall.
+            constexpr uint32_t k_gdi_dc_attr_bk_mode_offset = 0xE0;
+
+            constexpr uint32_t k_eto_glyph_index = 0x10;
+            constexpr uint32_t k_eto_pdy = 0x2000;
+
+            constexpr uint32_t k_ta_updatecp = 0x1;
+            constexpr uint32_t k_ta_right = 0x2;
+            constexpr uint32_t k_ta_center = 0x6;
+            constexpr uint32_t k_ta_bottom = 0x8;
+            constexpr uint32_t k_ta_baseline = 0x18;
+
+            constexpr uint32_t k_gcw_indices = 0x08;
+            constexpr uint32_t k_gcw_int = 0x02;
+            constexpr uint32_t k_gcabcw_indices = 0x02;
+            constexpr uint32_t k_gcabcw_int = 0x01;
+            constexpr uint32_t k_ggi_mark_nonexisting_glyphs = 0x01;
+            constexpr uint32_t k_gte_ex_indices = 0x01;
+            constexpr uint32_t k_gte_indices = 0x02;
+            constexpr int32_t k_bk_mode_opaque = 2;
+            constexpr size_t k_maximum_text_out_chars = 0x10000;
+
             constexpr uint32_t k_gdi_dc_attr_world_to_device_offset = 0x20;
             constexpr uint32_t k_gdi_dc_attr_device_to_world_offset = 0x44;
             constexpr uint32_t k_gdi_dc_attr_map_mode_offset = 0x68;
@@ -106,7 +258,10 @@ namespace sogen
             constexpr uint32_t k_logbrush_size = 0x10;
             constexpr uint32_t k_logpen_size = 0x10;
             constexpr uint32_t k_extlogpen_size = 0x20;
-            constexpr uint32_t k_bitmap_size = 0x18;
+            constexpr uint32_t k_bitmap64_size = 0x20;
+            constexpr uint32_t k_dibsection64_size = 0x68;
+            constexpr uint32_t k_bi_rgb = 0;
+            constexpr uint32_t k_bi_bitfields = 3;
 
             constexpr uint32_t k_textmetric_size = 0x3C;
             constexpr uint32_t k_default_font_height = 16;
@@ -146,8 +301,11 @@ namespace sogen
             constexpr int16_t k_gdi_batch_cmd_text_out = 2;
             constexpr int16_t k_gdi_batch_cmd_text_out_rect = 3;
             constexpr int16_t k_gdi_batch_cmd_poly_pat_blt = 1;
+            constexpr int16_t k_gdi_batch_cmd_select_clip_region = 5;
+            constexpr int16_t k_gdi_batch_cmd_select_font = 6;
             constexpr int16_t k_gdi_batch_cmd_delete_object = 7;
             constexpr int16_t k_gdi_batch_cmd_delete_region = 8;
+            constexpr uint32_t k_gdi_batch_clip_null_region = 0x08000000u;
             constexpr uint32_t k_gdibs_no_rect = 0x80000000u;
             constexpr uint32_t k_ps_solid = 0;
             constexpr uint32_t k_ps_null = 5;
@@ -298,6 +456,24 @@ namespace sogen
                 int16_t cmd{};
             };
 
+            struct gdi_batch_select_clip_region
+            {
+                gdi_batch_header header{};
+                uint32_t mode{};
+                RECT rect{};
+            };
+
+            static_assert(sizeof(gdi_batch_select_clip_region) == 0x18);
+
+            struct gdi_batch_select_font
+            {
+                gdi_batch_header header{};
+                uint64_t font{};
+            };
+
+            static_assert(offsetof(gdi_batch_select_font, font) == 8);
+            static_assert(sizeof(gdi_batch_select_font) == 16);
+
             struct gdi_batch_text_out
             {
                 gdi_batch_header header{};
@@ -372,35 +548,6 @@ namespace sogen
 
             static_assert(sizeof(gdi_batch_delete_object) == 0x10);
 
-            constexpr uint32_t k_dxgk_adapter_count = 1;
-            constexpr uint32_t k_dxgk_adapter_handle = 0x4000;
-            constexpr uint32_t k_dxgk_device_handle = 0x5000;
-            constexpr uint32_t k_dxgk_context_handle = 0x6000;
-            constexpr uint32_t k_dxgk_shared_primary_handle = 0x7000;
-            constexpr LUID k_dxgk_adapter_luid = {.LowPart = 0x1000, .HighPart = 0};
-            // Stable emulator-only unique adapter id. Sequential, not a host device.
-            constexpr GUID k_dxgk_adapter_unique_id = {
-                .Data1 = 0x00000001, .Data2 = 0x0002, .Data3 = 0x0003, .Data4 = {0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
-            constexpr uint32_t k_dxgk_adapter_source_count = 1;
-            constexpr uint32_t k_dxgk_command_buffer_size = 0x1000;
-            constexpr uint32_t k_dxgk_allocation_list_entry_size = 8;
-            constexpr uint32_t k_dxgk_patch_location_list_entry_size = 24;
-            constexpr uint32_t k_dxgk_allocation_list_count = 512;
-            constexpr uint32_t k_dxgk_patch_location_list_count = 512;
-            // Upper bounds on the guest-requested submission-buffer sizes. The guest is untrusted, so cap the
-            // NewCommandBufferSize / New*ListSize fields before they size a host allocation -- otherwise a
-            // crafted D3DKMT_RENDER can force a multi-gigabyte host allocation, and count * entry_size can
-            // overflow uint32. With these caps the byte sizes stay well under 4 GiB.
-            constexpr uint32_t k_dxgk_max_command_buffer_size = 0x4000000; // 64 MiB
-            constexpr uint32_t k_dxgk_max_list_count = 0x10000;            // 64k entries (<= 1.5 MiB of list bytes)
-            constexpr uint64_t k_dxgk_dedicated_video_memory_size = 4ull * 1024 * 1024 * 1024;
-            constexpr uint64_t k_dxgk_shared_system_memory_size = 8ull * 1024 * 1024 * 1024;
-            constexpr uint32_t k_dxgk_open_resource_resource_private_size = 0x18;
-            constexpr uint32_t k_dxgk_open_resource_allocation_private_size = 0x18;
-            constexpr uint32_t k_dxgk_open_resource_descriptor_size = 0x80;
-            constexpr uint32_t k_dxgk_open_resource_total_private_size =
-                k_dxgk_open_resource_allocation_private_size + k_dxgk_open_resource_descriptor_size;
-
             uint64_t ensure_gdi_shared_table(const syscall_context& c)
             {
                 auto table = c.proc.peb64.field<std::uint64_t>(offsetof(PEB64, GdiSharedHandleTable)).read();
@@ -411,7 +558,7 @@ namespace sogen
                 }
 
                 const auto shared = c.proc.base_allocator.reserve<GDI_SHARED_MEMORY64>();
-                shared.access([](GDI_SHARED_MEMORY64& mem) { mem = {}; });
+                shared.write(*std::make_unique<GDI_SHARED_MEMORY64>());
                 table = shared.value();
 
                 c.proc.peb64.field<std::uint64_t>(offsetof(PEB64, GdiSharedHandleTable)).write(table);
@@ -732,6 +879,108 @@ namespace sogen
                 return addr != 0;
             }
 
+            // Both native and WoW64 gdi32 use a 64-bit font slot; WoW64 writes a sign-extended handle.
+            void write_dc_font(const syscall_context& c, const uint64_t dc_attr, const uint32_t font)
+            {
+                const auto value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(font)));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_font_offset, &value, sizeof(value));
+                auto dirty = c.emu.read_memory<uint32_t>(dc_attr + k_gdi_dc_attr_dirty_offset);
+                dirty = (dirty & ~0x30u) | k_gdi_dirty_charset;
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_dirty_offset, &dirty, sizeof(dirty));
+            }
+
+            std::optional<uint32_t> select_dc_font(const syscall_context& c, const hdc dc, const uint32_t font)
+            {
+                uint64_t dc_attr = 0;
+                uint64_t font_attr = 0;
+                const auto state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+                if (state == c.proc.gdi_dc_states.end() || !get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr) ||
+                    !get_gdi_object_address(c, font, k_gdi_font_type, font_attr) || !c.proc.gdi_fonts.contains(font))
+                {
+                    return std::nullopt;
+                }
+
+                const auto previous = state->second.selected_font;
+                state->second.selected_font = font;
+                write_dc_font(c, dc_attr, font);
+                return previous;
+            }
+
+            std::optional<gdi::charset_info> get_dc_charset(const syscall_context& c, const hdc dc)
+            {
+                uint64_t dc_attr = 0;
+                if (!get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr))
+                {
+                    return std::nullopt;
+                }
+                uint64_t font = 0;
+                if (!c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_font_offset, &font, sizeof(font)))
+                {
+                    return std::nullopt;
+                }
+                const auto logfont = c.proc.gdi_fonts.find(static_cast<uint32_t>(font));
+                if (logfont == c.proc.gdi_fonts.end())
+                {
+                    return std::nullopt;
+                }
+
+                const auto& oem = c.proc.oem_code_page;
+                const auto info =
+                    gdi::resolve_charset(logfont->second.lfCharSet, c.proc.ansi_code_page.id(), oem ? oem->id() : uint16_t{437});
+                const auto packed = info.packed();
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_charset_offset, &packed, sizeof(packed));
+                const auto dirty = c.emu.read_memory<uint32_t>(dc_attr + k_gdi_dc_attr_dirty_offset) & ~k_gdi_dirty_charset;
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_dirty_offset, &dirty, sizeof(dirty));
+                return info;
+            }
+
+            gdi_text::font_source make_font_source(const syscall_context& c)
+            {
+                return {.fonts = c.proc.gdi_font_resources,
+                        .files = c.win_emu.file_sys,
+                        .registry = c.win_emu.registry,
+                        .system_root = c.win_emu.version.get_system_root()};
+            }
+
+            std::optional<uint32_t> current_dc_font_handle(const syscall_context& c, const hdc dc)
+            {
+                uint64_t dc_attr = 0;
+                uint64_t font = 0;
+                if (!get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr) ||
+                    !c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_font_offset, &font, sizeof(font)) || font == 0)
+                {
+                    return std::nullopt;
+                }
+                return static_cast<uint32_t>(font);
+            }
+
+            std::optional<EMU_LOGFONTW> logfont_for_handle(const syscall_context& c, const uint32_t font)
+            {
+                const auto it = c.proc.gdi_fonts.find(font);
+                if (it == c.proc.gdi_fonts.end())
+                {
+                    return std::nullopt;
+                }
+                return it->second;
+            }
+
+            std::optional<EMU_LOGFONTW> logfont_for_dc(const syscall_context& c, const hdc dc)
+            {
+                const auto handle = current_dc_font_handle(c, dc);
+                return handle ? logfont_for_handle(c, *handle) : std::nullopt;
+            }
+
+            int32_t clamp_to_long(const int64_t value)
+            {
+                return static_cast<int32_t>(
+                    std::clamp<int64_t>(value, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+            }
+
+            uint32_t clamp_extent(const int64_t value)
+            {
+                return static_cast<uint32_t>(std::clamp<int64_t>(value, 0, std::numeric_limits<uint32_t>::max()));
+            }
+
             // RGNATTR. gdi32 answers simple and null regions from it in user mode and edits it in place
             // (CreateRectRgn, SetRectRgn, OffsetRgn, simple CombineRgn cases), so it is the authority for
             // those; only complex regions keep their rectangles in process state.
@@ -756,7 +1005,7 @@ namespace sogen
                 return is_empty_rect(rect) ? std::vector<RECT>{} : std::vector<RECT>{rect};
             }
 
-            RECT region_bounds(const std::vector<RECT>& rects)
+            RECT region_bounds(const std::span<const RECT> rects)
             {
                 if (rects.empty())
                 {
@@ -785,7 +1034,7 @@ namespace sogen
                 return rects.size() == 1 ? SIMPLEREGION : COMPLEXREGION;
             }
 
-            std::optional<std::vector<RECT>> read_gdi_region(const syscall_context& c, const uint32_t region)
+            std::optional<gdi_region_attr> read_region_attr(const syscall_context& c, const uint32_t region)
             {
                 uint64_t attr_address = 0;
                 if (!get_gdi_object_address(c, region, k_gdi_region_type, attr_address))
@@ -799,6 +1048,17 @@ namespace sogen
                     return std::nullopt;
                 }
 
+                return attr;
+            }
+
+            std::optional<std::vector<RECT>> read_gdi_region(const syscall_context& c, const uint32_t region)
+            {
+                const auto metadata = read_region_attr(c, region);
+                if (!metadata)
+                {
+                    return std::nullopt;
+                }
+                const auto& attr = *metadata;
                 switch (attr.complexity)
                 {
                 case NULLREGION:
@@ -927,11 +1187,11 @@ namespace sogen
             }
 
             // GetRegionData exposes the y-x banded form Windows keeps regions in.
-            std::vector<RECT> combine_regions(const std::vector<RECT>& first, const std::vector<RECT>& second, const int32_t mode)
+            std::vector<RECT> combine_regions(const std::span<const RECT> first, const std::span<const RECT> second, const int32_t mode)
             {
                 std::vector<LONG> band_edges{};
                 std::vector<gdi_region_source_rect> pending{};
-                const auto add_source = [&](const std::vector<RECT>& rects, const bool from_second) {
+                const auto add_source = [&](const std::span<const RECT> rects, const bool from_second) {
                     for (const auto& rect : rects)
                     {
                         band_edges.insert(band_edges.end(), {rect.top, rect.bottom});
@@ -989,60 +1249,128 @@ namespace sogen
                 return result;
             }
 
-            void sync_surface_from_guest_dib(const syscall_context& c, gdi_bitmap_surface& surface)
+            bool is_memory_dc_bitmap(const gdi_bitmap_surface& surface)
             {
-                if (surface.guest_bits == 0 || surface.guest_stride == 0 || surface.width == 0 || surface.height == 0)
+                return surface.is_dib_section && !surface.guest_owns_memory;
+            }
+
+            bool is_memory_dc_bitmap(const syscall_context& c, const uint32_t bitmap)
+            {
+                const auto it = c.proc.gdi_bitmap_surfaces.find(bitmap);
+                return it != c.proc.gdi_bitmap_surfaces.end() && is_memory_dc_bitmap(it->second);
+            }
+
+            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
+                                    const int64_t bottom)
+            {
+                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
+                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
+                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
+                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
+            }
+
+            enum class dib_transfer
+            {
+                load,
+                store
+            };
+
+            bool transfer_dib(const syscall_context& c, gdi_bitmap_surface& surface, const RECT& area, const dib_transfer direction)
+            {
+                if (!surface.guest_bits || (surface.guest_bpp != 24 && surface.guest_bpp != 32) || area.left >= area.right ||
+                    area.top >= area.bottom)
                 {
-                    return;
+                    return true;
                 }
-
-                if (surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
+                const size_t pixel_size = surface.guest_bpp / 8;
+                if (surface.guest_stride < surface.width * pixel_size ||
+                    surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
                 {
-                    return;
+                    return false;
                 }
-
-                if (surface.guest_bpp == 32)
+                const auto width = static_cast<size_t>(area.right - area.left);
+                const auto row_bytes = width * pixel_size;
+                std::vector<uint8_t> packed(pixel_size == 3 ? row_bytes : 0);
+                for (auto y = static_cast<uint32_t>(area.top); y < static_cast<uint32_t>(area.bottom); ++y)
                 {
-                    const size_t row_bytes = static_cast<size_t>(surface.width) * sizeof(uint32_t);
-                    if (surface.guest_stride < row_bytes)
+                    const auto guest_row = surface.guest_top_down ? y : surface.height - 1 - y;
+                    const auto address = surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride +
+                                         static_cast<size_t>(area.left) * pixel_size;
+                    auto* pixels = surface.pixels.data() + static_cast<size_t>(y) * surface.width + area.left;
+                    auto* bytes = pixel_size == 3 ? packed.data() : reinterpret_cast<uint8_t*>(pixels);
+                    if (direction == dib_transfer::load && !c.emu.try_read_memory(address, bytes, row_bytes))
                     {
-                        return;
+                        return false;
                     }
-
-                    for (uint32_t y = 0; y < surface.height; ++y)
+                    if (pixel_size == 3)
                     {
-                        const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                        auto* dst = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                        c.emu.read_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, dst, row_bytes);
-                    }
-                }
-                else if (surface.guest_bpp == 24)
-                {
-                    const size_t row_bytes = static_cast<size_t>(surface.width) * 3;
-                    if (surface.guest_stride < row_bytes)
-                    {
-                        return;
-                    }
-
-                    std::vector<uint8_t> row(row_bytes);
-                    for (uint32_t y = 0; y < surface.height; ++y)
-                    {
-                        const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                        c.emu.read_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, row.data(),
-                                          row_bytes);
-
-                        auto* dst = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                        for (uint32_t x = 0; x < surface.width; ++x)
+                        for (size_t x = 0; x < width; ++x)
                         {
-                            const uint8_t* px = row.data() + static_cast<size_t>(x) * 3;
-                            dst[x] = static_cast<uint32_t>(px[0]) | (static_cast<uint32_t>(px[1]) << 8) |
-                                     (static_cast<uint32_t>(px[2]) << 16) | 0xFF000000u;
+                            auto* bgr = bytes + x * 3;
+                            if (direction == dib_transfer::load)
+                            {
+                                pixels[x] =
+                                    0xFF000000u | bgr[0] | (static_cast<uint32_t>(bgr[1]) << 8) | (static_cast<uint32_t>(bgr[2]) << 16);
+                            }
+                            else
+                            {
+                                std::memcpy(bgr, &pixels[x], 3);
+                            }
                         }
                     }
+                    if (direction == dib_transfer::store && !c.emu.try_write_memory(address, bytes, row_bytes))
+                    {
+                        return false;
+                    }
                 }
+                return true;
+            }
+
+            bool sync_surface_from_guest_dib(const syscall_context& c, gdi_bitmap_surface& surface)
+            {
+                return transfer_dib(c, surface, clamped_to_surface(surface, 0, 0, surface.width, surface.height), dib_transfer::load);
             }
 
             uint32_t window_surface_fill_color(const syscall_context& c, const window& win);
+
+            void resize_window_surface(const syscall_context& c, const window& root, gdi_bitmap_surface& surface)
+            {
+                const auto width = static_cast<uint32_t>(root.client_width());
+                const auto height = static_cast<uint32_t>(root.client_height());
+                const auto count = static_cast<size_t>(width) * height;
+                if (surface.width == width && surface.height == height && surface.pixels.size() == count)
+                {
+                    return;
+                }
+
+                const auto fill = window_surface_fill_color(c, root);
+                if (surface.width == width || surface.pixels.empty())
+                {
+                    surface.pixels.resize(count, fill);
+                }
+                else
+                {
+                    std::vector<uint32_t> pixels;
+                    pixels.reserve(count);
+                    const auto columns = std::min(width, surface.width);
+                    const auto rows = std::min(height, surface.height);
+                    for (uint32_t y = 0; y < rows; ++y)
+                    {
+                        const auto offset = static_cast<size_t>(y) * surface.width;
+                        if (offset + columns > surface.pixels.size())
+                        {
+                            break;
+                        }
+                        const auto* row = surface.pixels.data() + offset;
+                        pixels.insert(pixels.end(), row, row + columns);
+                        pixels.insert(pixels.end(), width - columns, fill);
+                    }
+                    pixels.resize(count, fill);
+                    surface.pixels = std::move(pixels);
+                }
+                surface.width = width;
+                surface.height = height;
+            }
 
             // Resolves the bitmap surface a DC draws into, plus the offset from DC-local coordinates to surface
             // coordinates, and the host window handle the surface should be presented to. For a window DC this is
@@ -1070,7 +1398,6 @@ namespace sogen
                     }
 
                     present_handle = static_cast<uint32_t>(dc_state.target_window);
-                    sync_surface_from_guest_dib(c, bmp_it->second);
                     return &bmp_it->second;
                 }
 
@@ -1085,130 +1412,182 @@ namespace sogen
                     return nullptr;
                 }
 
-                // Walk up to the owning top-level window, accumulating each child's client-area offset.
-                int32_t off_x = 0;
-                int32_t off_y = 0;
-                while (win && !c.proc.is_surface_root(*win))
-                {
-                    off_x += win->client_x();
-                    off_y += win->client_y();
-                    win = win->parent_handle != 0 ? c.proc.windows.get(win->parent_handle) : nullptr;
-                }
-
-                if (!win || !win->host_surface_window || win->client_width() <= 0 || win->client_height() <= 0)
+                POINT origin{};
+                win = gdi::resolve_surface_root(c.proc, *win, origin);
+                if (!win || win->client_width() <= 0 || win->client_height() <= 0)
                 {
                     return nullptr;
                 }
 
                 const auto top_handle = static_cast<uint32_t>(win->handle);
-                const auto width = static_cast<uint32_t>(win->client_width());
-                const auto height = static_cast<uint32_t>(win->client_height());
-
                 auto& surface = c.proc.gdi_window_surfaces[top_handle];
-                if (surface.width != width || surface.height != height || surface.pixels.size() != static_cast<size_t>(width) * height)
-                {
-                    surface.width = width;
-                    surface.height = height;
-                    surface.pixels.assign(static_cast<size_t>(width) * height, window_surface_fill_color(c, *win));
-                }
+                resize_window_surface(c, *win, surface);
 
-                origin_x = off_x;
-                origin_y = off_y;
+                origin_x = origin.x;
+                origin_y = origin.y;
                 present_handle = top_handle;
-                sync_surface_from_guest_dib(c, surface);
                 return &surface;
             }
 
-            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
-            template <typename Visitor>
-            void for_each_child_in_z_order(const syscall_context& c, const window& parent, Visitor&& visit)
+            bool has_window_surface(const process_context& proc, const gdi_dc_state& state)
             {
-                uint64_t next = 0;
-                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
-                for (size_t guard = 0; next != 0 && guard < c.proc.windows.size(); ++guard)
-                {
-                    USER_WINDOW guest_child{};
-                    c.emu.read_memory(next, &guest_child, sizeof(guest_child));
-                    next = guest_child.spwndNext;
-                    const auto* child = c.proc.windows.get(guest_child.hWnd);
-                    if (child && !visit(*child))
-                    {
-                        return;
-                    }
-                }
+                return state.selected_bitmap == 0 && state.target_window != 0 &&
+                       state.target_window != proc.default_desktop_window_handle.bits;
             }
 
-            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
+            std::optional<RECT> dc_device_bounds(const process_context& proc, const gdi_dc_state& state)
             {
-                return {.left = parent_client_origin.x + win.x,
-                        .top = parent_client_origin.y + win.y,
-                        .right = parent_client_origin.x + win.x + win.width,
-                        .bottom = parent_client_origin.y + win.y + win.height};
-            }
-
-            void subtract_siblings_in_front(const syscall_context& c, gdi::clip_region& visible, const window& win, const window& parent,
-                                            const POINT parent_client_origin)
-            {
-                for_each_child_in_z_order(c, parent, [&](const window& sibling) {
-                    if (&sibling == &win)
-                    {
-                        return false;
-                    }
-                    if ((sibling.style & WS_VISIBLE) != 0)
-                    {
-                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
-                    }
-                    return true;
-                });
-            }
-
-            // A window DC paints only inside the window's client area and those of its ancestors. WS_CLIPCHILDREN
-            // keeps it off the window's children, and WS_CLIPSIBLINGS keeps a window off the siblings in front of it.
-            gdi::clip_region window_dc_clip(const syscall_context& c, const window& target, const gdi_bitmap_surface& surface,
-                                            const POINT target_client_origin)
-            {
-                auto visible = gdi::clip_region::whole(surface.width, surface.height);
-
-                if ((target.style & WS_CLIPCHILDREN) != 0)
+                if (state.selected_bitmap != 0)
                 {
-                    for_each_child_in_z_order(c, target, [&](const window& child) {
-                        if ((child.style & WS_VISIBLE) != 0)
-                        {
-                            visible.subtract(window_rect_in_parent(child, target_client_origin));
-                        }
-                        return true;
-                    });
+                    const auto bitmap = proc.gdi_bitmap_surfaces.find(state.selected_bitmap);
+                    if (bitmap == proc.gdi_bitmap_surfaces.end())
+                    {
+                        return std::nullopt;
+                    }
+                    return RECT{.left = 0,
+                                .top = 0,
+                                .right = static_cast<LONG>(bitmap->second.width),
+                                .bottom = static_cast<LONG>(bitmap->second.height)};
+                }
+                if (!has_window_surface(proc, state))
+                {
+                    return RECT{.left = 0,
+                                .top = 0,
+                                .right = static_cast<LONG>(proc.display_width),
+                                .bottom = static_cast<LONG>(proc.display_height)};
                 }
 
-                const auto* win = &target;
-                auto origin = target_client_origin;
-                while (win)
+                const auto* target = proc.windows.get(state.target_window);
+                POINT origin{};
+                const auto* root = target ? gdi::resolve_surface_root(proc, *target, origin) : nullptr;
+                if (!root)
                 {
-                    visible.intersect({.left = origin.x,
-                                       .top = origin.y,
-                                       .right = origin.x + win->client_width(),
-                                       .bottom = origin.y + win->client_height()});
-
-                    const auto* parent = c.proc.is_surface_root(*win) ? nullptr : c.proc.windows.get(win->parent_handle);
-                    if (!parent)
-                    {
-                        break;
-                    }
-
-                    const POINT parent_origin{.x = origin.x - win->client_x(), .y = origin.y - win->client_y()};
-                    if ((win->style & WS_CLIPSIBLINGS) != 0)
-                    {
-                        subtract_siblings_in_front(c, visible, *win, *parent, parent_origin);
-                    }
-
-                    win = parent;
-                    origin = parent_origin;
+                    return std::nullopt;
                 }
+                return gdi::translate_clip_rect({.left = 0, .top = 0, .right = root->width, .bottom = root->height},
+                                                -static_cast<int64_t>(origin.x) - root->client_x_offset(),
+                                                -static_cast<int64_t>(origin.y) - root->client_y_offset());
+            }
 
+            std::optional<gdi::clip_region> get_system_dc_clip(const syscall_context& c, const gdi_dc_state& state,
+                                                               const std::optional<POINT> surface_origin = std::nullopt)
+            {
+                const auto origin = surface_origin.value_or(POINT{});
+                gdi::clip_region visible{};
+                if (has_window_surface(c.proc, state))
+                {
+                    const auto* target = c.proc.windows.get(state.target_window);
+                    POINT root_origin{};
+                    if (!target || (!surface_origin && !gdi::resolve_surface_root(c.proc, *target, root_origin)))
+                    {
+                        return std::nullopt;
+                    }
+                    visible = gdi::window_clip(c.win_emu, *target, origin, gdi::window_clip_mode::dc);
+                }
+                else
+                {
+                    const auto bounds = dc_device_bounds(c.proc, state);
+                    if (!bounds)
+                    {
+                        return std::nullopt;
+                    }
+                    visible = gdi::clip_region{*bounds};
+                }
+                if (state.paint_update_rect)
+                {
+                    visible.intersect(gdi::translate_clip_rect(*state.paint_update_rect, origin.x, origin.y));
+                }
                 return visible;
             }
 
-            // Like resolve_dc_surface, plus the part of the surface the DC may change; only for the surface a call draws into.
+            std::optional<gdi::clip_region> get_effective_dc_clip(const syscall_context& c, const gdi_dc_state& state,
+                                                                  const std::optional<POINT> surface_origin = std::nullopt)
+            {
+                auto visible = get_system_dc_clip(c, state, surface_origin);
+                if (visible && state.application_clip_region)
+                {
+                    visible->intersect(*state.application_clip_region, surface_origin.value_or(POINT{}));
+                }
+                return visible;
+            }
+
+            int32_t effective_clip_complexity(const std::span<const RECT> rects)
+            {
+                if (rects.empty())
+                {
+                    return NULLREGION;
+                }
+
+                const auto area = [](const RECT& rect) {
+                    const auto width = static_cast<uint64_t>(static_cast<int64_t>(rect.right) - rect.left);
+                    const auto height = static_cast<uint64_t>(static_cast<int64_t>(rect.bottom) - rect.top);
+                    return width * height;
+                };
+                uint64_t covered_area = 0;
+                for (const auto& rect : rects)
+                {
+                    covered_area += area(rect);
+                }
+                return covered_area == area(region_bounds(rects)) ? SIMPLEREGION : COMPLEXREGION;
+            }
+
+            int32_t effective_dc_clip_complexity(const syscall_context& c, const gdi_dc_state& state)
+            {
+                const auto clip = get_effective_dc_clip(c, state);
+                return clip ? effective_clip_complexity(clip->rects()) : RGN_ERROR;
+            }
+
+            bool select_dc_clip_region(const syscall_context& c, gdi_dc_state& state, std::optional<std::vector<RECT>> clip,
+                                       const uint32_t mode)
+            {
+                if (mode < RGN_AND || mode > RGN_COPY || (!clip && mode != RGN_COPY))
+                {
+                    return false;
+                }
+
+                if (!clip)
+                {
+                    state.application_clip_region.reset();
+                    return true;
+                }
+
+                if (mode != RGN_COPY && state.application_clip_region)
+                {
+                    *clip = combine_regions(*state.application_clip_region, *clip, static_cast<int32_t>(mode));
+                }
+                else if (mode != RGN_COPY && mode != RGN_AND)
+                {
+                    const auto bounds = dc_device_bounds(c.proc, state);
+                    if (!bounds)
+                    {
+                        return false;
+                    }
+                    *clip = combine_regions(rect_region(*bounds), *clip, static_cast<int32_t>(mode));
+                }
+
+                state.application_clip_region = std::move(clip);
+                return true;
+            }
+
+            bool select_batched_clip_region(const syscall_context& c, gdi_dc_state& state, const gdi_batch_select_clip_region& selection)
+            {
+                const auto mode = selection.mode & ~k_gdi_batch_clip_null_region;
+                if ((selection.mode & k_gdi_batch_clip_null_region) != 0)
+                {
+                    return select_dc_clip_region(c, state, std::nullopt, mode);
+                }
+
+                // GreExtSelectClipRgnLocked accepts nonempty rectangles with signed 28-bit coordinates.
+                const auto& rect = selection.rect;
+                const auto valid_coordinate = [](const LONG coordinate) { return coordinate >= -(1 << 27) && coordinate < (1 << 27); };
+                if (is_empty_rect(rect) || !std::ranges::all_of(std::array{rect.left, rect.top, rect.right, rect.bottom}, valid_coordinate))
+                {
+                    return false;
+                }
+
+                return select_dc_clip_region(c, state, rect_region(rect), mode);
+            }
+
             gdi_bitmap_surface* resolve_dc_draw_target(const syscall_context& c, const hdc dc, int32_t& origin_x, int32_t& origin_y,
                                                        uint32_t& present_handle, gdi::clip_region& visible)
             {
@@ -1219,9 +1598,7 @@ namespace sogen
                 }
 
                 const auto& dc_state = c.proc.gdi_dc_states.at(static_cast<uint32_t>(dc));
-                const auto* target = dc_state.selected_bitmap == 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                visible = target ? window_dc_clip(c, *target, *surface, POINT{.x = origin_x, .y = origin_y})
-                                 : gdi::clip_region::whole(surface->width, surface->height);
+                visible = get_effective_dc_clip(c, dc_state, POINT{.x = origin_x, .y = origin_y}).value_or(gdi::clip_region{});
                 return surface;
             }
 
@@ -1254,59 +1631,12 @@ namespace sogen
                 return surface != nullptr;
             }
 
-            void sync_surface_to_guest_dib(const syscall_context& c, const gdi_bitmap_surface& surface)
-            {
-                if (surface.guest_bits == 0 || surface.guest_stride == 0 || surface.width == 0 || surface.height == 0)
-                {
-                    return;
-                }
-
-                if (surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
-                {
-                    return;
-                }
-
-                if (surface.guest_bpp != 24 && surface.guest_bpp != 32)
-                {
-                    return;
-                }
-
-                const size_t bytes_per_pixel = surface.guest_bpp / 8;
-                const size_t row_bytes = static_cast<size_t>(surface.width) * bytes_per_pixel;
-                if (surface.guest_stride < row_bytes)
-                {
-                    return;
-                }
-
-                std::vector<uint8_t> row(row_bytes);
-                for (uint32_t y = 0; y < surface.height; ++y)
-                {
-                    const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                    const auto* src = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                    for (uint32_t x = 0; x < surface.width; ++x)
-                    {
-                        uint8_t* px = row.data() + static_cast<size_t>(x) * bytes_per_pixel;
-                        const uint32_t pixel = src[x];
-                        px[0] = static_cast<uint8_t>(pixel & 0xFF);
-                        px[1] = static_cast<uint8_t>((pixel >> 8) & 0xFF);
-                        px[2] = static_cast<uint8_t>((pixel >> 16) & 0xFF);
-                        if (bytes_per_pixel == 4)
-                        {
-                            px[3] = static_cast<uint8_t>((pixel >> 24) & 0xFF);
-                        }
-                    }
-                    c.emu.write_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, row.data(), row_bytes);
-                }
-            }
-
             void present_win_surface(const syscall_context& c, uint32_t present_handle, gdi_bitmap_surface* surface)
             {
                 if (surface == nullptr)
                 {
                     return;
                 }
-
-                sync_surface_to_guest_dib(c, *surface);
 
                 if (present_handle == 0 || surface->width <= 0 || surface->height <= 0 || surface->pixels.empty())
                 {
@@ -1335,17 +1665,58 @@ namespace sogen
                 }
             }
 
-            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
-                                    const int64_t bottom)
+            struct drawing_offset
             {
-                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
-                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
-                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
-                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
+                int64_t x{};
+                int64_t y{};
+
+                RECT translate(const RECT& rect) const
+                {
+                    return {.left = clamp_to_long(rect.left + x),
+                            .top = clamp_to_long(rect.top + y),
+                            .right = clamp_to_long(rect.right + x),
+                            .bottom = clamp_to_long(rect.bottom + y)};
+                }
+
+                drawing_offset shifted(const POINTL& point) const
+                {
+                    return {.x = x + point.x, .y = y + point.y};
+                }
+            };
+
+            drawing_offset window_offset(const syscall_context& c, const uint64_t dc_attr)
+            {
+                std::array<int32_t, 3> origin{};
+                if (dc_attr != 0 && c.emu.try_read_memory(dc_attr + k_gdi_dc_attr_window_org_x_offset, &origin, sizeof(origin)))
+                {
+                    return {.x = -static_cast<int64_t>(origin[0]), .y = -static_cast<int64_t>(origin[2])};
+                }
+                return {};
             }
 
-            std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int32_t origin_x,
-                                                         const int32_t origin_y)
+            drawing_offset drawing_origin(const syscall_context& c, const uint64_t dc_attr)
+            {
+                POINTL viewport{};
+                if (dc_attr == 0 || !c.emu.try_read_memory(dc_attr + k_gdi_dc_attr_viewport_org_offset, &viewport, sizeof(viewport)))
+                {
+                    return {};
+                }
+                return window_offset(c, dc_attr).shifted(viewport);
+            }
+
+            uint64_t drawing_dc_attr(const syscall_context& c, const hdc dc)
+            {
+                uint64_t attr{};
+                return get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, attr) ? attr : 0;
+            }
+
+            drawing_offset device_position(const syscall_context& c, const hdc dc, const LONG x, const LONG y)
+            {
+                return drawing_origin(c, drawing_dc_attr(c, dc)).shifted({.x = x, .y = y});
+            }
+
+            std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int64_t origin_x,
+                                                         const int64_t origin_y)
             {
                 // win32kfull forms x + cx and y + cy as wrapping 32-bit sums, orders the edges, then adds the DC origin in 64 bits
                 // and skips an entry with an edge outside the 32-bit range without failing the call.
@@ -1743,21 +2114,42 @@ namespace sogen
                 return get_brush_color(c, static_cast<uint32_t>(background));
             }
 
-            void draw_line(gdi_bitmap_surface& surface, const gdi::clip_region& visible, int x0, int y0, const int x1, const int y1,
-                           const uint32_t color)
+            void draw_line(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, int x0, int y0,
+                           const int x1, const int y1, const uint32_t color)
             {
                 int dx = std::abs(x1 - x0);
                 const int sx = x0 < x1 ? 1 : -1;
                 int dy = -std::abs(y1 - y0);
                 const int sy = y0 < y1 ? 1 : -1;
                 int err = dx + dy;
+                bool row_dirty = false;
+                int row_min_x = x0;
+                int row_max_x = x0;
+                int row_y = y0;
+                const auto flush_row = [&] {
+                    if (row_dirty && surface.guest_bits)
+                    {
+                        const auto row = clamped_to_surface(surface, row_min_x, row_y, static_cast<int64_t>(row_max_x) + 1,
+                                                            static_cast<int64_t>(row_y) + 1);
+                        transfer_dib(c, surface, row, dib_transfer::store);
+                    }
+                    row_dirty = false;
+                };
 
-                for (;;)
+                while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
-                    if (x0 == x1 && y0 == y1)
+                    if (row_dirty)
                     {
-                        break;
+                        row_min_x = std::min(row_min_x, x0);
+                        row_max_x = std::max(row_max_x, x0);
+                    }
+                    else
+                    {
+                        row_dirty = true;
+                        row_min_x = x0;
+                        row_max_x = x0;
+                        row_y = y0;
                     }
 
                     const int e2 = err * 2;
@@ -1770,8 +2162,11 @@ namespace sogen
                     {
                         err += dx;
                         y0 += sy;
+                        flush_row();
                     }
                 }
+
+                flush_row();
             }
 
             bool point_in_rect(const int x, const int y, const RECT* clip)
@@ -1788,8 +2183,22 @@ namespace sogen
                 }
             }
 
-            void draw_text_glyph(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x, const int y, char32_t codepoint,
-                                 const uint32_t color, const RECT* clip)
+            RECT glyph_area(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t width,
+                            const int64_t height, const RECT* clip)
+            {
+                auto area = clamped_to_surface(surface, left, top, left + width, top + height);
+                if (clip)
+                {
+                    area.left = std::max(area.left, clip->left);
+                    area.top = std::max(area.top, clip->top);
+                    area.right = std::min(area.right, clip->right);
+                    area.bottom = std::min(area.bottom, clip->bottom);
+                }
+                return area;
+            }
+
+            void draw_text_glyph(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x,
+                                 const int y, char32_t codepoint, const uint32_t color, const RECT* clip)
             {
                 if (codepoint < debug_font::first_codepoint || codepoint > debug_font::last_codepoint)
                 {
@@ -1797,6 +2206,12 @@ namespace sogen
                 }
 
                 const auto& glyph = debug_font::glyphs[static_cast<size_t>(codepoint - debug_font::first_codepoint)];
+                const auto area = glyph_area(surface, x, static_cast<int64_t>(y) + k_text_glyph_y_offset, debug_font::glyph_width,
+                                             debug_font::glyph_height, clip);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
                 for (int row = 0; row < debug_font::glyph_height; ++row)
                 {
                     const uint8_t bits = glyph[static_cast<size_t>(row)];
@@ -1808,53 +2223,218 @@ namespace sogen
                         }
                     }
                 }
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
-            void draw_text(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x, const int y,
-                           const std::u16string_view text, const uint32_t color, const RECT* clip = nullptr, const uint32_t* dx = nullptr)
+            void fill_rect(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                           const int64_t top, const int64_t right, const int64_t bottom, const uint32_t color)
             {
-                int pen_x = x;
+                const auto area = clamped_to_surface(surface, left, top, right, bottom);
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    std::fill(row + x_begin, row + x_end, color);
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
+            }
+
+            void draw_text(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const POINT origin,
+                           const std::u16string_view text, const uint32_t color, const RECT* clip, const std::span<const int32_t> advances,
+                           const bool pdy)
+            {
+                int64_t pen_x = origin.x;
+                int64_t pen_y = origin.y;
                 for (size_t i = 0; i < text.size(); ++i)
                 {
-                    draw_text_glyph(surface, visible, pen_x, y, static_cast<char32_t>(text[i]), color, clip);
-                    pen_x += dx != nullptr ? static_cast<int32_t>(dx[i]) : k_text_cell_width;
+                    draw_text_glyph(c, surface, visible, clamp_to_long(pen_x), clamp_to_long(pen_y), static_cast<char32_t>(text[i]), color,
+                                    clip);
+                    pen_x += advances.empty() ? k_text_cell_width : advances[pdy ? 2 * i : i];
+                    if (pdy && !advances.empty())
+                    {
+                        pen_y += advances[2 * i + 1];
+                    }
                 }
             }
 
-            // SetTextAlign chooses which point of the text (x, y) names; draw_text starts at the top-left corner.
-            POINT text_top_left(const int x, const int y, const uint32_t text_align, const size_t count, const uint32_t* dx)
+            uint32_t blend_channel(const uint32_t source, const uint32_t destination, const uint32_t coverage)
             {
-                constexpr uint32_t ta_right = 2;
-                constexpr uint32_t ta_center = 6;
-                constexpr uint32_t ta_bottom = 8;
-                constexpr uint32_t ta_baseline = 24;
+                return (source * coverage + destination * (255 - coverage) + 127) / 255;
+            }
 
-                int width = 0;
-                for (size_t i = 0; i < count; ++i)
-                {
-                    width += dx != nullptr ? static_cast<int32_t>(dx[i]) : k_text_cell_width;
-                }
+            uint32_t blend_text_color(const uint32_t color, const uint32_t destination, const uint8_t coverage)
+            {
+                const auto blue = blend_channel(color & 0xFF, destination & 0xFF, coverage);
+                const auto green = blend_channel((color >> 8) & 0xFF, (destination >> 8) & 0xFF, coverage);
+                const auto red = blend_channel((color >> 16) & 0xFF, (destination >> 16) & 0xFF, coverage);
+                return 0xFF000000u | (red << 16) | (green << 8) | blue;
+            }
 
-                POINT origin{.x = x, .y = y};
-                if ((text_align & ta_center) == ta_center)
+            void blend_glyph_pixel(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t x, const int64_t y,
+                                   const uint32_t color, const uint8_t coverage, const RECT* clip)
+            {
+                constexpr auto int_min = static_cast<int64_t>(std::numeric_limits<int>::min());
+                constexpr auto int_max = static_cast<int64_t>(std::numeric_limits<int>::max());
+                if (coverage == 0 || x < int_min || x > int_max || y < int_min || y > int_max ||
+                    !point_in_rect(static_cast<int>(x), static_cast<int>(y), clip))
                 {
-                    origin.x -= width / 2;
-                }
-                else if ((text_align & ta_right) != 0)
-                {
-                    origin.x -= width;
-                }
-
-                if ((text_align & ta_baseline) == ta_baseline)
-                {
-                    origin.y -= static_cast<int>(k_default_font_ascent);
-                }
-                else if ((text_align & ta_bottom) != 0)
-                {
-                    origin.y -= k_text_cell_height;
+                    return;
                 }
 
-                return origin;
+                const auto sx = static_cast<int>(x);
+                const auto sy = static_cast<int>(y);
+                if (!visible.contains(sx, sy) || sx < 0 || sy < 0 || sx >= static_cast<int>(surface.width) ||
+                    sy >= static_cast<int>(surface.height))
+                {
+                    return;
+                }
+
+                auto& pixel = surface.pixels[static_cast<size_t>(sy) * surface.width + static_cast<size_t>(sx)];
+                pixel = blend_text_color(color, pixel, coverage);
+            }
+
+            void draw_layout_cell(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible,
+                                  const gdi_text::run& run, const gdi_text::cell& cell, const POINT origin, const uint32_t color,
+                                  const RECT* clip)
+            {
+                std::shared_ptr<const gdi_glyph_bitmap> bitmap{};
+                try
+                {
+                    bitmap = c.proc.gdi_font_resources.rasterize(cell.font, cell.index);
+                }
+                catch (...)
+                {
+                }
+
+                const auto cell_x = static_cast<int64_t>(origin.x) + cell.origin;
+                const auto baseline = static_cast<int64_t>(origin.y) + run.ascent + cell.shift_y;
+                if (!bitmap || bitmap->coverage.size() < static_cast<size_t>(bitmap->width) * bitmap->height)
+                {
+                    draw_text_glyph(c, surface, visible, clamp_to_long(cell_x),
+                                    clamp_to_long(static_cast<int64_t>(origin.y) + cell.shift_y), U'?', color, clip);
+                    return;
+                }
+
+                const auto left = cell_x + bitmap->left;
+                const auto top = baseline - bitmap->top;
+                const auto area = glyph_area(surface, left, top, bitmap->width, bitmap->height, clip);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
+                for (uint32_t row = 0; row < bitmap->height; ++row)
+                {
+                    for (uint32_t column = 0; column < bitmap->width; ++column)
+                    {
+                        const auto coverage = bitmap->coverage[(static_cast<size_t>(row) * bitmap->width) + column];
+                        blend_glyph_pixel(surface, visible, left + column, top + row, color, coverage, clip);
+                    }
+                }
+                transfer_dib(c, surface, area, dib_transfer::store);
+            }
+
+            // Both the direct ExtTextOutW and the batched text_out land here: `origin` is the top-left of the run's
+            // em box, `run` carries the physical font cells (or physical == false, meaning the legacy 8x16 font).
+            void draw_text_run(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible,
+                               const gdi_text::run& run, const std::u16string_view text, std::span<const int32_t> advances, const bool pdy,
+                               const POINT origin, const uint32_t foreground, const uint32_t background, const bool opaque,
+                               const RECT* clip)
+            {
+                const auto run_height = static_cast<int64_t>(run.ascent) + run.descent;
+                if (opaque && run.width > 0 && run_height > 0)
+                {
+                    const int64_t right = origin.x + run.width;
+                    const int64_t bottom = origin.y + run_height;
+                    fill_rect(c, surface, visible, clip ? std::max(origin.x, clip->left) : origin.x,
+                              clip ? std::max(origin.y, clip->top) : origin.y, clip ? std::min<int64_t>(right, clip->right) : right,
+                              clip ? std::min<int64_t>(bottom, clip->bottom) : bottom, background);
+                }
+
+                if (!run.physical)
+                {
+                    draw_text(c, surface, visible, origin, text, foreground, clip, advances, pdy);
+                    return;
+                }
+
+                for (const auto& cell : run.cells)
+                {
+                    draw_layout_cell(c, surface, visible, run, cell, origin, foreground, clip);
+                }
+            }
+
+            // SetTextAlign chooses which point of the text (x, y) names; the returned origin is the top-left corner
+            // of the run's em box.
+            POINT align_text_origin(const int64_t x, const int64_t y, const uint32_t text_align, const int64_t width, const int32_t ascent,
+                                    const int32_t descent)
+            {
+                auto origin_x = x;
+                if ((text_align & k_ta_center) == k_ta_center)
+                {
+                    origin_x -= width / 2;
+                }
+                else if ((text_align & k_ta_right) != 0)
+                {
+                    origin_x -= width;
+                }
+
+                auto origin_y = y;
+                if ((text_align & k_ta_baseline) == k_ta_baseline)
+                {
+                    origin_y -= ascent;
+                }
+                else if ((text_align & k_ta_bottom) != 0)
+                {
+                    origin_y -= static_cast<int64_t>(ascent) + descent;
+                }
+
+                return {.x = clamp_to_long(origin_x), .y = clamp_to_long(origin_y)};
+            }
+
+            gdi_text::run layout_for_logfont(const syscall_context& c, const std::optional<EMU_LOGFONTW>& logfont,
+                                             const std::u16string_view text, const gdi_text::glyph_input input,
+                                             const std::span<const int32_t> advances, const bool advances_have_y)
+            {
+                gdi_text::run result{};
+                if (logfont)
+                {
+                    try
+                    {
+                        result = gdi_text::layout(make_font_source(c), *logfont, text, input, advances, advances_have_y, k_text_cell_width);
+                    }
+                    catch (...)
+                    {
+                        result = {};
+                    }
+                }
+
+                if (!result.physical)
+                {
+                    result.ascent = static_cast<int32_t>(k_default_font_ascent);
+                    result.descent = static_cast<int32_t>(k_default_font_descent);
+                    result.em_height = static_cast<int32_t>(k_default_font_height);
+                    result.width = 0;
+                    for (size_t i = 0; i < text.size(); ++i)
+                    {
+                        result.width += advances.empty() ? k_text_cell_width : advances[advances_have_y ? i * 2 : i];
+                    }
+                }
+
+                return result;
+            }
+
+            struct measured_text
+            {
+                int64_t width{};
+                int32_t height = static_cast<int32_t>(k_default_font_height);
+                bool physical{false};
+            };
+
+            measured_text measure_text_for_dc(const syscall_context& c, const hdc dc, const std::u16string_view text,
+                                              const gdi_text::glyph_input input, const gdi_text::measure_visitor& visit)
+            {
+                const auto measured =
+                    gdi_text::measure(make_font_source(c), logfont_for_dc(c, dc), text, input, {}, false, k_text_cell_width, visit);
+                return {.width = measured.width,
+                        .height = measured.physical ? measured.ascent + measured.descent : static_cast<int32_t>(k_default_font_height),
+                        .physical = measured.physical};
             }
 
             bool is_stock_object_selected(const syscall_context& c, const hdc dc, const uint32_t attr_offset, const uint32_t stock_index)
@@ -1868,16 +2448,6 @@ namespace sogen
                 uint32_t selected = 0;
                 c.win_emu.memory.try_read_memory(dc_attr + attr_offset, &selected, sizeof(selected));
                 return selected != 0 && selected == static_cast<uint32_t>(read_gdi_object_slot(c, stock_index));
-            }
-
-            void fill_rect(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                           const int64_t right, const int64_t bottom, const uint32_t color)
-            {
-                visible.for_each_span(clamped_to_surface(surface, left, top, right, bottom),
-                                      [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                                          auto* row = surface_row(surface, y);
-                                          std::fill(row + x_begin, row + x_end, color);
-                                      });
             }
 
             uint8_t get_dc_rop2(const syscall_context& c, const hdc dc)
@@ -1915,23 +2485,29 @@ namespace sogen
                 return 0xFF000000u | (result & 0x00FFFFFFu);
             }
 
-            void fill_rect_rop2(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
+            void fill_rect_rop2(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                                const int64_t top, const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
             {
-                visible.for_each_span(clamped_to_surface(surface, left, top, right, bottom),
-                                      [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                                          auto* row = surface_row(surface, y);
-                                          for (auto x = x_begin; x < x_end; ++x)
-                                          {
-                                              row[x] = apply_rop2(rop2, color, row[x]);
-                                          }
-                                      });
+                const auto area = clamped_to_surface(surface, left, top, right, bottom);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    for (auto x = x_begin; x < x_end; ++x)
+                    {
+                        row[x] = apply_rop2(rop2, color, row[x]);
+                    }
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
             // The outline is the closed polyline through the corners (left, top) and (right - 1, bottom - 1), each
             // segment drawn without its last pixel, so a 1x1 rectangle draws nothing and every pixel is hit once.
-            void draw_rectangle_outline(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                        const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
+            void draw_rectangle_outline(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible,
+                                        const int64_t left, const int64_t top, const int64_t right, const int64_t bottom,
+                                        const uint32_t color, const uint8_t rop2)
             {
                 const auto right_edge = right - 1;
                 const auto bottom_edge = bottom - 1;
@@ -1940,15 +2516,15 @@ namespace sogen
                     return;
                 }
 
-                fill_rect_rop2(surface, visible, left, top, right, top + 1, color, rop2);
+                fill_rect_rop2(c, surface, visible, left, top, right, top + 1, color, rop2);
                 if (bottom_edge > top)
                 {
-                    fill_rect_rop2(surface, visible, left, bottom_edge, right, bottom, color, rop2);
+                    fill_rect_rop2(c, surface, visible, left, bottom_edge, right, bottom, color, rop2);
                 }
-                fill_rect_rop2(surface, visible, left, top + 1, left + 1, bottom_edge, color, rop2);
+                fill_rect_rop2(c, surface, visible, left, top + 1, left + 1, bottom_edge, color, rop2);
                 if (right_edge > left)
                 {
-                    fill_rect_rop2(surface, visible, right_edge, top + 1, right, bottom_edge, color, rop2);
+                    fill_rect_rop2(c, surface, visible, right_edge, top + 1, right, bottom_edge, color, rop2);
                 }
             }
 
@@ -2085,6 +2661,8 @@ namespace sogen
                 uint32_t present_handle = 0;
                 gdi::clip_region visible{};
                 (void)get_dc_state_and_draw_target(c, dc, dc_state, surface, origin_x, origin_y, visible, &present_handle);
+                // GDI flushes before changing the window origin, but each record carries its own viewport origin.
+                const auto base = surface ? window_offset(c, drawing_dc_attr(c, dc)) : drawing_offset{};
 
                 const auto* bytes = reinterpret_cast<const uint8_t*>(batch.Buffer);
                 size_t offset = 0;
@@ -2096,8 +2674,25 @@ namespace sogen
                         break;
                     }
 
-                    if ((header->cmd == k_gdi_batch_cmd_delete_object || header->cmd == k_gdi_batch_cmd_delete_region) &&
-                        static_cast<size_t>(header->size) >= sizeof(gdi_batch_delete_object))
+                    if (dc_state && header->cmd == k_gdi_batch_cmd_select_clip_region &&
+                        static_cast<size_t>(header->size) >= sizeof(gdi_batch_select_clip_region))
+                    {
+                        gdi_batch_select_clip_region selection{};
+                        std::memcpy(&selection, bytes + offset, sizeof(selection));
+                        if (select_batched_clip_region(c, *dc_state, selection) && surface)
+                        {
+                            visible = get_effective_dc_clip(c, *dc_state, POINT{.x = origin_x, .y = origin_y}).value_or(gdi::clip_region{});
+                        }
+                    }
+                    else if (header->cmd == k_gdi_batch_cmd_select_font &&
+                             static_cast<size_t>(header->size) >= sizeof(gdi_batch_select_font))
+                    {
+                        gdi_batch_select_font selection{};
+                        std::memcpy(&selection, bytes + offset, sizeof(selection));
+                        (void)select_dc_font(c, dc, static_cast<uint32_t>(selection.font));
+                    }
+                    else if ((header->cmd == k_gdi_batch_cmd_delete_object || header->cmd == k_gdi_batch_cmd_delete_region) &&
+                             static_cast<size_t>(header->size) >= sizeof(gdi_batch_delete_object))
                     {
                         gdi_batch_delete_object delete_object{};
                         std::memcpy(&delete_object, bytes + offset, sizeof(delete_object));
@@ -2108,41 +2703,64 @@ namespace sogen
                              static_cast<size_t>(header->size) >= offsetof(gdi_batch_text_out, string))
                     {
                         const auto* text_out = reinterpret_cast<const gdi_batch_text_out*>(header);
-                        RECT clip_rect{.left = text_out->rect.left + origin_x,
-                                       .top = text_out->rect.top + origin_y,
-                                       .right = text_out->rect.right + origin_x,
-                                       .bottom = text_out->rect.bottom + origin_y};
+                        const auto offset_on_dc = base.shifted(text_out->viewport_org);
+                        const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
+                        const auto clip_rect = shift.translate(text_out->rect);
                         const auto has_rect = (text_out->options & k_gdibs_no_rect) == 0;
-                        if ((text_out->options & ETO_OPAQUE) != 0 && (text_out->options & k_gdibs_no_rect) == 0)
+                        if ((text_out->options & ETO_OPAQUE) != 0 && has_rect)
                         {
-                            fill_rect(*surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
+                            fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                                       colorref_to_bgra(text_out->background));
-                            accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y,
-                                                      clip_rect.right - origin_x, clip_rect.bottom - origin_y);
+                            const auto bounds = offset_on_dc.translate(text_out->rect);
+                            accumulate_drawing_bounds(c, dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
                         }
 
-                        // The payload after `string` holds the text, then the advances. dx_offset is 0 without advances and
-                        // otherwise the text size rounded up to a ULONG (GDIBSTEXTOUT::Size). The guest controls the batch, so
-                        // both parts are checked to fit inside this command before being read.
+                        // The payload after `string` holds the text, then the advances; with ETO_PDY each character
+                        // contributes two LONGs (x and y), so the advance block doubles. dx_offset is 0 without
+                        // advances and otherwise the text size rounded up to a ULONG (GDIBSTEXTOUT::Size). The guest
+                        // controls the batch, so both parts are checked to fit inside this command before being read.
                         const auto payload_capacity = static_cast<size_t>(header->size) - offsetof(gdi_batch_text_out, string);
                         const auto dx_offset = static_cast<size_t>(text_out->dx_offset);
                         const auto text_bytes = static_cast<size_t>(text_out->count) * sizeof(char16_t);
-                        const auto dx_bytes = dx_offset != 0 ? static_cast<size_t>(text_out->count) * sizeof(uint32_t) : 0;
+                        const auto pdy = (text_out->options & k_eto_pdy) != 0;
+                        const auto advance_count = static_cast<size_t>(text_out->count) * (pdy ? 2 : 1);
+                        const auto dx_bytes = dx_offset != 0 ? advance_count * sizeof(int32_t) : 0;
                         if (text_bytes <= payload_capacity &&
                             (dx_offset == 0 ||
                              (dx_offset >= text_bytes && dx_offset <= payload_capacity && dx_bytes <= payload_capacity - dx_offset)))
                         {
-                            const auto* text = reinterpret_cast<const char16_t*>(text_out->string.data());
-                            const auto* advances = dx_offset != 0
-                                                       ? reinterpret_cast<const uint32_t*>(
-                                                             reinterpret_cast<const std::byte*>(text_out->string.data()) + dx_offset)
-                                                       : nullptr;
-                            const auto top_left = text_top_left(text_out->x + text_out->viewport_org.x + origin_x,
-                                                                text_out->y + text_out->viewport_org.y + origin_y, text_out->text_align,
-                                                                text_out->count, advances);
-                            draw_text(*surface, visible, top_left.x, top_left.y, std::u16string_view(text, text_out->count),
-                                      colorref_to_bgra(text_out->foreground),
-                                      has_rect && (text_out->options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr, advances);
+                            std::u16string text(text_out->count, u'\0');
+                            std::memcpy(text.data(), text_out->string.data(), text_bytes);
+                            std::vector<int32_t> advances{};
+                            if (dx_offset != 0)
+                            {
+                                advances.resize(advance_count);
+                                std::memcpy(advances.data(), reinterpret_cast<const std::byte*>(text_out->string.data()) + dx_offset,
+                                            dx_bytes);
+                            }
+
+                            try
+                            {
+                                // The record carries the font that was selected when the call was batched; only fall
+                                // back to the DC's current font when that handle no longer maps to a LOGFONT.
+                                auto logfont = logfont_for_handle(c, static_cast<uint32_t>(text_out->font));
+                                if (!logfont)
+                                {
+                                    logfont = logfont_for_dc(c, dc);
+                                }
+                                const auto input = (text_out->options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices
+                                                                                                : gdi_text::glyph_input::characters;
+                                const auto run = layout_for_logfont(c, logfont, text, input, advances, pdy);
+                                const auto origin = align_text_origin(text_out->x + shift.x, text_out->y + shift.y, text_out->text_align,
+                                                                      run.width, run.ascent, run.descent);
+                                draw_text_run(c, *surface, visible, run, text, advances, pdy, origin,
+                                              colorref_to_bgra(text_out->foreground), colorref_to_bgra(text_out->background),
+                                              text_out->bk_mode == k_bk_mode_opaque,
+                                              has_rect && (text_out->options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
+                            }
+                            catch (...)
+                            {
+                            }
                         }
                     }
                     else if (surface && header->cmd == k_gdi_batch_cmd_text_out_rect &&
@@ -2151,23 +2769,23 @@ namespace sogen
                         const auto* text_out_rect = reinterpret_cast<const gdi_batch_text_out_rect*>(header);
                         if ((text_out_rect->options & ETO_OPAQUE) != 0)
                         {
-                            const int64_t shift_x = static_cast<int64_t>(text_out_rect->viewport_org.x) + origin_x;
-                            const int64_t shift_y = static_cast<int64_t>(text_out_rect->viewport_org.y) + origin_y;
-                            const auto& rect = text_out_rect->rect;
-                            fill_rect(*surface, visible, std::min(rect.left, rect.right) + shift_x,
-                                      std::min(rect.top, rect.bottom) + shift_y, std::max(rect.left, rect.right) + shift_x,
-                                      std::max(rect.top, rect.bottom) + shift_y, colorref_to_bgra(text_out_rect->background));
-                            accumulate_drawing_bounds(c, dc, static_cast<int64_t>(rect.left) + text_out_rect->viewport_org.x,
-                                                      static_cast<int64_t>(rect.top) + text_out_rect->viewport_org.y,
-                                                      static_cast<int64_t>(rect.right) + text_out_rect->viewport_org.x,
-                                                      static_cast<int64_t>(rect.bottom) + text_out_rect->viewport_org.y);
+                            const auto rect = base.shifted(text_out_rect->viewport_org).translate(text_out_rect->rect);
+                            fill_rect(c, *surface, visible, static_cast<int64_t>((std::min)(rect.left, rect.right)) + origin_x,
+                                      static_cast<int64_t>((std::min)(rect.top, rect.bottom)) + origin_y,
+                                      static_cast<int64_t>((std::max)(rect.left, rect.right)) + origin_x,
+                                      static_cast<int64_t>((std::max)(rect.top, rect.bottom)) + origin_y,
+                                      colorref_to_bgra(text_out_rect->background));
+                            accumulate_drawing_bounds(c, dc, rect.left, rect.top, rect.right, rect.bottom);
                         }
                     }
                     else if (surface && header->cmd == k_gdi_batch_cmd_poly_pat_blt &&
                              static_cast<size_t>(header->size) >= k_gdi_poly_pat_blt_rect_offset)
                     {
-                        uint32_t declared_count = 0;
-                        std::memcpy(&declared_count, bytes + offset + 0x0C, sizeof(declared_count));
+                        uint32_t declared_count{};
+                        POINTL viewport{};
+                        std::memcpy(&declared_count, bytes + offset + offsetof(gdi_batch_poly_pat_blt, count), sizeof(declared_count));
+                        std::memcpy(&viewport, bytes + offset + offsetof(gdi_batch_poly_pat_blt, viewport_org), sizeof(viewport));
+                        const auto shift = base.shifted(viewport);
 
                         const auto available_rects =
                             (static_cast<size_t>(header->size) - k_gdi_poly_pat_blt_rect_offset) / k_gdi_pat_rect_size;
@@ -2184,12 +2802,13 @@ namespace sogen
                                 brush != 0 ? get_brush_color_in_dc(c, dc, static_cast<uint32_t>(brush)) : get_dc_brush_color(c, dc);
                             if (color)
                             {
-                                fill_rect(*surface, visible, rect.x + origin_x, rect.y + origin_y, rect.x + rect.width + origin_x,
-                                          rect.y + rect.height + origin_y, *color);
+                                const auto left = rect.x + shift.x;
+                                const auto top = rect.y + shift.y;
+                                fill_rect(c, *surface, visible, left + origin_x, top + origin_y, left + rect.width + origin_x,
+                                          top + rect.height + origin_y, *color);
                                 if (rect.width != 0 && rect.height != 0)
                                 {
-                                    accumulate_drawing_bounds(c, dc, rect.x, rect.y, static_cast<int64_t>(rect.x) + rect.width,
-                                                              static_cast<int64_t>(rect.y) + rect.height);
+                                    accumulate_drawing_bounds(c, dc, left, top, left + rect.width, top + rect.height);
                                 }
                             }
                         }
@@ -2579,6 +3198,33 @@ namespace sogen
                 return mapping;
             }
 
+            std::optional<RECT> map_dc_clip_rect(const syscall_context& c, const hdc dc, const RECT& rect, const bool to_device)
+            {
+                const auto attr = find_mapping_dc_attr(c, dc);
+                const auto mapping = attr ? load_dc_mapping(c, *attr) : std::nullopt;
+                if (!mapping)
+                {
+                    return std::nullopt;
+                }
+
+                const auto convert = to_device ? gdi::logical_to_device : gdi::device_to_logical;
+                const auto first = convert(*mapping, {rect.left, rect.top});
+                const auto second = convert(*mapping, {rect.right, rect.bottom});
+                if (!first || !second)
+                {
+                    return std::nullopt;
+                }
+
+                if (!to_device)
+                {
+                    return RECT{.left = first->x, .top = first->y, .right = second->x, .bottom = second->y};
+                }
+                return RECT{.left = std::min(first->x, second->x),
+                            .top = std::min(first->y, second->y),
+                            .right = std::max(first->x, second->x),
+                            .bottom = std::max(first->y, second->y)};
+            }
+
             // gdi32 trusts its cached matrices whenever flXform is clean, so a change made here has to stay dirty.
             bool store_dc_mapping(const syscall_context& c, const uint64_t dc_attr, const gdi::dc_mapping& mapping)
             {
@@ -2612,8 +3258,25 @@ namespace sogen
             {
                 std::array<uint8_t, k_gdi_dc_attr_size> zeroed{};
                 c.emu.write_memory(dc_attr, zeroed.data(), zeroed.size());
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_dirty_offset, &k_gdi_dirty_charset, sizeof(k_gdi_dirty_charset));
                 initialize_dc_mapping(c, dc_attr);
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_rop2_offset, &k_r2_copypen, sizeof(k_r2_copypen));
+
+                constexpr int32_t compatible_graphics_mode = 1;
+                constexpr int32_t alternate_fill_mode = 1;
+                constexpr int32_t black_on_white_stretch_mode = 1;
+                constexpr uint32_t default_dpi_scale_value = 1;
+                constexpr std::array<uint8_t, 3> default_dc_modes{k_bk_mode_opaque, alternate_fill_mode, black_on_white_stretch_mode};
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_dpi_scale_value_offset, &default_dpi_scale_value,
+                                   sizeof(default_dpi_scale_value));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_graphics_mode_offset, &compatible_graphics_mode,
+                                   sizeof(compatible_graphics_mode));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_background_mode_byte_offset, &default_dc_modes[0], sizeof(default_dc_modes[0]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_fill_mode_byte_offset, &default_dc_modes[1], sizeof(default_dc_modes[1]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_stretch_mode_byte_offset, &default_dc_modes[2], sizeof(default_dc_modes[2]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_fill_mode_offset, &alternate_fill_mode, sizeof(alternate_fill_mode));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_stretch_mode_offset, &black_on_white_stretch_mode,
+                                   sizeof(black_on_white_stretch_mode));
 
                 constexpr uint32_t white = 0x00FFFFFFu;
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_dc_brush_color_offset, &white, sizeof(white));
@@ -2621,6 +3284,9 @@ namespace sogen
                 // A new DC draws opaque text on white; gdi32 batches text with the realized background color.
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_background_color_offset, &white, sizeof(white));
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_realized_background_color_offset, &white, sizeof(white));
+
+                // gdi32 reads the background mode straight from DC_ATTR without a syscall; a new DC starts opaque.
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_bk_mode_offset, &k_bk_mode_opaque, sizeof(k_bk_mode_opaque));
 
                 const std::array<std::pair<uint32_t, uint32_t>, 3> default_objects{{
                     {k_stock_system_font_index, k_gdi_dc_attr_font_offset},
@@ -2652,7 +3318,9 @@ namespace sogen
                 const auto handle_value = allocate_gdi_handle(c, k_gdi_dc_type, dc_attr, dc_attr);
                 if (handle_value != 0)
                 {
-                    c.proc.gdi_dc_states[handle_value] = {};
+                    auto& state = c.proc.gdi_dc_states[handle_value];
+                    state = {};
+                    c.emu.read_memory(dc_attr + k_gdi_dc_attr_font_offset, &state.selected_font, sizeof(state.selected_font));
                 }
                 else
                 {
@@ -2725,10 +3393,37 @@ namespace sogen
                 return handle_value;
             }
 
+            constexpr uint32_t k_raster_cap_bitblt = 0x0001;
+            constexpr uint32_t k_raster_cap_bitmap64 = 0x0008;
+            constexpr uint32_t k_raster_cap_gdi20_output = 0x0010;
+            constexpr uint32_t k_raster_cap_di_bitmap = 0x0080;
+            constexpr uint32_t k_raster_cap_dib_to_device = 0x0200;
+            constexpr uint32_t k_raster_cap_stretchblt = 0x0800;
+            constexpr uint32_t k_raster_cap_stretchdib = 0x2000;
+
             uint32_t get_device_caps_value(const process_context& proc, const uint32_t index)
             {
                 switch (index)
                 {
+                case 0: // DRIVERVERSION
+                    return 0x4000;
+                case 2: // TECHNOLOGY
+                    return 1;
+                case 16: // NUMBRUSHES
+                case 18: // NUMPENS
+                    return std::numeric_limits<uint32_t>::max();
+                case 28: // CURVECAPS
+                    return 0x1FF;
+                case 30: // LINECAPS
+                    return 0xFE;
+                case 32: // POLYGONALCAPS
+                    return 0xFF;
+                case 34: // TEXTCAPS
+                    return 0x7807;
+                case 106: // NUMRESERVED
+                    return 20;
+                case 108: // COLORRES
+                    return 24;
                 case 4: // HORZSIZE
                     return (proc.display_width * 254) / (k_default_dpi * 10);
                 case 6: // VERTSIZE
@@ -2739,16 +3434,27 @@ namespace sogen
                 case 0xA:  // VERTRES
                 case 0x75: // DESKTOPVERTRES
                     return proc.display_height;
-                case 14:
-                case 0x28: // PLANES
-                case 0x2A: // NUMBRUSHES
-                case 0x2C: // NUMPENS
+                case 12: // BITSPIXEL
+                    return 32;
+                case 14: // PLANES
                     return 1;
+                case 24: // NUMCOLORS
+                    return std::numeric_limits<uint32_t>::max();
+                case 36: // CLIPCAPS
+                    return 1;
+                case 38: // RASTERCAPS
+                    return k_raster_cap_bitblt | k_raster_cap_bitmap64 | k_raster_cap_gdi20_output | k_raster_cap_di_bitmap |
+                           k_raster_cap_dib_to_device | k_raster_cap_stretchblt | k_raster_cap_stretchdib;
+                case 0x28: // ASPECTX
+                case 0x2A: // ASPECTY
+                    return 36;
+                case 0x2C: // ASPECTXY
+                    return 51;
                 case 0x58: // LOGPIXELSX
                 case 0x5A: // LOGPIXELSY
                     return k_default_dpi;
-                case 12:
-                    return 32;
+                case 0x74: // VREFRESH
+                    return proc.display_refresh_rate;
                 default:
                     return 0;
                 }
@@ -2839,7 +3545,7 @@ namespace sogen
                 case k_gdi_font_type:
                     return k_logfontw_size;
                 case k_gdi_bitmap_type:
-                    return k_bitmap_size;
+                    return k_bitmap64_size;
                 case k_gdi_region_type:
                     return k_gdi_region_attr_size;
                 default:
@@ -2906,18 +3612,46 @@ namespace sogen
 #endif
             }
 
-            EMU_D3DKMT_ADAPTERINFO make_default_dxgk_adapter_info()
+            std::optional<std::vector<uint8_t>> read_dxgk_private_data(const syscall_context& c, const uint64_t address,
+                                                                       const uint32_t size)
             {
-                EMU_D3DKMT_ADAPTERINFO adapter_info{};
-                adapter_info.hAdapter = k_dxgk_adapter_handle;
-                adapter_info.AdapterLuid = k_dxgk_adapter_luid;
-                adapter_info.NumOfSources = k_dxgk_adapter_source_count;
-                adapter_info.bPrecisePresentRegionsPreferred = FALSE;
-                return adapter_info;
+                if (size == 0)
+                {
+                    return std::vector<uint8_t>{};
+                }
+                if (address == 0)
+                {
+                    return std::nullopt;
+                }
+                const auto end = address + size;
+                if (end < address)
+                {
+                    return std::nullopt;
+                }
+
+                for (auto cursor = address; cursor < end;)
+                {
+                    const auto region = c.win_emu.memory.get_region_info(cursor);
+                    if (!region.is_committed || region.permissions.is_guarded() ||
+                        (region.permissions.common & memory_permission::read) == memory_permission::none)
+                    {
+                        return std::nullopt;
+                    }
+
+                    const auto region_end = region.start + region.length;
+                    if (region_end <= cursor)
+                    {
+                        return std::nullopt;
+                    }
+                    cursor = std::min(end, region_end);
+                }
+
+                std::vector<uint8_t> data(size);
+                return c.emu.try_read_memory(address, data.data(), data.size()) ? std::optional{std::move(data)} : std::nullopt;
             }
 
             uint64_t infer_warp_allocation_size_from_private_data(const syscall_context& c, const uint64_t private_data,
-                                                                  const uint32_t private_data_size)
+                                                                  const uint32_t private_data_size, dxgk_state::surface_layout& surface)
             {
                 if (private_data == 0 || private_data_size < 0x1C)
                 {
@@ -2937,7 +3671,7 @@ namespace sogen
 
                 if (kind == 1)
                 {
-                    return width_or_size != 0 && pitch == byte_size ? byte_size : 0;
+                    return width_or_size != 0 && pitch >= width_or_size && byte_size >= pitch ? byte_size : 0;
                 }
 
                 if (kind == 3)
@@ -2948,6 +3682,10 @@ namespace sogen
                     }
 
                     const uint64_t minimum_size = static_cast<uint64_t>(pitch) * height;
+                    if (byte_size >= minimum_size && pitch >= uint64_t{width_or_size} * sizeof(uint32_t))
+                    {
+                        surface = {.width = width_or_size, .height = height, .pitch = pitch};
+                    }
                     return byte_size >= minimum_size ? byte_size : 0;
                 }
 
@@ -2966,6 +3704,133 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            NTSTATUS write_default_dxgk_adapter_array(const syscall_context& c, const UINT32 adapter_capacity,
+                                                      const emulator_pointer adapters)
+            {
+                if (adapters == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (adapter_capacity < dxgk_state::adapters.size())
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                c.emu.write_memory(adapters, dxgk_state::adapters.data(), sizeof(dxgk_state::adapters));
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS write_node_metadata(const syscall_context& c, const EMU_D3DKMT_QUERYADAPTERINFO& query)
+            {
+                constexpr size_t node_metadata_size = 78;
+                if (query.PrivateDriverDataSize < node_metadata_size)
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                uint32_t node_ordinal_and_adapter_index = 0;
+                c.emu.read_memory(query.pPrivateDriverData, &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+
+                const uint32_t node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
+                constexpr uint32_t node_count = 7;
+                if (node_ordinal >= node_count || (node_ordinal_and_adapter_index >> 16) != 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                std::array<uint8_t, node_metadata_size> node_metadata{};
+                std::array<char16_t, 32> friendly_name{};
+
+                uint32_t engine_type = 1;
+                constexpr uint8_t gpu_mmu_supported = 0;
+                constexpr uint8_t io_mmu_supported = 1;
+                constexpr std::u16string_view name = u"3DNode"sv;
+
+                std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
+                friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
+                friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
+
+                std::memcpy(node_metadata.data(), &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+                std::memcpy(node_metadata.data() + sizeof(node_ordinal_and_adapter_index), &engine_type, sizeof(engine_type));
+                std::memcpy(node_metadata.data() + 2 * sizeof(uint32_t), friendly_name.data(), sizeof(friendly_name));
+                node_metadata[node_metadata_size - 2] = gpu_mmu_supported;
+                node_metadata[node_metadata_size - 1] = io_mmu_supported;
+
+                c.emu.write_memory(query.pPrivateDriverData, node_metadata.data(), node_metadata.size());
+                return STATUS_SUCCESS;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION make_dxgk_adapter_statistics(const bool is_discrete_adapter)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION info{};
+                info.NbSegments = is_discrete_adapter ? 3 : 2;
+                info.NodeCount = 7;
+                info.VidPnSourceCount = is_discrete_adapter ? 4 : 1;
+                info.VSyncEnabled = is_discrete_adapter ? 1 : 0;
+                info.Flags = is_discrete_adapter ? 6 : 1;
+                return info;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION make_dxgk_segment_statistics(const bool is_discrete_adapter,
+                                                                                        const uint32_t segment_id)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION info{};
+                info.Aperture = 1;
+
+                if (is_discrete_adapter)
+                {
+                    switch (segment_id)
+                    {
+                    case 0:
+                        info.CommitLimit = 68630487040ull;
+                        info.PowerFlags = 1;
+                        info.SegmentProperties = 0x141;
+                        break;
+                    case 1:
+                        info.CommitLimit = 12698255360ull;
+                        info.BytesCommitted = 857128960ull;
+                        info.BytesResident = 1842241536ull;
+                        info.TotalBytesEvicted = 1195408609280ull;
+                        info.AllocsCommitted = 4924;
+                        info.AllocsResident = 6232;
+                        info.Aperture = 0;
+                        info.SegmentProperties = 0x4;
+                        break;
+                    case 2:
+                        info.CommitLimit = std::numeric_limits<UINT64>::max();
+                        info.BytesCommitted = 108326912ull;
+                        info.BytesResident = 118906880ull;
+                        info.TotalBytesEvicted = 151725592576ull;
+                        info.AllocsCommitted = 729;
+                        info.AllocsResident = 849;
+                        info.PowerFlags = 0x3;
+                        info.SegmentProperties = 0x149;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                else if (segment_id == 0)
+                {
+                    info.CommitLimit = 68630491136ull;
+                    info.BytesCommitted = 8192;
+                    info.BytesResident = 8192;
+                    info.AllocsCommitted = 2;
+                    info.AllocsResident = 2;
+                    info.SegmentProperties = 0x101;
+                }
+                else
+                {
+                    info.CommitLimit = std::numeric_limits<UINT64>::max();
+                    info.TotalBytesEvicted = 11984896;
+                    info.PowerFlags = 0x3;
+                    info.SegmentProperties = 0x109;
+                }
+
+                return info;
+            }
+
             template <typename TDestroyAllocation>
             NTSTATUS destroy_dxgk_allocations(const syscall_context& c, const emulator_object<TDestroyAllocation> destroy_allocation)
             {
@@ -2977,7 +3842,7 @@ namespace sogen
                 NTSTATUS status = STATUS_SUCCESS;
 
                 destroy_allocation.access([&](const TDestroyAllocation& params) {
-                    if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                    if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                     {
                         dxgk_warn(c, "DestroyAllocation: Unexpected device 0x%X", params.hDevice);
                     }
@@ -3022,6 +3887,85 @@ namespace sogen
                 });
 
                 return status;
+            }
+
+            using dxgk_fence_point = dxgk_state::fence_point;
+
+            template <typename T>
+            bool valid_dxgk_array(const uint64_t address, const uint32_t count)
+            {
+                constexpr auto max_address = std::numeric_limits<uint64_t>::max();
+                return count != 0 && address != 0 && address <= max_address - uint64_t{count} * sizeof(T);
+            }
+
+            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
+                                                                                const uint64_t handles_address,
+                                                                                const uint64_t values_address,
+                                                                                const std::optional<uint32_t> first_handle = {})
+            {
+                if (!valid_dxgk_array<uint32_t>(handles_address, count) || !valid_dxgk_array<uint64_t>(values_address, count))
+                {
+                    return std::nullopt;
+                }
+
+                const emulator_object<uint32_t> handles{c.emu, handles_address};
+                const emulator_object<uint64_t> values{c.emu, values_address};
+                std::vector<dxgk_fence_point> points;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const auto handle = i == 0 && first_handle ? first_handle : handles.try_read(i);
+                    const auto value = values.try_read(i);
+                    if (!handle || !value)
+                    {
+                        return std::nullopt;
+                    }
+                    points.push_back({.handle = *handle, .value = *value});
+                }
+                return points;
+            }
+
+            struct warp_sync_packet
+            {
+                uint32_t magic;
+                uint32_t size;
+                handle start_event;
+                handle completion_event;
+            };
+
+            static_assert(sizeof(warp_sync_packet) == 24);
+
+            constexpr uint32_t warp_sync_magic = 0x434E5953;
+
+            NTSTATUS read_legacy_warp_sync(const syscall_context& c, const uint64_t address, const uint32_t length,
+                                           std::optional<dxgk_state::submission_events>& events)
+            {
+                uint32_t magic{};
+                if (address == 0 || length < sizeof(magic) || !c.emu.try_read_memory(address, &magic, sizeof(magic)) ||
+                    magic != warp_sync_magic)
+                {
+                    return STATUS_SUCCESS;
+                }
+
+                warp_sync_packet sync{};
+                if (length < sizeof(sync) || !c.emu.try_read_memory(address, &sync, sizeof(sync)) || sync.size != sizeof(sync))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const dxgk_state::submission_events decoded{.start = sync.start_event, .completion = sync.completion_event};
+                if (!dxgk_state::valid_submission_events(c.proc, decoded))
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                constexpr std::array<uint32_t, 2> ack{0x4B415953, 8};
+                if (!c.emu.try_write_memory(address, ack.data(), sizeof(ack)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                events = decoded;
+                return STATUS_SUCCESS;
             }
 
             bool rop3_uses_pattern(const uint8_t rop3)
@@ -3072,18 +4016,23 @@ namespace sogen
                 return out;
             }
 
-            void fill_rect_rop3(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                const int64_t right, const int64_t bottom, const uint8_t rop3, const uint32_t pattern)
+            void fill_rect_rop3(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                                const int64_t top, const int64_t right, const int64_t bottom, const uint8_t rop3, const uint32_t pattern)
             {
-                visible.for_each_span(
-                    clamped_to_surface(surface, std::min(left, right), std::min(top, bottom), std::max(left, right), std::max(top, bottom)),
-                    [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                        auto* row = surface_row(surface, y);
-                        for (auto x = x_begin; x < x_end; ++x)
-                        {
-                            row[x] = apply_rop3(rop3, 0, row[x], pattern) | 0xFF000000u;
-                        }
-                    });
+                const auto area =
+                    clamped_to_surface(surface, std::min(left, right), std::min(top, bottom), std::max(left, right), std::max(top, bottom));
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    for (auto x = x_begin; x < x_end; ++x)
+                    {
+                        row[x] = apply_rop3(rop3, 0, row[x], pattern) | 0xFF000000u;
+                    }
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
             // Windows fails a request whose output would exceed this many bytes before writing anything.
@@ -3122,20 +4071,19 @@ namespace sogen
             }
 
             template <typename Entry>
-            bool write_repeated_entries(const syscall_context& c, const emulator_pointer buffer, const UINT count, const Entry& entry)
+            bool write_entries_up_to_fault(const syscall_context& c, const emulator_pointer buffer, const Entry* entries, const UINT count)
             {
-                std::array<Entry, 0x100> chunk{};
-                chunk.fill(entry);
+                constexpr UINT chunk_capacity = 0x100;
                 for (UINT written = 0; written < count;)
                 {
-                    const auto chunk_count = std::min<size_t>(chunk.size(), count - written);
-                    if (!write_guest_bytes_up_to_fault(c, buffer + (static_cast<uint64_t>(written) * sizeof(Entry)), chunk.data(),
+                    const auto chunk_count = std::min<UINT>(chunk_capacity, count - written);
+                    if (!write_guest_bytes_up_to_fault(c, buffer + (static_cast<uint64_t>(written) * sizeof(Entry)), entries + written,
                                                        chunk_count * sizeof(Entry)))
                     {
                         return false;
                     }
 
-                    written += static_cast<UINT>(chunk_count);
+                    written += chunk_count;
                 }
 
                 return true;
@@ -3143,29 +4091,6 @@ namespace sogen
 
             // Windows measures at most this many characters, with or without a fit count or partial extents.
             constexpr uint64_t max_text_extent_chars = max_char_metric_output_size / (sizeof(char16_t) + sizeof(ULONG));
-
-            bool write_fixed_width_extents(const syscall_context& c, const emulator_pointer extents, const ULONG count)
-            {
-                std::array<ULONG, 0x100> chunk{};
-                for (ULONG written = 0; written < count;)
-                {
-                    const auto chunk_count = std::min<size_t>(chunk.size(), count - written);
-                    for (size_t i = 0; i < chunk_count; ++i)
-                    {
-                        chunk[i] = static_cast<ULONG>((written + i + 1) * k_default_font_width);
-                    }
-
-                    if (!write_guest_bytes_up_to_fault(c, extents + (static_cast<uint64_t>(written) * sizeof(ULONG)), chunk.data(),
-                                                       chunk_count * sizeof(ULONG)))
-                    {
-                        return false;
-                    }
-
-                    written += static_cast<ULONG>(chunk_count);
-                }
-
-                return true;
-            }
         }
 
         // Returns the surface a paint DC should be presented to, and (via present_handle) the host window handle it
@@ -3174,13 +4099,27 @@ namespace sogen
         {
             int32_t origin_x = 0;
             int32_t origin_y = 0;
-            return resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            return surface && sync_surface_from_guest_dib(c, *surface) ? surface : nullptr;
         }
 
-        NTSTATUS handle_NtDxgkIsFeatureEnabled()
+        NTSTATUS handle_NtDxgkIsFeatureEnabled(const syscall_context&, const emulator_object<EMU_D3DKMT_ISFEATUREENABLED> query)
         {
-            // puts("NtDxgkIsFeatureEnabled not supported");
-            return STATUS_NOT_SUPPORTED;
+            if (!query)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            query.access([](EMU_D3DKMT_ISFEATUREENABLED& params) {
+                params.Result = {};
+                if (params.hAdapter == 0 && params.FeatureId == 0x10000000)
+                {
+                    params.Result.Version = 1;
+                    params.Result.Value = 0x13;
+                }
+            });
+
+            return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtGdiInit(const syscall_context& c)
@@ -3266,10 +4205,17 @@ namespace sogen
                 return;
             }
 
-            const int ox = x + origin_x;
-            const int oy = y + origin_y;
+            const auto position = device_position(c, dc, x, y);
+            const int ox = clamp_to_long(position.x + origin_x);
+            const int oy = clamp_to_long(position.y + origin_y);
 
             constexpr int k_glyph = 13;
+            const auto area = clamped_to_surface(*surface, ox, oy, static_cast<int64_t>(ox) + k_glyph, static_cast<int64_t>(oy) + k_glyph);
+            if (!transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return;
+            }
+            const auto writeback = utils::finally([&] { transfer_dib(c, *surface, area, dib_transfer::store); });
             constexpr uint32_t k_white = 0xFFFFFFFFu;
             constexpr uint32_t k_face = 0xFFF0F0F0u;
             constexpr uint32_t k_shadow = 0xFF808080u;
@@ -3304,7 +4250,7 @@ namespace sogen
                 return;
             }
 
-            fill_rect(*surface, visible, ox, oy, ox + k_glyph, oy + k_glyph, interior);
+            fill_rect(c, *surface, visible, ox, oy, ox + k_glyph, oy + k_glyph, interior);
             for (int i = 0; i < k_glyph; ++i)
             {
                 set_clipped_pixel(*surface, visible, ox + i, oy, k_shadow);              // top edge
@@ -3350,26 +4296,26 @@ namespace sogen
 
         BOOL handle_NtGdiFlush(const syscall_context& c)
         {
+            // A WoW64 thread has both TEBs; each batch must be consumed, not just the native one.
             auto& thread = c.thread();
+            BOOL result = TRUE;
             if (thread.teb64)
             {
                 const auto batch = thread.teb64->field<GDI_TEB_BATCH64>(offsetof(TEB64, GdiTebBatch));
-                const BOOL result = flush_gdi_text_batch(c, batch.read()) ? TRUE : FALSE;
+                result = flush_gdi_text_batch(c, batch.read()) ? TRUE : FALSE;
                 batch.write({});
                 thread.teb64->field<ULONG>(offsetof(TEB64, GdiBatchCount)).write(0);
-                return result;
             }
 
             if (thread.teb32)
             {
                 const auto batch = thread.teb32->field<GDI_TEB_BATCH32>(offsetof(TEB32, GdiTebBatch));
-                const BOOL result = flush_gdi_text_batch(c, batch.read()) ? TRUE : FALSE;
+                result = flush_gdi_text_batch(c, batch.read()) ? result : FALSE;
                 batch.write({});
                 thread.teb32->field<ULONG>(offsetof(TEB32, GdiBatchCount)).write(0);
-                return result;
             }
 
-            return TRUE;
+            return result;
         }
 
         void flush_gdi_batch(const syscall_context& c)
@@ -3380,12 +4326,13 @@ namespace sogen
             {
                 c.emu.read_memory(thread.teb64->value() + offsetof(TEB64, GdiBatchCount), &batch_count, sizeof(batch_count));
             }
-            if (batch_count == 0 && thread.teb32)
+            ULONG batch_count32 = 0;
+            if (thread.teb32)
             {
-                c.emu.read_memory(thread.teb32->value() + offsetof(TEB32, GdiBatchCount), &batch_count, sizeof(batch_count));
+                c.emu.read_memory(thread.teb32->value() + offsetof(TEB32, GdiBatchCount), &batch_count32, sizeof(batch_count32));
             }
 
-            if (batch_count != 0)
+            if (batch_count != 0 || batch_count32 != 0)
             {
                 (void)handle_NtGdiFlush(c);
             }
@@ -3590,10 +4537,15 @@ namespace sogen
             const auto dc_value = static_cast<uint32_t>(dc);
             auto& stack = c.proc.gdi_dc_save_states[dc_value];
 
-            gdi_dc_state snapshot{};
+            gdi_dc_save_state snapshot{};
             if (const auto it = c.proc.gdi_dc_states.find(dc_value); it != c.proc.gdi_dc_states.end())
             {
-                snapshot = it->second;
+                snapshot.dc_state = it->second;
+                if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+                {
+                    snapshot.dc_attr.resize(k_gdi_dc_attr_size);
+                    c.emu.try_read_memory(*dc_attr, snapshot.dc_attr.data(), snapshot.dc_attr.size());
+                }
             }
 
             stack.push_back(snapshot);
@@ -3632,32 +4584,60 @@ namespace sogen
                 target_index = static_cast<size_t>(saved_dc) - 1;
             }
 
+            const auto& target = stack[target_index];
+
+            if (!select_dc_font(c, dc, target.dc_state.selected_font))
+            {
+                return FALSE;
+            }
             auto& state = c.proc.gdi_dc_states[dc_value];
             const auto application_bounds = state.application_bounds;
             const auto window_manager_bounds = state.window_manager_bounds;
-            state = stack[target_index];
+            state = target.dc_state;
             state.application_bounds = application_bounds;
             state.window_manager_bounds = window_manager_bounds;
+
+            if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+            {
+                c.emu.try_write_memory(*dc_attr, target.dc_attr.data(), target.dc_attr.size());
+            }
+
             stack.resize(target_index);
             return TRUE;
         }
 
-        uint64_t handle_NtGdiAddFontMemResourceEx(const syscall_context& c, const emulator_pointer /*buffer*/,
-                                                  const uint32_t /*buffer_size*/, const emulator_pointer /*design_vector*/,
-                                                  const uint32_t /*design_vector_size*/, const emulator_object<uint32_t> num_fonts)
+        uint64_t handle_NtGdiAddFontMemResourceEx(const syscall_context& c, const emulator_pointer buffer, const uint32_t buffer_size,
+                                                  const emulator_pointer /*design_vector*/, const uint32_t /*design_vector_size*/,
+                                                  const emulator_object<uint32_t> num_fonts)
         {
-            const auto handle_value = allocate_gdi_object(c, k_gdi_font_type, k_gdi_font_attr_size);
-            if (handle_value == 0)
+            if (!buffer || !buffer_size || buffer_size > gdi_font_manager::maximum_file_bytes || !num_fonts)
             {
                 return 0;
             }
 
-            if (num_fonts)
+            auto& fonts = c.proc.gdi_font_resources;
+            try
             {
-                num_fonts.write(1);
-            }
+                std::vector<std::byte> bytes(buffer_size);
+                if (!c.win_emu.memory.try_read_memory(buffer, bytes.data(), bytes.size()))
+                {
+                    return 0;
+                }
 
-            return handle_value;
+                uint32_t count{};
+                const auto handle = fonts.add_memory_font(std::move(bytes), count);
+                if (handle && !num_fonts.try_write(count))
+                {
+                    fonts.remove_memory_font(handle);
+                    return 0;
+                }
+
+                return handle;
+            }
+            catch (...)
+            {
+                return 0;
+            }
         }
 
         int32_t handle_NtGdiAddFontResourceW(const syscall_context&, const emulator_pointer files, const uint32_t character_count,
@@ -3672,9 +4652,13 @@ namespace sogen
             return static_cast<int32_t>(file_count);
         }
 
-        BOOL handle_NtGdiRemoveFontMemResourceEx(const syscall_context& /*c*/, const uint64_t font_handle)
+        BOOL handle_NtGdiRemoveFontMemResourceEx(const syscall_context& c, const uint64_t font_handle)
         {
-            return font_handle != 0 ? TRUE : FALSE;
+            if (font_handle > UINT32_MAX)
+            {
+                return FALSE;
+            }
+            return c.proc.gdi_font_resources.remove_memory_font(static_cast<uint32_t>(font_handle)) ? TRUE : FALSE;
         }
 
         uint64_t handle_NtGdiCreateCompatibleBitmap(const syscall_context& c, const hdc /*dc*/, const uint32_t width, const uint32_t height)
@@ -3786,7 +4770,10 @@ namespace sogen
             }
 
             auto& surface = it->second;
-            sync_surface_from_guest_dib(c, surface);
+            if (!sync_surface_from_guest_dib(c, surface))
+            {
+                return 0;
+            }
 
             const uint32_t bpp = surface.guest_bpp;
 
@@ -3860,9 +4847,9 @@ namespace sogen
             return static_cast<int32_t>(copy_size);
         }
 
-        uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, const hdc /*dc*/, const uint64_t /*section_app*/,
-                                              const uint32_t /*offset*/, const emulator_pointer info, const uint32_t /*usage*/,
-                                              const uint32_t header_size, const uint32_t /*flags*/, const uint64_t /*color_space*/,
+        uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, const hdc /*dc*/, const uint64_t section_app, const uint32_t offset,
+                                              const emulator_pointer info, const uint32_t /*usage*/, const uint32_t header_size,
+                                              const uint32_t /*flags*/, const uint64_t /*color_space*/,
                                               const emulator_object<emulator_pointer> bits)
         {
             if (info == 0 || !bits || header_size < sizeof(EMU_BITMAPINFOHEADER))
@@ -3915,6 +4902,22 @@ namespace sogen
             surface->guest_bpp = header.biBitCount;
             surface->guest_top_down = header.biHeight < 0;
             surface->guest_owns_memory = true;
+            surface->is_dib_section = true;
+            surface->dib_header = header;
+            surface->dib_header.biSize = sizeof(EMU_BITMAPINFOHEADER);
+            surface->dib_header.biHeight = static_cast<LONG>(abs_height);
+            surface->dib_header.biSizeImage = static_cast<uint32_t>(allocation_bytes);
+            surface->dib_section = section_app;
+            surface->dib_offset = offset;
+            if (header.biCompression == k_bi_bitfields)
+            {
+                c.emu.read_memory(info + sizeof(EMU_BITMAPINFOHEADER), surface->dib_bitfields.data(), sizeof(surface->dib_bitfields));
+            }
+            else if (header.biCompression == k_bi_rgb && header.biBitCount == 16)
+            {
+                surface->dib_header.biCompression = k_bi_bitfields;
+                surface->dib_bitfields = {0x7C00, 0x03E0, 0x001F};
+            }
 
             bits.write(guest_bits);
             return handle_value;
@@ -3980,6 +4983,62 @@ namespace sogen
             return handle_value;
         }
 
+        namespace
+        {
+            uint16_t get_dib_output_bit_count(const uint16_t requested, const uint32_t bitmap_bit_count)
+            {
+                switch (requested != 0 ? requested : bitmap_bit_count)
+                {
+                case 16:
+                    return 16;
+                case 24:
+                    return 24;
+                case 32:
+                    return 32;
+                default:
+                    return bitmap_bit_count == 1 ? 1 : 32;
+                }
+            }
+
+            void encode_dib_row(const std::span<const uint32_t> source, const uint16_t bit_count, const std::span<uint8_t> row)
+            {
+                if (bit_count == 1)
+                {
+                    std::ranges::fill(row, uint8_t{0});
+                }
+
+                for (size_t x = 0; x < source.size(); ++x)
+                {
+                    const auto pixel = source[x];
+                    const auto blue = static_cast<uint8_t>(pixel);
+                    const auto green = static_cast<uint8_t>(pixel >> 8);
+                    const auto red = static_cast<uint8_t>(pixel >> 16);
+
+                    switch (bit_count)
+                    {
+                    case 1:
+                        if ((pixel & 0x00FFFFFFu) != 0)
+                        {
+                            row[x / 8] |= static_cast<uint8_t>(0x80u >> (x & 7));
+                        }
+                        break;
+                    case 16: {
+                        const auto rgb555 = static_cast<uint16_t>(((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3));
+                        memcpy(&row[x * 2], &rgb555, sizeof(rgb555));
+                        break;
+                    }
+                    case 24:
+                        row[x * 3] = blue;
+                        row[(x * 3) + 1] = green;
+                        row[(x * 3) + 2] = red;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+        }
+
         int handle_NtGdiGetDIBitsInternal(const syscall_context& c, const hdc /*dc*/, const handle bitmap, const uint32_t start_scan,
                                           const uint32_t scan_lines, const emulator_pointer bits, const emulator_pointer info,
                                           const uint32_t /*usage*/, const uint32_t max_bits, const uint32_t /*max_info*/)
@@ -3994,7 +5053,7 @@ namespace sogen
             {
                 return 0;
             }
-            const auto& surface = it->second;
+            auto& surface = it->second;
 
             // With a buffer, the caller's header describes the requested format, and a negative height asks for top-down rows.
             int32_t requested_height = 0;
@@ -4004,10 +5063,13 @@ namespace sogen
             }
             const bool top_down = requested_height < 0;
 
+            uint16_t requested_bit_count = 0;
+            c.emu.read_memory(info + 14, &requested_bit_count, sizeof(requested_bit_count));
+
             const auto bi_width = static_cast<int32_t>(surface.width);
             const auto bi_height = top_down ? -static_cast<int32_t>(surface.height) : static_cast<int32_t>(surface.height);
             const uint16_t planes = 1;
-            const uint16_t bit_count = surface.guest_bpp == 1 ? 1 : 32;
+            const uint16_t bit_count = get_dib_output_bit_count(requested_bit_count, surface.guest_bpp);
             const uint32_t compression = 0; // BI_RGB
             const auto stride = dib_stride(surface.width, bit_count);
             const auto size_image = static_cast<uint32_t>(stride * surface.height);
@@ -4024,6 +5086,7 @@ namespace sogen
                 return bi_height;
             }
 
+            std::vector<uint8_t> packed_row(bit_count == 32 ? 0 : stride);
             uint32_t copied = 0;
             for (uint32_t row = 0; row < scan_lines; ++row)
             {
@@ -4038,22 +5101,24 @@ namespace sogen
                     break;
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
-                const auto* source = surface.pixels.data() + static_cast<size_t>(src_y) * surface.width;
-                if (bit_count == 1)
+                if (!transfer_dib(c, surface,
+                                  RECT{.left = 0,
+                                       .top = static_cast<LONG>(src_y),
+                                       .right = static_cast<LONG>(surface.width),
+                                       .bottom = static_cast<LONG>(src_y + 1)},
+                                  dib_transfer::load))
                 {
-                    std::vector<uint8_t> packed_row(stride);
-                    for (uint32_t x = 0; x < surface.width; ++x)
-                    {
-                        if ((source[x] & 0x00FFFFFFu) != 0)
-                        {
-                            packed_row[x / 8u] |= static_cast<uint8_t>(0x80u >> (x & 7u));
-                        }
-                    }
-                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
+                    return static_cast<int>(copied);
+                }
+                const std::span source{surface.pixels.data() + (static_cast<size_t>(src_y) * surface.width), surface.width};
+                if (bit_count == 32)
+                {
+                    c.emu.write_memory(bits + dst_offset, source.data(), stride);
                 }
                 else
                 {
-                    c.emu.write_memory(bits + dst_offset, source, stride);
+                    encode_dib_row(source, bit_count, packed_row);
+                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
                 }
                 ++copied;
             }
@@ -4118,6 +5183,7 @@ namespace sogen
             c.emu.read_memory(bits, data.data(), data.size());
             const auto available_rows = static_cast<uint32_t>(data.size() / stride);
 
+            const auto position = device_position(c, dc, x_dest, y_dest);
             uint32_t copied = 0;
             for (uint32_t j = 0; j < height; ++j)
             {
@@ -4133,8 +5199,8 @@ namespace sogen
                 }
 
                 const uint8_t* row = data.data() + static_cast<size_t>(bits_row) * stride;
-                const int64_t left = static_cast<int64_t>(x_dest) + origin_x;
-                const int64_t out_y = static_cast<int64_t>(y_dest) + origin_y + j;
+                const int64_t left = position.x + origin_x;
+                const int64_t out_y = position.y + origin_y + j;
                 const auto first_column = std::max<int64_t>(0, -static_cast<int64_t>(x_src));
                 const auto end_column = std::min<int64_t>(width, static_cast<int64_t>(src_width) - x_src);
                 visible.for_each_span(clamped_to_surface(*surface, left + first_column, out_y, left + end_column, out_y + 1),
@@ -4145,6 +5211,8 @@ namespace sogen
                                               const auto src_x = static_cast<uint32_t>(x_src + (x - left));
                                               out[x] = dib_pixel_to_bgra32(row, src_x, bit_count, palette);
                                           }
+                                          transfer_dib(c, *surface, RECT{.left = x_begin, .top = y, .right = x_end, .bottom = y + 1},
+                                                       dib_transfer::store);
                                       });
                 ++copied;
             }
@@ -4179,6 +5247,7 @@ namespace sogen
                 return 0;
             }
 
+            const auto position = device_position(c, dc, x_dst, y_dst);
             const auto header = read_bitmap_info_header(c, info);
             if (!header)
             {
@@ -4235,11 +5304,16 @@ namespace sogen
                     continue;
                 }
                 const uint8_t* row = data.data() + static_cast<size_t>(bits_row) * stride;
-                const int64_t out_y = static_cast<int64_t>(y_dst) + origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
-                const int64_t left = static_cast<int64_t>(x_dst) + origin_x;
+                const int64_t out_y = position.y + origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t left = position.x + origin_x;
 
                 visible.for_each_span(clamped_to_surface(*surface, left, out_y, left + dst_w, out_y + 1),
                                       [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                                          const RECT area{.left = x_begin, .top = y, .right = x_end, .bottom = y + 1};
+                                          if (!transfer_dib(c, *surface, area, dib_transfer::load))
+                                          {
+                                              return;
+                                          }
                                           auto* out = surface_row(*surface, y);
                                           for (auto x = x_begin; x < x_end; ++x)
                                           {
@@ -4252,6 +5326,7 @@ namespace sogen
                                                   out[x] = dib_pixel_to_bgra32(row, img_x, bit_count, palette);
                                               }
                                           }
+                                          transfer_dib(c, *surface, area, dib_transfer::store);
                                       });
             }
 
@@ -4339,9 +5414,15 @@ namespace sogen
             return old;
         }
 
-        uint64_t handle_NtGdiSelectFont(const syscall_context&, const hdc dc, const uint64_t font)
+        uint64_t handle_NtGdiSelectFont(const syscall_context& c, const hdc dc, const uint64_t font)
         {
-            return dc != 0 ? font : 0;
+            const auto previous = select_dc_font(c, dc, static_cast<uint32_t>(font));
+            if (!previous)
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return 0;
+            }
+            return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(*previous)));
         }
 
         BOOL handle_NtGdiFillRgn(const syscall_context& c, const hdc dc, const handle region, const hbrush brush)
@@ -4374,10 +5455,10 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto shift = device_position(c, dc, origin_x, origin_y);
             const auto is_visible = [&](const RECT& rect) {
-                return static_cast<int64_t>(rect.left) + origin_x < surface->width &&
-                       static_cast<int64_t>(rect.top) + origin_y < surface->height && static_cast<int64_t>(rect.right) + origin_x > 0 &&
-                       static_cast<int64_t>(rect.bottom) + origin_y > 0;
+                return rect.left + shift.x < surface->width && rect.top + shift.y < surface->height && rect.right + shift.x > 0 &&
+                       rect.bottom + shift.y > 0;
             };
             if (!std::ranges::any_of(*rects, is_visible))
             {
@@ -4411,8 +5492,8 @@ namespace sogen
             const auto rop2 = static_cast<uint8_t>(((get_dc_rop2(c, dc) - 1u) & 0xFu) + 1u);
             for (const auto& rect : *rects)
             {
-                fill_rect_rop2(*surface, visible, static_cast<int64_t>(rect.left) + origin_x, static_cast<int64_t>(rect.top) + origin_y,
-                               static_cast<int64_t>(rect.right) + origin_x, static_cast<int64_t>(rect.bottom) + origin_y, *color, rop2);
+                fill_rect_rop2(c, *surface, visible, rect.left + shift.x, rect.top + shift.y, rect.right + shift.x, rect.bottom + shift.y,
+                               *color, rop2);
             }
 
             present_win_surface(c, present_handle, surface);
@@ -4475,19 +5556,22 @@ namespace sogen
             return c.emu.try_write_memory(result, &origin, sizeof(origin)) ? TRUE : FALSE;
         }
 
-        BOOL handle_NtGdiGetDCDword(const syscall_context& c, const hdc dc, const uint32_t /*index*/, const emulator_pointer result)
+        BOOL handle_NtGdiGetDCDword(const syscall_context& c, const hdc dc, const uint32_t index, const emulator_pointer result)
         {
-            if (dc == 0 || result == 0)
+            if (dc == 0 || result == 0 || index > 8)
             {
                 return FALSE;
             }
 
-            // gdi32 only falls back to this syscall for DC dwords it does not cache client-side
-            // (e.g. GdiGetIsMemDc). 0 is the correct default for the control paint path: the paint
-            // DC is a real (non-memory) DC, so "is memory DC" is false.
-            uint32_t value = 0;
-            c.emu.write_memory(result, &value, sizeof(value));
-            return TRUE;
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                return FALSE;
+            }
+
+            constexpr uint32_t is_memory_dc_index = 7;
+            const uint32_t value = index == is_memory_dc_index && dc_state->second.is_memory_dc ? 1 : 0;
+            return c.emu.try_write_memory(result, &value, sizeof(value)) ? TRUE : FALSE;
         }
 
         BOOL handle_NtGdiSetBrushOrg(const syscall_context& c, const hdc dc, const int /*x*/, const int /*y*/, const emulator_pointer prev)
@@ -4595,7 +5679,11 @@ namespace sogen
                 return get_pen_object(c, entry.Object, size, buffer);
             }
 
-            const uint32_t object_size = get_gdi_object_size(object_type);
+            const auto surface_it = c.proc.gdi_bitmap_surfaces.find(handle_value);
+            const auto is_bitmap = object_type == k_gdi_bitmap_type && surface_it != c.proc.gdi_bitmap_surfaces.end();
+            const auto is_dib_section = is_bitmap && surface_it->second.is_dib_section;
+
+            uint32_t object_size = get_gdi_object_size(object_type);
             if (object_size == 0)
             {
                 return 0;
@@ -4604,6 +5692,11 @@ namespace sogen
             if (buffer == 0)
             {
                 return object_size;
+            }
+
+            if (is_dib_section && size >= k_dibsection64_size)
+            {
+                object_size = k_dibsection64_size;
             }
 
             if (size < object_size)
@@ -4619,25 +5712,28 @@ namespace sogen
                 const auto entry_count = static_cast<uint16_t>(palette == c.proc.gdi_palettes.end() ? 0 : palette->second.size());
                 std::memcpy(object_data.data(), &entry_count, sizeof(entry_count));
             }
-            else if (object_type == k_gdi_bitmap_type)
+            else if (is_bitmap)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(handle_value);
-                if (bmp_it != c.proc.gdi_bitmap_surfaces.end())
-                {
-                    const auto& surface = bmp_it->second;
-                    const auto bpp = static_cast<uint16_t>(surface.guest_bpp != 0 ? surface.guest_bpp : 32u);
-                    const auto width_bytes =
-                        surface.guest_stride != 0 ? surface.guest_stride : static_cast<uint32_t>(dib_stride(surface.width, bpp));
+                const auto& surface = surface_it->second;
+                const auto bpp = static_cast<uint16_t>(surface.guest_bpp != 0 ? surface.guest_bpp : 32u);
+                // GetObject reports the packed scan line even when a memory DC uses a larger pitch.
+                const auto width_bytes = static_cast<uint32_t>(dib_stride(surface.width, bpp));
 
-                    // BITMAP (32-bit layout): bmType@0, bmWidth@4, bmHeight@8, bmWidthBytes@12,
-                    // bmPlanes@16 (WORD), bmBitsPixel@18 (WORD), bmBits@20 (PVOID32).
-                    const utils::safe_buffer_accessor<uint8_t> bitmap{object_data};
-                    bitmap.as<int32_t>(4).set(static_cast<int32_t>(surface.width));
-                    bitmap.as<int32_t>(8).set(static_cast<int32_t>(surface.height));
-                    bitmap.as<int32_t>(12).set(static_cast<int32_t>(width_bytes));
-                    bitmap.as<uint16_t>(16).set(1);
-                    bitmap.as<uint16_t>(18).set(bpp);
-                    bitmap.as<uint32_t>(20).set(static_cast<uint32_t>(surface.guest_bits));
+                const utils::safe_buffer_accessor<uint8_t> bitmap{object_data};
+                bitmap.as<int32_t>(4).set(static_cast<int32_t>(surface.width));
+                bitmap.as<int32_t>(8).set(static_cast<int32_t>(surface.height));
+                bitmap.as<int32_t>(12).set(static_cast<int32_t>(width_bytes));
+                bitmap.as<uint16_t>(16).set(1);
+                bitmap.as<uint16_t>(18).set(bpp);
+                bitmap.as<uint64_t>(24).set(surface.guest_bits);
+
+                if (object_size == k_dibsection64_size)
+                {
+                    std::memcpy(object_data.data() + k_bitmap64_size, &surface.dib_header, sizeof(surface.dib_header));
+                    std::memcpy(object_data.data() + k_bitmap64_size + sizeof(surface.dib_header), surface.dib_bitfields.data(),
+                                sizeof(surface.dib_bitfields));
+                    bitmap.as<uint64_t>(0x58).set(surface.dib_section);
+                    bitmap.as<uint32_t>(0x60).set(surface.dib_offset);
                 }
             }
             else if (object_type == k_gdi_font_type)
@@ -4785,7 +5881,7 @@ namespace sogen
             return TRUE;
         }
 
-        uint32_t handle_NtGdiGetTextCharsetInfo(const syscall_context& c, const hdc /*dc*/, const emulator_pointer sig,
+        uint32_t handle_NtGdiGetTextCharsetInfo(const syscall_context& c, const hdc dc, const emulator_pointer sig,
                                                 const uint32_t /*flags*/)
         {
             if (sig != 0)
@@ -4794,12 +5890,83 @@ namespace sogen
                 c.emu.write_memory(sig, zeroed.data(), zeroed.size());
             }
 
-            return 1;
+            const auto info = get_dc_charset(c, dc);
+            if (!info)
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return DEFAULT_CHARSET;
+            }
+            return info->charset;
         }
 
         uint32_t handle_NtGdiQueryFontAssocInfo(const syscall_context&, const hdc /*dc*/)
         {
             return 0;
+        }
+
+        namespace
+        {
+            static_assert(offsetof(EMU_NEWTEXTMETRICW, ntmFlags) == k_textmetric_size);
+
+            struct dc_font_metrics
+            {
+                EMU_NEWTEXTMETRICW text{};
+                uint32_t units_per_em{2048};
+                int32_t typo_ascent{k_default_font_ascent};
+                int32_t typo_descent{-static_cast<int32_t>(k_default_font_descent)};
+                int32_t typo_line_gap{};
+            };
+
+            dc_font_metrics dc_text_metrics(const syscall_context& c, const hdc dc)
+            {
+                dc_font_metrics result{};
+                auto& tm = result.text;
+                tm.tmHeight = k_default_font_height;
+                tm.tmAscent = k_default_font_ascent;
+                tm.tmDescent = k_default_font_descent;
+                tm.tmAveCharWidth = k_default_font_width;
+                tm.tmMaxCharWidth = k_default_font_width;
+                tm.tmWeight = k_default_font_weight;
+                tm.tmFirstChar = u' ';
+                tm.tmLastChar = u'~';
+                tm.tmDefaultChar = u'?';
+                tm.tmBreakChar = u' ';
+                const auto charset = get_dc_charset(c, dc);
+                tm.tmCharSet = charset ? charset->charset : DEFAULT_CHARSET;
+
+                const auto logfont = logfont_for_dc(c, dc);
+                if (!logfont)
+                {
+                    return result;
+                }
+
+                if (const auto font = make_font_source(c).select(*logfont))
+                {
+                    try
+                    {
+                        const auto metrics = c.proc.gdi_font_resources.metrics(*font);
+                        result.units_per_em = metrics.units_per_em;
+                        result.typo_ascent = metrics.typo_ascent;
+                        result.typo_descent = metrics.typo_descent;
+                        result.typo_line_gap = metrics.typo_line_gap;
+                        tm.tmHeight = metrics.ascent + metrics.descent;
+                        tm.tmAscent = metrics.ascent;
+                        tm.tmDescent = metrics.descent;
+                        tm.tmInternalLeading = std::max(0, metrics.ascent + metrics.descent - static_cast<int32_t>(font->pixel_height));
+                        tm.tmExternalLeading = std::max(0, metrics.height - metrics.ascent - metrics.descent);
+                        tm.tmAveCharWidth = metrics.average_width;
+                        tm.tmMaxCharWidth = metrics.maximum_width;
+                        tm.tmWeight = logfont->lfWeight;
+                        tm.tmItalic = logfont->lfItalic;
+                    }
+                    catch (...)
+                    {
+                        return result;
+                    }
+                }
+
+                return result;
+            }
         }
 
         uint32_t handle_NtGdiGetTextMetricsW(const syscall_context& c, const hdc dc, const emulator_pointer ptm, const uint32_t cj)
@@ -4809,42 +5976,8 @@ namespace sogen
                 return 0;
             }
 
-            std::array<uint8_t, k_textmetric_size> zeroed{};
-            c.emu.write_memory(ptm, zeroed.data(), zeroed.size());
-
-            const auto write_u32 = [&](const uint32_t offset, const uint32_t value) {
-                if (offset + sizeof(uint32_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            const auto write_u16 = [&](const uint32_t offset, const uint16_t value) {
-                if (offset + sizeof(uint16_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            const auto write_u8 = [&](const uint32_t offset, const uint8_t value) {
-                if (offset + sizeof(uint8_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            write_u32(0x00, k_default_font_height);
-            write_u32(0x04, k_default_font_ascent);
-            write_u32(0x08, k_default_font_descent);
-            write_u32(0x14, k_default_font_width);
-            write_u32(0x18, k_default_font_width);
-            write_u32(0x1C, k_default_font_weight);
-            write_u16(0x2C, 0x20);
-            write_u16(0x2E, 0x7E);
-            write_u16(0x30, 0x3F);
-            write_u16(0x32, 0x20);
-            write_u8(0x38, 0x01);
-
+            const auto tm = dc_text_metrics(c, dc).text;
+            c.emu.write_memory(ptm, &tm, k_textmetric_size);
             return 1;
         }
 
@@ -4856,9 +5989,29 @@ namespace sogen
                 return 0;
             }
 
-            static constexpr std::u16string_view k_default_font_name = u"Segoe UI";
-            const auto required = static_cast<int32_t>(k_default_font_name.size() + 1);
+            auto name = std::u16string{u"Segoe UI"};
+            if (const auto handle = current_dc_font_handle(c, dc))
+            {
+                if (const auto logfont = logfont_for_handle(c, *handle))
+                {
+                    try
+                    {
+                        const auto source = make_font_source(c);
+                        if (const auto font = source.select(*logfont))
+                        {
+                            if (const auto family = c.proc.gdi_font_resources.family_name(*font); !family.empty())
+                            {
+                                name = std::u16string{family};
+                            }
+                        }
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
 
+            const auto required = static_cast<int32_t>(name.size() + 1);
             if (face_name == 0)
             {
                 return required;
@@ -4869,10 +6022,10 @@ namespace sogen
                 return 0;
             }
 
-            const auto writable_chars = std::min<int32_t>(count - 1, static_cast<int32_t>(k_default_font_name.size()));
+            const auto writable_chars = std::min<int32_t>(count - 1, static_cast<int32_t>(name.size()));
             if (writable_chars > 0)
             {
-                c.emu.write_memory(face_name, k_default_font_name.data(), static_cast<size_t>(writable_chars) * sizeof(char16_t));
+                c.emu.write_memory(face_name, name.data(), static_cast<size_t>(writable_chars) * sizeof(char16_t));
             }
 
             const char16_t terminator = u'\0';
@@ -4886,25 +6039,48 @@ namespace sogen
             return 0;
         }
 
-        BOOL handle_NtGdiGetTextExtent(const syscall_context& c, const hdc dc, const emulator_pointer /*text*/, const int32_t char_count,
-                                       const emulator_pointer size, const ULONG /*flags*/)
+        BOOL handle_NtGdiGetTextExtent(const syscall_context& c, const hdc dc, const emulator_pointer text, const int32_t char_count,
+                                       const emulator_pointer size, const ULONG flags)
         {
             if (dc == 0 || size == 0 || char_count < 0)
             {
                 return FALSE;
             }
 
-            const SIZE text_size{
-                .cx = static_cast<LONG>(k_default_font_width * char_count),
-                .cy = static_cast<LONG>(k_default_font_height),
-            };
-            c.emu.write_memory(size, &text_size, sizeof(text_size));
-            return TRUE;
+            if (char_count == 0)
+            {
+                constexpr SIZE empty_size{};
+                return write_guest_block(c, size, &empty_size, sizeof(empty_size)) ? TRUE : FALSE;
+            }
+
+            if (static_cast<uint64_t>(char_count) > max_text_extent_chars ||
+                !is_readable_range(c.win_emu, text, static_cast<uint64_t>(char_count) * sizeof(char16_t)))
+            {
+                return FALSE;
+            }
+
+            std::u16string glyphs(static_cast<size_t>(char_count), u'\0');
+            c.emu.read_memory(text, glyphs.data(), glyphs.size() * sizeof(char16_t));
+
+            try
+            {
+                const auto input = (flags & k_gte_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
+                const auto measured = measure_text_for_dc(c, dc, glyphs, input, {});
+                const SIZE text_size{
+                    .cx = clamp_to_long(measured.width),
+                    .cy = measured.height,
+                };
+                return write_guest_block(c, size, &text_size, sizeof(text_size)) ? TRUE : FALSE;
+            }
+            catch (...)
+            {
+                return FALSE;
+            }
         }
 
         BOOL handle_NtGdiGetTextExtentExW(const syscall_context& c, const hdc dc, const emulator_pointer text, const ULONG char_count,
                                           const ULONG max_extent, const emulator_object<ULONG> fit, const emulator_pointer extents,
-                                          const emulator_pointer size, const ULONG /*flags*/)
+                                          const emulator_pointer size, const ULONG flags)
         {
             // Windows answers an empty string without looking at the DC or the text.
             if (char_count == 0)
@@ -4924,63 +6100,214 @@ namespace sogen
                 return TRUE;
             }
 
-            // Windows reads the whole text before writing anything, although the fixed-width measure does not need it.
+            // Windows reads the whole text before writing anything.
             if (dc == 0 || size == 0 || char_count > max_text_extent_chars ||
                 !is_readable_range(c.win_emu, text, static_cast<uint64_t>(char_count) * sizeof(char16_t)))
             {
                 return FALSE;
             }
 
-            const SIZE text_size{
-                .cx = static_cast<LONG>(k_default_font_width * char_count),
-                .cy = static_cast<LONG>(k_default_font_height),
-            };
-            if (!write_guest_block(c, size, &text_size, sizeof(text_size)))
+            std::u16string glyphs(char_count, u'\0');
+            c.emu.read_memory(text, glyphs.data(), glyphs.size() * sizeof(char16_t));
+
+            try
+            {
+                const auto input = (flags & k_gte_ex_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
+
+                // Collect the per-unit cumulative widths first; size, fit and extents are written in that order and
+                // Windows fails the call at the first output that faults, after writing the earlier ones.
+                std::vector<ULONG> cumulative{};
+                cumulative.reserve(glyphs.size());
+                const auto measured = measure_text_for_dc(c, dc, glyphs, input, [&](const gdi_text::measured_cell& cell) {
+                    for (uint32_t unit = 0; unit < cell.unit_count; ++unit)
+                    {
+                        cumulative.push_back(clamp_extent(cell.origin + cell.advance * (unit + 1) / cell.unit_count));
+                    }
+                });
+
+                const SIZE text_size{
+                    .cx = clamp_to_long(measured.width),
+                    .cy = measured.height,
+                };
+                if (!write_guest_block(c, size, &text_size, sizeof(text_size)))
+                {
+                    return FALSE;
+                }
+
+                const auto fitting =
+                    static_cast<ULONG>(std::distance(cumulative.begin(), std::ranges::upper_bound(cumulative, max_extent)));
+                if (fit && !write_guest_block(c, fit.value(), &fitting, sizeof(fitting)))
+                {
+                    return FALSE;
+                }
+
+                const auto extent_count = fit ? fitting : static_cast<ULONG>(cumulative.size());
+                if (extents != 0 && extent_count != 0 && !write_entries_up_to_fault(c, extents, cumulative.data(), extent_count))
+                {
+                    return FALSE;
+                }
+
+                return TRUE;
+            }
+            catch (...)
             {
                 return FALSE;
             }
-
-            const ULONG fitting = std::min<ULONG>(char_count, max_extent / k_default_font_width);
-            if (fit && !write_guest_block(c, fit.value(), &fitting, sizeof(fitting)))
-            {
-                return FALSE;
-            }
-
-            const ULONG extent_count = fit ? fitting : char_count;
-            if (extents != 0 && !write_fixed_width_extents(c, extents, extent_count))
-            {
-                return FALSE;
-            }
-
-            return TRUE;
         }
 
-        BOOL handle_NtGdiGetCharWidthW(const syscall_context& c, const hdc dc, const UINT /*first_char*/, const UINT char_count,
-                                       const emulator_pointer chars, const UINT /*flags*/, const emulator_pointer buffer)
+        BOOL handle_NtGdiGetCharWidthW(const syscall_context& c, const hdc dc, const UINT first_char, const UINT char_count,
+                                       const emulator_pointer chars, const UINT flags, const emulator_pointer buffer)
         {
             if (!is_char_metric_request_valid(c, dc, char_count, sizeof(int32_t), chars, buffer))
             {
                 return FALSE;
             }
 
-            const auto width = static_cast<int32_t>(k_default_font_width);
-            return write_repeated_entries(c, buffer, char_count, width) ? TRUE : FALSE;
+            std::u16string text(char_count, u'\0');
+            if (chars != 0)
+            {
+                if (!c.win_emu.memory.try_read_memory(chars, text.data(), text.size() * sizeof(char16_t)))
+                {
+                    return FALSE;
+                }
+            }
+            else
+            {
+                for (UINT i = 0; i < char_count; ++i)
+                {
+                    text[i] = static_cast<char16_t>(first_char + i);
+                }
+            }
+
+            try
+            {
+                const auto input = (flags & k_gcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::utf16_units;
+                const auto as_integer = (flags & k_gcw_int) != 0;
+                std::vector<int32_t> widths{};
+                std::vector<float> float_widths{};
+                measure_text_for_dc(c, dc, text, input, [&](const gdi_text::measured_cell& cell) {
+                    if (as_integer)
+                    {
+                        widths.push_back(static_cast<int32_t>(cell.advance));
+                    }
+                    else
+                    {
+                        float_widths.push_back(static_cast<float>(cell.advance));
+                    }
+                });
+
+                if (as_integer)
+                {
+                    return write_entries_up_to_fault(c, buffer, widths.data(), static_cast<UINT>(widths.size())) ? TRUE : FALSE;
+                }
+
+                return write_entries_up_to_fault(c, buffer, float_widths.data(), static_cast<UINT>(float_widths.size())) ? TRUE : FALSE;
+            }
+            catch (...)
+            {
+                return FALSE;
+            }
         }
 
-        BOOL handle_NtGdiGetCharABCWidthsW(const syscall_context& c, const hdc dc, const UINT /*first_char*/, const UINT char_count,
-                                           const emulator_pointer chars, const UINT /*flags*/, const emulator_pointer buffer)
+        BOOL handle_NtGdiGetCharABCWidthsW(const syscall_context& c, const hdc dc, const UINT first_char, const UINT char_count,
+                                           const emulator_pointer chars, const UINT flags, const emulator_pointer buffer)
         {
             if (!is_char_metric_request_valid(c, dc, char_count, sizeof(ABC), chars, buffer))
             {
                 return FALSE;
             }
 
-            const ABC metrics{
-                .abcA = 0,
-                .abcB = k_default_font_width,
-                .abcC = 0,
+            std::u16string text(char_count, u'\0');
+            if (chars != 0)
+            {
+                if (!c.win_emu.memory.try_read_memory(chars, text.data(), text.size() * sizeof(char16_t)))
+                {
+                    return FALSE;
+                }
+            }
+            else
+            {
+                for (UINT i = 0; i < char_count; ++i)
+                {
+                    text[i] = static_cast<char16_t>(first_char + i);
+                }
+            }
+
+            try
+            {
+                const auto input = (flags & k_gcabcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::utf16_units;
+                const auto as_integer = (flags & k_gcabcw_int) != 0;
+                std::vector<ABC> metrics{};
+                std::vector<ABCFLOAT> float_metrics{};
+                measure_text_for_dc(c, dc, text, input, [&](const gdi_text::measured_cell& cell) {
+                    if (as_integer)
+                    {
+                        metrics.push_back(
+                            {.abcA = static_cast<LONG>(cell.a), .abcB = static_cast<UINT>(cell.b), .abcC = static_cast<LONG>(cell.c)});
+                    }
+                    else
+                    {
+                        float_metrics.push_back({.abcfA = static_cast<float>(cell.a),
+                                                 .abcfB = static_cast<float>(cell.b),
+                                                 .abcfC = static_cast<float>(cell.c)});
+                    }
+                });
+
+                if (as_integer)
+                {
+                    return write_entries_up_to_fault(c, buffer, metrics.data(), static_cast<UINT>(metrics.size())) ? TRUE : FALSE;
+                }
+
+                return write_entries_up_to_fault(c, buffer, float_metrics.data(), static_cast<UINT>(float_metrics.size())) ? TRUE : FALSE;
+            }
+            catch (...)
+            {
+                return FALSE;
+            }
+        }
+
+        namespace
+        {
+            struct glyph_outline_metrics
+            {
+                uint32_t width{};
+                uint32_t height{};
+                POINT origin{};
+                int16_t advance_x{};
+                int16_t advance_y{};
             };
-            return write_repeated_entries(c, buffer, char_count, metrics) ? TRUE : FALSE;
+
+            static_assert(sizeof(glyph_outline_metrics) == 20);
+
+            std::shared_ptr<const gdi_glyph_bitmap> rasterize_dc_glyph(const syscall_context& c, const hdc dc, const UINT character,
+                                                                       const UINT format)
+            {
+                constexpr UINT ggo_glyph_index = 0x80;
+
+                const auto request = logfont_for_dc(c, dc);
+                if (!request)
+                {
+                    return {};
+                }
+
+                const auto indexed = (format & ggo_glyph_index) != 0;
+                const auto font = make_font_source(c).select(*request, indexed ? 0 : character);
+                if (!font)
+                {
+                    return {};
+                }
+
+                try
+                {
+                    auto& fonts = c.proc.gdi_font_resources;
+                    const auto index = indexed ? character : fonts.glyph_index(*font, character);
+                    return fonts.rasterize(*font, index);
+                }
+                catch (...)
+                {
+                    return {};
+                }
+            }
         }
 
         uint32_t handle_NtGdiGetGlyphOutline(const syscall_context& c, const hdc dc, const UINT character, const UINT format,
@@ -4995,33 +6322,25 @@ namespace sogen
             static constexpr uint32_t ggo_gray4_bitmap = 5;
             static constexpr uint32_t ggo_gray8_bitmap = 6;
             static constexpr uint32_t format_mask = 0x7;
-            static constexpr uint32_t glyph_width = 8;
-            static constexpr uint32_t glyph_height = 16;
-            static constexpr int32_t glyph_ascent = 12;
 
             if (dc == 0 || glyph_metrics == 0 || mat2 == 0)
             {
                 return gdi_error;
             }
 
-            const auto write_u32 = [&](const uint32_t offset, const uint32_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-            const auto write_i32 = [&](const uint32_t offset, const int32_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-            const auto write_i16 = [&](const uint32_t offset, const int16_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-
-            write_u32(0x00, glyph_width);
-            write_u32(0x04, glyph_height);
-            write_i32(0x08, 0);
-            write_i32(0x0C, glyph_ascent);
-            write_i16(0x10, static_cast<int16_t>(glyph_width));
-            write_i16(0x12, 0);
-
             const auto glyph_format = format & format_mask;
+            const auto glyph = glyph_format == ggo_native ? nullptr : rasterize_dc_glyph(c, dc, character, format);
+            const uint32_t glyph_width = glyph ? glyph->width : 8;
+            const uint32_t glyph_height = glyph ? glyph->height : 16;
+            const glyph_outline_metrics metrics{
+                .width = glyph_width,
+                .height = glyph_height,
+                .origin = {.x = glyph ? glyph->left : 0, .y = glyph ? glyph->top : 12},
+                .advance_x = static_cast<int16_t>(glyph ? (glyph->metrics.advance_x_26_6 + 32) / 64 : 8),
+            };
+
+            c.emu.write_memory(glyph_metrics, &metrics, sizeof(metrics));
+
             if (glyph_format == ggo_metrics)
             {
                 return 0;
@@ -5073,7 +6392,7 @@ namespace sogen
             case ggo_gray2_bitmap:
             case ggo_gray4_bitmap:
             case ggo_gray8_bitmap:
-                required_size = glyph_width * glyph_height;
+                required_size = ((glyph_width + 3) & ~3u) * glyph_height;
                 break;
             case ggo_native:
                 native_outline = make_native_outline();
@@ -5100,54 +6419,58 @@ namespace sogen
             else
             {
                 std::vector<uint8_t> bitmap(required_size);
-                gdi_bitmap_surface glyph_surface{
-                    .width = glyph_width,
-                    .height = glyph_height,
-                    .pixels = std::vector<uint32_t>(glyph_width * glyph_height),
-                };
-                const auto glyph_character = static_cast<char16_t>(
-                    character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
-                draw_text(glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), 0, 0, std::u16string_view{&glyph_character, 1},
-                          0xFFFFFFFFu);
 
-                if (glyph_format == ggo_bitmap)
+                std::vector<uint8_t> fallback;
+                if (!glyph)
                 {
-                    constexpr auto row_size = ((glyph_width + 31) / 32) * 4;
-                    for (uint32_t y = 0; y < glyph_height; ++y)
+                    gdi_bitmap_surface glyph_surface{
+                        .width = 8,
+                        .height = 16,
+                        .pixels = std::vector<uint32_t>(8 * 16),
+                    };
+                    const auto glyph_character = static_cast<char16_t>(
+                        character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
+                    draw_text(c, glyph_surface, gdi::clip_region::whole(8, 16), {}, std::u16string_view{&glyph_character, 1}, 0xFFFFFFFFu,
+                              nullptr, {}, false);
+
+                    for (const auto pixel : glyph_surface.pixels)
                     {
-                        for (uint32_t x = 0; x < glyph_width; ++x)
+                        fallback.push_back(pixel ? 255 : 0);
+                    }
+                }
+
+                const auto& coverage = glyph ? glyph->coverage : fallback;
+                const auto mono = glyph_format == ggo_bitmap;
+                const auto stride = mono ? ((glyph_width + 31) / 32) * 4 : ((glyph_width + 3) & ~3u);
+                auto levels = 64u;
+                if (glyph_format == ggo_gray2_bitmap)
+                {
+                    levels = 4u;
+                }
+                else if (glyph_format == ggo_gray4_bitmap)
+                {
+                    levels = 16u;
+                }
+
+                for (uint32_t y = 0; y < glyph_height; ++y)
+                {
+                    for (uint32_t x = 0; x < glyph_width; ++x)
+                    {
+                        const auto alpha = coverage[y * glyph_width + x];
+                        if (!mono)
                         {
-                            if (glyph_surface.pixels[y * glyph_width + x] != 0)
-                            {
-                                bitmap[y * row_size + x / 8] |= static_cast<uint8_t>(0x80u >> (x % 8));
-                            }
+                            bitmap[y * stride + x] = static_cast<uint8_t>((alpha * levels + 127) / 255);
+                        }
+                        else if (alpha >= 128)
+                        {
+                            bitmap[y * stride + x / 8] |= static_cast<uint8_t>(0x80u >> (x % 8));
                         }
                     }
                 }
-                else
-                {
-                    uint8_t intensity = 64;
-                    if (glyph_format == ggo_gray2_bitmap)
-                    {
-                        intensity = 4;
-                    }
-                    else if (glyph_format == ggo_gray4_bitmap)
-                    {
-                        intensity = 16;
-                    }
-                    for (uint32_t y = 0; y < glyph_height; ++y)
-                    {
-                        for (uint32_t x = 0; x < glyph_width; ++x)
-                        {
-                            if (glyph_surface.pixels[y * glyph_width + x] != 0)
-                            {
-                                bitmap[y * glyph_width + x] = intensity;
-                            }
-                        }
-                    }
-                }
+
                 c.emu.write_memory(buffer, bitmap.data(), bitmap.size());
             }
+
             return required_size;
         }
 
@@ -5201,12 +6524,6 @@ namespace sogen
             const auto write_i32 = [&](const uint32_t offset, const int32_t value) {
                 c.emu.write_memory(metrics + offset, &value, sizeof(value));
             };
-            const auto write_u16 = [&](const uint32_t offset, const uint16_t value) {
-                c.emu.write_memory(metrics + offset, &value, sizeof(value));
-            };
-            const auto write_u8 = [&](const uint32_t offset, const uint8_t value) {
-                c.emu.write_memory(metrics + offset, &value, sizeof(value));
-            };
             const auto write_offset = [&](const uint32_t pointer_offset, const uint32_t string_offset_value) {
                 const auto value64 = static_cast<uint64_t>(string_offset_value);
                 c.emu.write_memory(metrics + pointer_offset, &value64, sizeof(value64));
@@ -5214,43 +6531,34 @@ namespace sogen
 
             write_u32(0x00, required_size);
 
-            const auto tm = k_outline_text_metric_text_metric_offset;
-            write_u32(tm + 0x00, k_default_font_height);
-            write_u32(tm + 0x04, k_default_font_ascent);
-            write_u32(tm + 0x08, k_default_font_descent);
-            write_u32(tm + 0x14, k_default_font_width);
-            write_u32(tm + 0x18, k_default_font_width);
-            write_u32(tm + 0x1C, k_default_font_weight);
-            write_u16(tm + 0x2C, 0x20);
-            write_u16(tm + 0x2E, 0x7E);
-            write_u16(tm + 0x30, 0x3F);
-            write_u16(tm + 0x32, 0x20);
-            write_u8(tm + 0x38, 0x01);
+            const auto font_metrics = dc_text_metrics(c, dc);
+            const auto& tm = font_metrics.text;
+            c.emu.write_memory(metrics + k_outline_text_metric_text_metric_offset, &tm, k_textmetric_size);
 
-            write_u32(0x60, 2048);
-            write_i32(0x64, k_default_font_ascent);
-            write_i32(0x68, -static_cast<int32_t>(k_default_font_descent));
-            write_u32(0x6C, 0);
-            write_u32(0x70, k_default_font_ascent);
-            write_u32(0x74, k_default_font_height / 2);
+            write_u32(0x60, font_metrics.units_per_em);
+            write_i32(0x64, font_metrics.typo_ascent);
+            write_i32(0x68, font_metrics.typo_descent);
+            write_i32(0x6C, font_metrics.typo_line_gap);
+            write_i32(0x70, tm.tmAscent);
+            write_i32(0x74, tm.tmHeight / 2);
             write_i32(0x78, 0);
-            write_i32(0x7C, -static_cast<int32_t>(k_default_font_descent));
-            write_i32(0x80, k_default_font_width);
-            write_i32(0x84, k_default_font_ascent);
-            write_i32(0x88, k_default_font_ascent);
-            write_i32(0x8C, -static_cast<int32_t>(k_default_font_descent));
-            write_u32(0x90, 0);
+            write_i32(0x7C, tm.tmAscent);
+            write_i32(0x80, tm.tmMaxCharWidth);
+            write_i32(0x84, -tm.tmDescent);
+            write_i32(0x88, tm.tmAscent);
+            write_i32(0x8C, -tm.tmDescent);
+            write_i32(0x90, tm.tmExternalLeading);
             write_u32(0x94, 8);
-            write_i32(0x98, k_default_font_width / 2);
-            write_i32(0x9C, k_default_font_height / 2);
+            write_i32(0x98, tm.tmAveCharWidth / 2);
+            write_i32(0x9C, tm.tmHeight / 2);
             write_i32(0xA0, 0);
-            write_i32(0xA4, -static_cast<int32_t>(k_default_font_descent / 2));
-            write_i32(0xA8, k_default_font_width / 2);
-            write_i32(0xAC, k_default_font_height / 2);
+            write_i32(0xA4, -tm.tmDescent / 2);
+            write_i32(0xA8, tm.tmAveCharWidth / 2);
+            write_i32(0xAC, tm.tmHeight / 2);
             write_i32(0xB0, 0);
-            write_i32(0xB4, k_default_font_ascent / 2);
+            write_i32(0xB4, tm.tmAscent / 2);
             write_u32(0xB8, 1);
-            write_i32(0xBC, k_default_font_height / 3);
+            write_i32(0xBC, tm.tmHeight / 3);
             write_i32(0xC0, 1);
             write_i32(0xC4, -1);
 
@@ -5337,9 +6645,84 @@ namespace sogen
             return combine_regions(*first, *second, RGN_XOR).empty() ? TRUE : FALSE;
         }
 
-        int32_t handle_NtGdiGetRandomRgn(const syscall_context&, const hdc dc, const uint64_t region, const LONG /*index*/)
+        int32_t handle_NtGdiGetRandomRgn(const syscall_context& c, const hdc dc, const uint64_t region, const LONG index)
         {
-            return (dc != 0 && region != 0) ? 1 : 0;
+            constexpr LONG cliprgn = 1;
+            constexpr LONG apirgn = 3;
+            constexpr LONG sysrgn = 4;
+            if (index == 5)
+            {
+                return 0;
+            }
+
+            const auto dc_state_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state_it == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return -1;
+            }
+
+            uint64_t region_attr = 0;
+            if (!get_gdi_object_address(c, static_cast<uint32_t>(region), k_gdi_region_type, region_attr))
+            {
+                return -1;
+            }
+
+            const auto& dc_state = dc_state_it->second;
+            if (index == cliprgn || index == apirgn)
+            {
+                if (!dc_state.application_clip_region)
+                {
+                    return 0;
+                }
+
+                return store_gdi_region(c, static_cast<uint32_t>(region), *dc_state.application_clip_region) == RGN_ERROR ? -1 : 1;
+            }
+            if (index != sysrgn)
+            {
+                return 0;
+            }
+
+            const auto visible = get_system_dc_clip(c, dc_state);
+            if (!visible)
+            {
+                return -1;
+            }
+
+            drawing_offset screen_origin{};
+            if (has_window_surface(c.proc, dc_state))
+            {
+                const auto* target = c.proc.windows.get(dc_state.target_window);
+                const auto origin = c.proc.window_screen_origin(*target);
+                screen_origin.x = static_cast<int64_t>(origin.x) + target->client_x_offset();
+                screen_origin.y = static_cast<int64_t>(origin.y) + target->client_y_offset();
+            }
+
+            auto screen_rects = combine_regions(visible->rects(), {}, RGN_COPY);
+            for (auto& rect : screen_rects)
+            {
+                rect = screen_origin.translate(rect);
+            }
+
+            return store_gdi_region(c, static_cast<uint32_t>(region), std::move(screen_rects)) == RGN_ERROR ? -1 : 1;
+        }
+
+        int32_t handle_NtGdiGetRgnBox(const syscall_context& c, const handle region, const emulator_pointer output)
+        {
+            const auto id = static_cast<uint32_t>(region.bits);
+            const auto attr = read_region_attr(c, id);
+            if (!attr || attr->complexity < NULLREGION || attr->complexity > COMPLEXREGION ||
+                (attr->complexity == COMPLEXREGION && !c.proc.gdi_regions.contains(id)))
+            {
+                return RGN_ERROR;
+            }
+
+            const auto bounds = attr->complexity == NULLREGION ? RECT{} : attr->bounds;
+            if (!c.emu.try_write_memory(output, &bounds, sizeof(bounds)))
+            {
+                return RGN_ERROR;
+            }
+            return static_cast<int32_t>(attr->complexity);
         }
 
         uint32_t handle_NtGdiGetRegionData(const syscall_context& c, const handle hrgn, const ULONG buffer_size,
@@ -5387,7 +6770,7 @@ namespace sogen
 
         int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, const hdc dc, const emulator_object<RECT> rect)
         {
-            if (dc == 0 || !rect)
+            if (!rect)
             {
                 return 0;
             }
@@ -5395,36 +6778,30 @@ namespace sogen
             const auto dc_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
             if (dc_it == c.proc.gdi_dc_states.end())
             {
-                return 0;
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
             }
 
-            RECT clip_rect{};
-            const auto& dc_state = dc_it->second;
-
-            if (dc_state.selected_bitmap != 0)
+            const auto clip = get_effective_dc_clip(c, dc_it->second);
+            if (!clip)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(dc_state.selected_bitmap);
-                if (bmp_it == c.proc.gdi_bitmap_surfaces.end())
-                {
-                    return 0;
-                }
-
-                clip_rect.right = static_cast<LONG>(bmp_it->second.width);
-                clip_rect.bottom = static_cast<LONG>(bmp_it->second.height);
-                rect.write(clip_rect);
-                return 2;
+                return RGN_ERROR;
             }
 
-            const auto* win = dc_state.target_window != 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-            if (!win)
+            if (clip->rects().empty())
             {
-                return 0;
+                rect.write(RECT{});
+                return NULLREGION;
             }
 
-            clip_rect.right = win->width;
-            clip_rect.bottom = win->height;
-            rect.write(clip_rect);
-            return 2;
+            const auto bounds = map_dc_clip_rect(c, dc, region_bounds(clip->rects()), false);
+            if (!bounds)
+            {
+                return RGN_ERROR;
+            }
+
+            rect.write(*bounds);
+            return effective_clip_complexity(clip->rects());
         }
 
         int32_t handle_NtGdiExcludeClipRect(const syscall_context&, const hdc dc, const LONG /*x_left*/, const LONG /*y_top*/,
@@ -5433,21 +6810,34 @@ namespace sogen
             return dc != 0 ? 2 : 0;
         }
 
-        int32_t handle_NtGdiIntersectClipRect(const syscall_context&, const hdc dc, const LONG /*x_left*/, const LONG /*y_top*/,
-                                              const LONG /*x_right*/, const LONG /*y_bottom*/)
+        int32_t handle_NtGdiIntersectClipRect(const syscall_context& c, const hdc dc, const LONG x_left, const LONG y_top,
+                                              const LONG x_right, const LONG y_bottom)
         {
-            return dc != 0 ? 2 : 0;
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
+            }
+
+            auto& state = dc_state->second;
+            const RECT rect{.left = x_left, .top = y_top, .right = x_right, .bottom = y_bottom};
+            const auto mapped = map_dc_clip_rect(c, dc, rect, true);
+            if (!mapped)
+            {
+                return RGN_ERROR;
+            }
+
+            // Windows reports COMPLEXREGION on the rectangular fast path, even for two disjoint nonempty rectangles.
+            const bool rectangular =
+                !state.application_clip_region || (state.application_clip_region->size() == 1 && !is_empty_rect(*mapped));
+            select_dc_clip_region(c, state, rect_region(*mapped), RGN_AND);
+            return rectangular || (state.application_clip_region && !state.application_clip_region->empty()) ? COMPLEXREGION : NULLREGION;
         }
 
         BOOL handle_NtGdiRectVisible(const syscall_context& c, const hdc dc, const emulator_object<RECT> rect)
         {
-            if (dc == 0 || !rect)
-            {
-                return FALSE;
-            }
-
-            RECT target = rect.read();
-            if (target.left >= target.right || target.top >= target.bottom)
+            if (!rect)
             {
                 return FALSE;
             }
@@ -5455,49 +6845,65 @@ namespace sogen
             const auto dc_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
             if (dc_it == c.proc.gdi_dc_states.end())
             {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return -1;
+            }
+
+            const auto clip = get_effective_dc_clip(c, dc_it->second);
+            if (!clip)
+            {
                 return FALSE;
             }
 
-            RECT clip{};
-            const auto& dc_state = dc_it->second;
-            if (dc_state.selected_bitmap != 0)
+            const auto mapped = map_dc_clip_rect(c, dc, rect.read(), true);
+            if (!mapped)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(dc_state.selected_bitmap);
-                if (bmp_it == c.proc.gdi_bitmap_surfaces.end())
-                {
-                    return FALSE;
-                }
-
-                clip.right = static_cast<LONG>(bmp_it->second.width);
-                clip.bottom = static_cast<LONG>(bmp_it->second.height);
-            }
-            else
-            {
-                const auto* win = dc_state.target_window != 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                if (!win)
-                {
-                    return FALSE;
-                }
-
-                clip.right = win->width;
-                clip.bottom = win->height;
+                return FALSE;
             }
 
-            const LONG visible_left = (std::max)(target.left, clip.left);
-            const LONG visible_top = (std::max)(target.top, clip.top);
-            const LONG visible_right = (std::min)(target.right, clip.right);
-            const LONG visible_bottom = (std::min)(target.bottom, clip.bottom);
-            return (visible_left < visible_right && visible_top < visible_bottom) ? TRUE : FALSE;
+            return std::ranges::any_of(clip->rects(), [&](const RECT& area) {
+                return mapped->left < area.right && mapped->right > area.left && mapped->top < area.bottom && mapped->bottom > area.top;
+            });
         }
 
-        uint32_t handle_NtGdiGetCharSet(const syscall_context&, const hdc dc)
+        uint32_t handle_NtGdiGetCharSet(const syscall_context& c, const hdc dc)
         {
-            return dc != 0 ? 1 : 0;
+            const auto info = get_dc_charset(c, dc);
+            if (!info)
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return static_cast<uint32_t>(DEFAULT_CHARSET) << 16;
+            }
+            return info->packed();
         }
 
-        int32_t handle_NtGdiExtSelectClipRgn(const syscall_context&, const hdc dc, const uint64_t /*region*/, const LONG /*mode*/)
+        uint32_t handle_NtGdiGetSystemPaletteUse(const syscall_context&, const hdc)
         {
-            return dc != 0 ? 1 : -1;
+            return 0;
+        }
+
+        int32_t handle_NtGdiExtSelectClipRgn(const syscall_context& c, const hdc dc, const uint64_t region, const LONG mode)
+        {
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
+            }
+            if (mode < RGN_AND || mode > RGN_COPY)
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return RGN_ERROR;
+            }
+
+            auto clip = region == 0 ? std::nullopt : read_gdi_region(c, static_cast<uint32_t>(region));
+            auto& state = dc_state->second;
+            if ((region != 0 && !clip) || !select_dc_clip_region(c, state, std::move(clip), static_cast<uint32_t>(mode)))
+            {
+                return RGN_ERROR;
+            }
+
+            return effective_dc_clip_complexity(c, state);
         }
 
         BOOL handle_NtGdiLineTo(const syscall_context& c, const hdc dc, const LONG x_end, const LONG y_end)
@@ -5533,11 +6939,15 @@ namespace sogen
             if (!is_stock_object_selected(c, dc, k_gdi_dc_attr_hpen_offset, k_stock_null_pen_index))
             {
                 const auto color = get_dc_pen_color(c, dc);
-                draw_line(*surface, visible, dc_state->current_x + origin_x, dc_state->current_y + origin_y, x_end + origin_x,
-                          y_end + origin_y, color);
-                accumulate_drawing_bounds(
-                    c, dc, (std::min<int64_t>)(dc_state->current_x, x_end), (std::min<int64_t>)(dc_state->current_y, y_end),
-                    (std::max<int64_t>)(dc_state->current_x, x_end) + 1, (std::max<int64_t>)(dc_state->current_y, y_end) + 1);
+                const auto shift = drawing_origin(c, dc_attr);
+                const auto start_x = dc_state->current_x + shift.x;
+                const auto start_y = dc_state->current_y + shift.y;
+                const auto end_x = x_end + shift.x;
+                const auto end_y = y_end + shift.y;
+                draw_line(c, *surface, visible, clamp_to_long(start_x + origin_x), clamp_to_long(start_y + origin_y),
+                          clamp_to_long(end_x + origin_x), clamp_to_long(end_y + origin_y), color);
+                accumulate_drawing_bounds(c, dc, (std::min)(start_x, end_x), (std::min)(start_y, end_y), (std::max)(start_x, end_x) + 1,
+                                          (std::max)(start_y, end_y) + 1);
             }
 
             dc_state->current_x = x_end;
@@ -5574,25 +6984,26 @@ namespace sogen
                 return TRUE;
             }
 
-            const auto x0 = static_cast<int64_t>((std::min)(left, right)) + origin_x;
-            const auto y0 = static_cast<int64_t>((std::min)(top, bottom)) + origin_y;
-            const auto x1 = static_cast<int64_t>((std::max)(left, right)) + origin_x;
-            const auto y1 = static_cast<int64_t>((std::max)(top, bottom)) + origin_y;
+            const auto shift = drawing_origin(c, dc_attr);
+            const auto x0 = (std::min)(left, right) + shift.x + origin_x;
+            const auto y0 = (std::min)(top, bottom) + shift.y + origin_y;
+            const auto x1 = (std::max)(left, right) + shift.x + origin_x;
+            const auto y1 = (std::max)(top, bottom) + shift.y + origin_y;
             const auto rop2 = get_dc_rop2(c, dc);
             const auto has_outline = !is_stock_object_selected(c, dc, k_gdi_dc_attr_hpen_offset, k_stock_null_pen_index);
 
             if (const auto brush_color = get_dc_brush_color(c, dc))
             {
                 const auto inset = has_outline ? 1 : 0;
-                fill_rect_rop2(*surface, visible, x0 + inset, y0 + inset, x1 - 1, y1 - 1, *brush_color, rop2);
+                fill_rect_rop2(c, *surface, visible, x0 + inset, y0 + inset, x1 - 1, y1 - 1, *brush_color, rop2);
             }
 
             if (has_outline)
             {
-                draw_rectangle_outline(*surface, visible, x0, y0, x1, y1, get_dc_pen_color(c, dc), rop2);
+                draw_rectangle_outline(c, *surface, visible, x0, y0, x1, y1, get_dc_pen_color(c, dc), rop2);
             }
 
-            accumulate_drawing_bounds(c, dc, left, top, right, bottom);
+            accumulate_drawing_bounds(c, dc, x0 - origin_x, y0 - origin_y, x1 - origin_x, y1 - origin_y);
             present_win_surface(c, present_handle, surface);
             return TRUE;
         }
@@ -5641,12 +7052,14 @@ namespace sogen
                 }
             }
 
-            accumulate_drawing_bounds(c, dst_dc, x_dst, y_dst, static_cast<int64_t>(x_dst) + width, static_cast<int64_t>(y_dst) + height);
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto src_position = needs_source ? device_position(c, src_dc, x_src, y_src) : drawing_offset{};
+            accumulate_drawing_bounds(c, dst_dc, dst_position.x, dst_position.y, dst_position.x + width, dst_position.y + height);
 
-            auto dx = static_cast<int64_t>(x_dst) + dst_origin_x;
-            auto dy = static_cast<int64_t>(y_dst) + dst_origin_y;
-            auto sx = static_cast<int64_t>(x_src) + src_origin_x;
-            auto sy = static_cast<int64_t>(y_src) + src_origin_y;
+            auto dx = dst_position.x + dst_origin_x;
+            auto dy = dst_position.y + dst_origin_y;
+            auto sx = src_position.x + src_origin_x;
+            auto sy = src_position.y + src_origin_y;
             int64_t w = width;
             int64_t h = height;
 
@@ -5706,6 +7119,13 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto blt_area = clamped_to_surface(*dst_surface, dx, dy, dx + w, dy + h);
+            if (!transfer_dib(c, *dst_surface, blt_area, dib_transfer::load) ||
+                (needs_source &&
+                 !transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, sx, sy, sx + w, sy + h), dib_transfer::load)))
+            {
+                return FALSE;
+            }
             const auto blt_width = static_cast<size_t>(w);
             const auto blt_height = static_cast<size_t>(h);
             const auto pixel_count = blt_width * blt_height;
@@ -5743,10 +7163,6 @@ namespace sogen
             }
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
-            const RECT blt_area{.left = static_cast<LONG>(dx),
-                                .top = static_cast<LONG>(dy),
-                                .right = static_cast<LONG>(dx + w),
-                                .bottom = static_cast<LONG>(dy + h)};
             visible.for_each_span(blt_area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
                 auto* dst_row = surface_row(*dst_surface, y);
                 const auto row = static_cast<size_t>(y - dy);
@@ -5761,6 +7177,7 @@ namespace sogen
                 }
             });
 
+            transfer_dib(c, *dst_surface, blt_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
 
             return TRUE;
@@ -5810,8 +7227,9 @@ namespace sogen
                 }
             }
 
-            accumulate_drawing_bounds(c, dst_dc, x_dst, y_dst, static_cast<int64_t>(x_dst) + dst_width,
-                                      static_cast<int64_t>(y_dst) + dst_height);
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto src_position = needs_source ? device_position(c, src_dc, x_src, y_src) : drawing_offset{};
+            accumulate_drawing_bounds(c, dst_dc, dst_position.x, dst_position.y, dst_position.x + dst_width, dst_position.y + dst_height);
 
             const int dst_w = std::abs(dst_width);
             const int dst_h = std::abs(dst_height);
@@ -5831,16 +7249,32 @@ namespace sogen
             }
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
-            const int64_t left = static_cast<int64_t>(x_dst) + dst_origin_x;
+            const int64_t left = dst_position.x + dst_origin_x;
+            const int64_t top = dst_position.y + dst_origin_y;
+            const auto dst_area = clamped_to_surface(*dst_surface, left, top, left + dst_w, top + dst_h);
+            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load))
+            {
+                return FALSE;
+            }
+            if (needs_source)
+            {
+                const int64_t src_left = src_position.x + src_origin_x;
+                const int64_t src_top = src_position.y + src_origin_y;
+                if (!transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, src_left, src_top, src_left + src_w, src_top + src_h),
+                                  dib_transfer::load))
+                {
+                    return FALSE;
+                }
+            }
             for (int dy = 0; dy < dst_h; ++dy)
             {
-                const int64_t out_y = static_cast<int64_t>(y_dst) + dst_origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t out_y = top + (flip_y ? (dst_h - 1 - dy) : dy);
 
-                int sy = 0;
+                int64_t sy = 0;
                 if (needs_source)
                 {
                     const int src_dy = static_cast<int>(static_cast<int64_t>(dy) * src_h / dst_h);
-                    sy = y_src + src_origin_y + (flip_src_y ? (src_h - 1 - src_dy) : src_dy);
+                    sy = src_position.y + src_origin_y + (flip_src_y ? (src_h - 1 - src_dy) : src_dy);
                     if (sy < 0 || sy >= static_cast<int>(src_surface->height))
                     {
                         continue;
@@ -5860,7 +7294,7 @@ namespace sogen
                             if (needs_source)
                             {
                                 const int src_dx = static_cast<int>(static_cast<int64_t>(dx) * src_w / dst_w);
-                                const int sx = x_src + src_origin_x + (flip_src_x ? (src_w - 1 - src_dx) : src_dx);
+                                const auto sx = src_position.x + src_origin_x + (flip_src_x ? (src_w - 1 - src_dx) : src_dx);
                                 if (sx < 0 || sx >= static_cast<int>(src_surface->width))
                                 {
                                     continue;
@@ -5873,6 +7307,7 @@ namespace sogen
                     });
             }
 
+            transfer_dib(c, *dst_surface, dst_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
             return TRUE;
         }
@@ -5919,7 +7354,7 @@ namespace sogen
             int32_t src_origin_x = 0;
             int32_t src_origin_y = 0;
             uint32_t unused_present_handle = 0;
-            const gdi_bitmap_surface* src_surface = resolve_dc_surface(c, src_dc, src_origin_x, src_origin_y, unused_present_handle);
+            auto* src_surface = resolve_dc_surface(c, src_dc, src_origin_x, src_origin_y, unused_present_handle);
             if (!src_surface || src_surface->width == 0 || src_surface->height == 0 || src_surface->pixels.empty())
             {
                 return FALSE;
@@ -5927,16 +7362,18 @@ namespace sogen
 
             // Windows fails rather than clips when the source rectangle leaves the source surface, and when source and
             // destination overlap on the same surface.
-            const auto src_left = static_cast<int64_t>(x_src) + src_origin_x;
-            const auto src_top = static_cast<int64_t>(y_src) + src_origin_y;
+            const auto src_position = device_position(c, src_dc, x_src, y_src);
+            const auto src_left = src_position.x + src_origin_x;
+            const auto src_top = src_position.y + src_origin_y;
             if (src_left < 0 || src_top < 0 || src_left + src_width > static_cast<int64_t>(src_surface->width) ||
                 src_top + src_height > static_cast<int64_t>(src_surface->height))
             {
                 return FALSE;
             }
 
-            const auto dst_left = static_cast<int64_t>(x_dst) + dst_origin_x;
-            const auto dst_top = static_cast<int64_t>(y_dst) + dst_origin_y;
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto dst_left = dst_position.x + dst_origin_x;
+            const auto dst_top = dst_position.y + dst_origin_y;
             if (src_surface == dst_surface && dst_left < src_left + src_width && src_left < dst_left + dst_width &&
                 dst_top < src_top + src_height && src_top < dst_top + dst_height)
             {
@@ -5951,6 +7388,13 @@ namespace sogen
             };
 
             const auto dst_area = clamped_to_surface(*dst_surface, dst_left, dst_top, dst_left + dst_width, dst_top + dst_height);
+            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load) ||
+                !transfer_dib(c, *src_surface,
+                              clamped_to_surface(*src_surface, src_left, src_top, src_left + src_width, src_top + src_height),
+                              dib_transfer::load))
+            {
+                return FALSE;
+            }
             visible.for_each_span(dst_area, [&](const LONG x_begin, const LONG x_end, const LONG out_y) {
                 const auto sy = src_top + ((out_y - dst_top) * src_height / dst_height);
                 auto* dst_row = surface_row(*dst_surface, out_y);
@@ -5971,7 +7415,260 @@ namespace sogen
                 }
             });
 
+            transfer_dib(c, *dst_surface, dst_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
+            return TRUE;
+        }
+
+        BOOL draw_icon_bitmap(const syscall_context& c, const hdc dc, const int x, const int y, const hbitmap color_handle,
+                              const hbitmap mask_handle, const uint32_t cx, const uint32_t cy, const uint64_t flicker_brush,
+                              const bool draw_mask, const bool draw_image)
+        {
+            if (!flicker_brush && !draw_mask && !draw_image)
+            {
+                return TRUE;
+            }
+
+            const auto bitmap = [&](const hbitmap handle_value) -> gdi_bitmap_surface* {
+                const auto it = c.proc.gdi_bitmap_surfaces.find(static_cast<uint32_t>(handle_value));
+                if (it == c.proc.gdi_bitmap_surfaces.end() || !sync_surface_from_guest_dib(c, it->second))
+                {
+                    return nullptr;
+                }
+                return &it->second;
+            };
+
+            const auto* mask = bitmap(mask_handle);
+            const auto* color = bitmap(color_handle);
+            if (!mask || (color_handle && !color))
+            {
+                return FALSE;
+            }
+
+            const auto width = color ? color->width : mask->width;
+            const auto height = color ? color->height : mask->height / 2;
+            if (!width || !height || mask->width < width || mask->height < height)
+            {
+                return FALSE;
+            }
+
+            const auto target_width = cx ? cx : width;
+            const auto target_height = cy ? cy : height;
+            const bool use_alpha = color && color->guest_bpp == 32 && draw_mask && draw_image &&
+                                   std::ranges::any_of(color->pixels, [](const uint32_t pixel) { return (pixel >> 24) != 0; });
+
+            int32_t ox{};
+            int32_t oy{};
+            uint32_t present{};
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, ox, oy, present, visible);
+            if (!surface)
+            {
+                return FALSE;
+            }
+
+            const auto position = device_position(c, dc, x, y);
+            const auto left = position.x + ox;
+            const auto top = position.y + oy;
+            const auto area = clamped_to_surface(*surface, left, top, left + target_width, top + target_height);
+            if (!transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return FALSE;
+            }
+
+            const auto background = flicker_brush ? get_brush_color_in_dc(c, dc, static_cast<uint32_t>(flicker_brush)) : std::nullopt;
+
+            visible.for_each_span(area, [&](const LONG begin, const LONG end, const LONG out_y) {
+                const auto sy = static_cast<size_t>((out_y - top) * height / target_height);
+                auto* row = surface_row(*surface, out_y);
+                for (auto out_x = begin; out_x < end; ++out_x)
+                {
+                    const auto sx = static_cast<size_t>((out_x - left) * width / target_width);
+                    const auto mask_index = sy * mask->width + sx;
+                    const auto image =
+                        color ? color->pixels[sy * width + sx] : mask->pixels[mask_index + static_cast<size_t>(height) * mask->width];
+
+                    const auto destination = background.value_or(row[out_x]);
+
+                    if (use_alpha)
+                    {
+                        const auto alpha = image >> 24;
+                        // GDI truncates when premultiplying the icon, then rounds the destination contribution.
+                        const auto channel = [&](const unsigned shift) {
+                            const auto source = (image >> shift) & 0xFFu;
+                            const auto dest = (destination >> shift) & 0xFFu;
+                            return (source * alpha / 255 + blend_channel(0, dest, alpha)) << shift;
+                        };
+                        row[out_x] = (blend_channel(255, destination >> 24, alpha) << 24) | channel(16) | channel(8) | channel(0);
+                    }
+                    else if (!flicker_brush && draw_mask != draw_image)
+                    {
+                        row[out_x] = draw_mask ? mask->pixels[mask_index] : image;
+                    }
+                    else
+                    {
+                        const auto and_mask = mask->pixels[mask_index];
+                        row[out_x] = 0xFF000000u | ((destination & and_mask) ^ image);
+                    }
+                }
+            });
+
+            if (!transfer_dib(c, *surface, area, dib_transfer::store))
+            {
+                return FALSE;
+            }
+
+            accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + target_width, position.y + target_height);
+            present_win_surface(c, present, surface);
+            return TRUE;
+        }
+
+        BOOL handle_NtGdiGradientFill(const syscall_context& c, const hdc dc, const emulator_pointer vertices, const ULONG vertex_count,
+                                      const emulator_pointer mesh, const ULONG mesh_count, const ULONG mode)
+        {
+            constexpr ULONG horizontal = 0;
+            constexpr ULONG vertical = 1;
+            constexpr ULONG triangle = 2;
+
+            struct vertex
+            {
+                LONG x, y;
+                uint16_t red, green, blue, alpha;
+            };
+
+            static_assert(sizeof(vertex) == 16);
+            const size_t stride = mode == triangle ? 3 : 2;
+            constexpr uint64_t max_bytes = 0x2710000;
+            const auto bytes =
+                static_cast<uint64_t>(vertex_count) * sizeof(vertex) + static_cast<uint64_t>(mesh_count) * stride * sizeof(uint32_t);
+            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || bytes > max_bytes)
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return FALSE;
+            }
+
+            constexpr DWORD k_error_not_enough_memory = 8;
+            if (bytes == max_bytes)
+            {
+                // Win32k accepts this size during argument validation but rejects it at allocation.
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
+            std::vector<vertex> points;
+            std::vector<uint32_t> indices;
+            try
+            {
+                points.resize(vertex_count);
+                indices.resize(mesh_count * stride);
+            }
+            catch (const std::bad_alloc&)
+            {
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
+            if (!c.emu.try_read_memory(vertices, points.data(), points.size() * sizeof(vertex)) ||
+                !c.emu.try_read_memory(mesh, indices.data(), indices.size() * sizeof(uint32_t)))
+            {
+                return FALSE;
+            }
+            if (std::ranges::any_of(indices, [&](const auto index) { return index >= vertex_count; }))
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return FALSE;
+            }
+
+            (void)handle_NtGdiFlush(c);
+            int32_t ox{};
+            int32_t oy{};
+            uint32_t present{};
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, ox, oy, present, visible);
+            if (!surface)
+            {
+                return FALSE;
+            }
+
+            const auto origin = drawing_origin(c, drawing_dc_attr(c, dc));
+            const auto shift = origin.shifted({.x = ox, .y = oy});
+            for (size_t i = 0; i < indices.size(); i += stride)
+            {
+                const auto& a = points[indices[i]];
+                const auto& b = points[indices[i + 1]];
+                const auto& d = mode == triangle ? points[indices[i + 2]] : b;
+                const int64_t left = std::min({a.x, b.x, d.x});
+                const int64_t right = std::max({a.x, b.x, d.x});
+                const int64_t top = std::min({a.y, b.y, d.y});
+                const int64_t bottom = std::max({a.y, b.y, d.y});
+                const auto area = clamped_to_surface(*surface, left + shift.x, top + shift.y, right + shift.x, bottom + shift.y);
+                if (area.left >= area.right || area.top >= area.bottom)
+                {
+                    continue;
+                }
+
+                const double bx = static_cast<double>(b.x) - a.x;
+                const double by = static_cast<double>(b.y) - a.y;
+                const double dx = static_cast<double>(d.x) - a.x;
+                const double dy = static_cast<double>(d.y) - a.y;
+                const double determinant = bx * dy - by * dx;
+                if (mode == triangle && determinant == 0)
+                {
+                    continue;
+                }
+                accumulate_drawing_bounds(c, dc, left + origin.x, top + origin.y, right + origin.x, bottom + origin.y);
+                const auto pixel = [&](const double u, const double v) {
+                    const auto channel = [&](uint16_t vertex::* member) {
+                        const auto value = a.*member + u * (b.*member - a.*member) + v * (d.*member - a.*member);
+                        return static_cast<uint32_t>(std::clamp(value, 0.0, 65535.0)) >> 8;
+                    };
+                    return (channel(&vertex::alpha) << 24) | (channel(&vertex::red) << 16) | (channel(&vertex::green) << 8) |
+                           channel(&vertex::blue);
+                };
+                bool stored = true;
+                visible.for_each_span(area, [&](LONG begin, LONG end, const LONG y) {
+                    const double row = static_cast<double>(y) - static_cast<double>(shift.y);
+                    if (mode == triangle)
+                    {
+                        std::array<double, 2> crossings{};
+                        size_t count{};
+                        const auto edge = [&](const vertex& p, const vertex& q) {
+                            if ((p.y <= row) != (q.y <= row))
+                            {
+                                crossings[count++] =
+                                    p.x + (row - p.y) * (static_cast<double>(q.x) - p.x) / (static_cast<double>(q.y) - p.y);
+                            }
+                        };
+                        edge(a, b);
+                        edge(b, d);
+                        edge(d, a);
+                        const auto [first, last] = std::minmax(crossings[0], crossings[1]);
+                        begin = static_cast<LONG>(std::clamp(std::ceil(first) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                             static_cast<double>(end)));
+                        end = static_cast<LONG>(std::clamp(std::ceil(last) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                           static_cast<double>(end)));
+                    }
+                    auto* pixels = surface_row(*surface, y);
+                    if (mode == vertical)
+                    {
+                        std::fill(pixels + begin, pixels + end, pixel((row - a.y) / by, 0));
+                    }
+                    else
+                    {
+                        for (auto x = begin; x < end; ++x)
+                        {
+                            const auto px = static_cast<double>(x) - static_cast<double>(shift.x) - a.x;
+                            const auto py = row - a.y;
+                            pixels[x] = mode == horizontal ? pixel(px / bx, 0)
+                                                           : pixel((px * dy - py * dx) / determinant, (bx * py - by * px) / determinant);
+                        }
+                    }
+                    stored &= transfer_dib(c, *surface, RECT{.left = begin, .top = y, .right = end, .bottom = y + 1}, dib_transfer::store);
+                });
+                if (!stored)
+                {
+                    return FALSE;
+                }
+            }
+            present_win_surface(c, present, surface);
             return TRUE;
         }
 
@@ -6000,14 +7697,16 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto shift = drawing_origin(c, drawing_dc_attr(c, dc));
+            const auto left = x + shift.x;
+            const auto top = y + shift.y;
             if (width != 0 && height != 0)
             {
-                accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + width, static_cast<int64_t>(y) + height);
+                accumulate_drawing_bounds(c, dc, left, top, left + width, top + height);
             }
 
-            const int64_t left = static_cast<int64_t>(x) + origin_x;
-            const int64_t top = static_cast<int64_t>(y) + origin_y;
-            fill_rect_rop3(*surface, visible, left, top, left + width, top + height, rop3, color.value_or(0));
+            fill_rect_rop3(c, *surface, visible, left + origin_x, top + origin_y, left + width + origin_x, top + height + origin_y, rop3,
+                           color.value_or(0));
             return TRUE;
         }
 
@@ -6066,7 +7765,7 @@ namespace sogen
                     bottom = top + win.client_height();
                 }
 
-                fill_rect(*surface, visible, left, top, right, bottom, *color);
+                fill_rect(c, *surface, visible, left, top, right, bottom, *color);
                 present_win_surface(c, present_handle, surface);
             }
 
@@ -6121,6 +7820,7 @@ namespace sogen
             // wow64win's whNtGdiPolyPatBlt hands a 32-bit guest's entries to this handler in the same 0x18 layout.
             constexpr uint64_t k_entry_size = 0x18;
             constexpr uint64_t k_brush_offset = 0x10;
+            const auto shift = drawing_origin(c, drawing_dc_attr(c, dc));
             for (DWORD i = 0; i < count; ++i)
             {
                 const auto entry = poly + static_cast<uint64_t>(i) * k_entry_size;
@@ -6138,13 +7838,13 @@ namespace sogen
                     continue;
                 }
 
-                const auto device_rect = poly_pat_blt_device_rect(rect, origin_x, origin_y);
+                const auto device_rect = poly_pat_blt_device_rect(rect, origin_x + shift.x, origin_y + shift.y);
                 if (!device_rect)
                 {
                     continue;
                 }
 
-                fill_rect_rop3(*surface, visible, device_rect->left, device_rect->top, device_rect->right, device_rect->bottom, rop3,
+                fill_rect_rop3(c, *surface, visible, device_rect->left, device_rect->top, device_rect->right, device_rect->bottom, rop3,
                                color.value_or(0));
                 if (rect[2] != 0 && rect[3] != 0)
                 {
@@ -6172,57 +7872,92 @@ namespace sogen
                 return FALSE;
             }
 
-            if (count == 0 || text == 0)
-            {
-                dc_state->current_x = x;
-                dc_state->current_y = y;
-                return TRUE;
-            }
-
-            std::u16string glyphs;
-            glyphs.resize(count);
-            c.emu.read_memory(text, glyphs.data(), count * sizeof(char16_t));
+            uint64_t dc_attr = 0;
+            const auto has_dc_attr = get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr);
+            const auto offset_on_dc = drawing_origin(c, dc_attr);
+            const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
 
             RECT clip_rect{};
             const auto has_rect = rect != 0 && (options & k_gdibs_no_rect) == 0;
             if (has_rect)
             {
                 c.emu.read_memory(rect, &clip_rect, sizeof(clip_rect));
-                clip_rect.left += origin_x;
-                clip_rect.top += origin_y;
-                clip_rect.right += origin_x;
-                clip_rect.bottom += origin_y;
+                const auto bounds = offset_on_dc.translate(clip_rect);
+                clip_rect = shift.translate(clip_rect);
                 if ((options & ETO_OPAQUE) != 0)
                 {
-                    fill_rect(*surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
+                    fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                               get_dc_background_color(c, dc));
-                    accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y, clip_rect.right - origin_x,
-                                              clip_rect.bottom - origin_y);
+                    accumulate_drawing_bounds(c, dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
                 }
             }
 
-            std::vector<uint32_t> advances{};
+            if (count == 0)
+            {
+                return TRUE;
+            }
+
+            if (text == 0 || count > k_maximum_text_out_chars ||
+                !is_readable_range(c.win_emu, text, static_cast<uint64_t>(count) * sizeof(char16_t)))
+            {
+                return FALSE;
+            }
+
+            std::u16string glyphs(count, u'\0');
+            c.emu.read_memory(text, glyphs.data(), count * sizeof(char16_t));
+
+            // lpDx holds one signed LONG per character, or two (x, y) with ETO_PDY.
+            const auto pdy = (options & k_eto_pdy) != 0;
+            const auto advance_count = static_cast<size_t>(count) * (pdy ? 2 : 1);
+            std::vector<int32_t> advances{};
             if (dx != 0)
             {
-                advances.resize(count);
-                c.emu.read_memory(dx, advances.data(), advances.size() * sizeof(uint32_t));
+                advances.resize(advance_count);
+                if (!c.win_emu.memory.try_read_memory(dx, advances.data(), advances.size() * sizeof(int32_t)))
+                {
+                    return FALSE;
+                }
             }
 
-            uint64_t dc_attr = 0;
             uint32_t text_align = 0;
-            if (get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr))
+            auto bk_mode = k_bk_mode_opaque;
+            if (has_dc_attr)
             {
-                c.emu.read_memory(dc_attr + k_gdi_dc_attr_text_align_offset, &text_align, sizeof(text_align));
+                c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_text_align_offset, &text_align, sizeof(text_align));
+                c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_bk_mode_offset, &bk_mode, sizeof(bk_mode));
             }
 
-            const auto color = get_dc_text_color(c, dc);
-            const auto* dx_values = advances.empty() ? nullptr : advances.data();
-            const auto top_left = text_top_left(x + origin_x, y + origin_y, text_align, glyphs.size(), dx_values);
-            draw_text(*surface, visible, top_left.x, top_left.y, glyphs, color,
-                      has_rect && (options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr, dx_values);
+            // TA_UPDATECP names the current position instead of (x, y) and advances it by the run width.
+            auto ref_x = x;
+            auto ref_y = y;
+            const auto update_current_point = (text_align & k_ta_updatecp) != 0;
+            if (update_current_point && has_dc_attr)
+            {
+                c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_pt_current_offset, &ref_x, sizeof(ref_x));
+                c.win_emu.memory.try_read_memory(dc_attr + k_gdi_dc_attr_pt_current_offset + sizeof(int32_t), &ref_y, sizeof(ref_y));
+            }
 
-            dc_state->current_x = x + static_cast<int32_t>(count * k_text_cell_width);
-            dc_state->current_y = y;
+            int64_t run_width = 0;
+            try
+            {
+                const auto input = (options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
+                const auto run = layout_for_logfont(c, logfont_for_dc(c, dc), glyphs, input, advances, pdy);
+                run_width = run.width;
+                const auto origin = align_text_origin(ref_x + shift.x, ref_y + shift.y, text_align, run.width, run.ascent, run.descent);
+                draw_text_run(c, *surface, visible, run, glyphs, advances, pdy, origin, get_dc_text_color(c, dc),
+                              get_dc_background_color(c, dc), bk_mode == k_bk_mode_opaque,
+                              has_rect && (options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
+            }
+            catch (...)
+            {
+                return FALSE;
+            }
+
+            if (update_current_point)
+            {
+                set_dc_current_point(c, dc, clamp_to_long(static_cast<int64_t>(ref_x) + run_width), ref_y);
+            }
+
             return TRUE;
         }
 
@@ -6422,24 +8157,6 @@ namespace sogen
             return read_gdi_entry_for_handle(c, static_cast<uint32_t>(h.bits), entry, entry_addr) ? TRUE : FALSE;
         }
 
-        NTSTATUS write_default_dxgk_adapter_array(const syscall_context& c, const UINT32 num_adapters, const UINT64 adapters_ptr)
-        {
-            if (adapters_ptr == 0)
-            {
-                return STATUS_INVALID_PARAMETER;
-            }
-
-            if (num_adapters < k_dxgk_adapter_count)
-            {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-
-            const auto adapter_info = make_default_dxgk_adapter_info();
-            c.emu.write_memory(adapters_ptr, &adapter_info, sizeof(adapter_info));
-
-            return STATUS_SUCCESS;
-        }
-
         NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, const emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters)
         {
             if (!enum_adapters)
@@ -6447,6 +8164,7 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            static_assert(dxgk_state::adapters.size() <= D3DKMT_MAX_ENUM_ADAPTERS);
             const auto status = write_default_dxgk_adapter_array(c, D3DKMT_MAX_ENUM_ADAPTERS,
                                                                  enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, Adapters));
             if (status != STATUS_SUCCESS)
@@ -6454,7 +8172,8 @@ namespace sogen
                 return status;
             }
 
-            c.emu.write_memory<UINT32>(enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, NumAdapters), k_dxgk_adapter_count);
+            c.emu.write_memory<UINT32>(enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, NumAdapters),
+                                       static_cast<UINT32>(dxgk_state::adapters.size()));
             return STATUS_SUCCESS;
         }
 
@@ -6469,17 +8188,15 @@ namespace sogen
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS2& desc) {
                 if (desc.pAdapters == 0)
                 {
-                    desc.NumAdapters = k_dxgk_adapter_count;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                     return;
                 }
 
                 status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
-                if (status != STATUS_SUCCESS)
+                if (status == STATUS_SUCCESS)
                 {
-                    return;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                 }
-
-                desc.NumAdapters = k_dxgk_adapter_count;
             });
 
             return status;
@@ -6496,17 +8213,64 @@ namespace sogen
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS3& desc) {
                 if (desc.pAdapters == 0)
                 {
-                    desc.NumAdapters = k_dxgk_adapter_count;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                     return;
                 }
 
                 status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
-                if (status != STATUS_SUCCESS)
+                if (status == STATUS_SUCCESS)
                 {
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                }
+            });
+
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIQueryStatistics(const syscall_context&, const emulator_object<EMU_D3DKMT_QUERYSTATISTICS> query)
+        {
+            if (!query)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            NTSTATUS status = STATUS_SUCCESS;
+            query.access([&](EMU_D3DKMT_QUERYSTATISTICS& params) {
+                switch (params.Type)
+                {
+                case EMU_D3DKMT_QUERYSTATISTICS_TYPE::Adapter2: {
+                    if (params.QueryAdapter2.PhysicalAdapterIndex != 0)
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        return;
+                    }
+
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                    std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
+                    const auto info = make_dxgk_adapter_statistics(discrete_adapter);
+                    std::memcpy(params.QueryResult, &info, sizeof(info));
                     return;
                 }
 
-                desc.NumAdapters = k_dxgk_adapter_count;
+                case EMU_D3DKMT_QUERYSTATISTICS_TYPE::Segment2: {
+                    const auto query_segment = params.QuerySegment2;
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                    if (query_segment.PhysicalAdapterIndex != 0 || query_segment.SegmentId > (discrete_adapter ? 2 : 1))
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        return;
+                    }
+
+                    std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
+                    const auto info = make_dxgk_segment_statistics(discrete_adapter, query_segment.SegmentId);
+                    std::memcpy(params.QueryResult, &info, sizeof(info));
+                    return;
+                }
+
+                default:
+                    status = STATUS_NOT_SUPPORTED;
+                    return;
+                }
             });
 
             return status;
@@ -6519,27 +8283,21 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            auto props = get_properties.read();
+            const auto props = get_properties.read();
 
             if (props.PropertyId == 1 || props.PropertyId == 2)
             {
-                struct EMU_PREFERRED_ADAPTER_INFO
-                {
-                    UINT32 LuidLow;
-                    UINT32 LuidHigh;
-                    UINT32 SourceId;
-                    UINT32 Flags;
-                } info{};
+                EMU_DXGK_PREFERRED_ADAPTER_INFO info{};
 
                 if (props.Size < sizeof(info) || !props.pBuffer)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                info.LuidLow = k_dxgk_adapter_luid.LowPart;
-                info.LuidHigh = k_dxgk_adapter_luid.HighPart;
+                info.LuidLow = 0;
+                info.LuidHigh = 0;
                 info.SourceId = 0;
-                info.Flags = 1;
+                info.Flags = c.proc.dxgk.properties_set ? 1 : 0;
 
                 c.emu.write_memory(props.pBuffer, &info, sizeof(info));
                 return STATUS_SUCCESS;
@@ -6547,6 +8305,29 @@ namespace sogen
 
             dxgk_error(c, "NtDxgkGetProperties: Unknown PropertyId %d", props.PropertyId);
             return STATUS_NOT_SUPPORTED;
+        }
+
+        NTSTATUS handle_NtDxgkSetProperties(const syscall_context& c, const emulator_object<EMU_D3DKMT_GET_PROPERTIES> set_properties)
+        {
+            if (!set_properties)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto props = set_properties.read();
+            if ((props.PropertyId == 1 || props.PropertyId == 2) && props.Size >= sizeof(EMU_DXGK_PREFERRED_ADAPTER_INFO) && props.pBuffer)
+            {
+                c.proc.dxgk.properties_set = true;
+                return STATUS_SUCCESS;
+            }
+
+            if (props.PropertyId != 1 && props.PropertyId != 2)
+            {
+                dxgk_error(c, "NtDxgkSetProperties: Unknown PropertyId %d", props.PropertyId);
+                return STATUS_NOT_SUPPORTED;
+            }
+
+            return STATUS_INVALID_PARAMETER;
         }
 
         NTSTATUS handle_NtGdiDdDDICloseAdapter()
@@ -6569,44 +8350,54 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            if (query.hAdapter != k_dxgk_adapter_handle)
+            if (!dxgk_state::has_adapter(query.hAdapter))
             {
                 dxgk_warn(c, "NtGdiDdDDIQueryAdapterInfo: Querying unknown adapter handle 0x%X", query.hAdapter);
             }
 
+            const bool is_discrete_adapter = query.hAdapter == dxgk_state::discrete_adapter_handle;
+
             switch (query.Type)
             {
+            case KMTQAITYPE::KMTQAITYPE_UMDRIVERPRIVATE: {
+                constexpr std::array<uint32_t, 3> driver_private_data{2, 0x3200, 1};
+                return write_query_adapter_info(c, query, driver_private_data);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_UMDRIVERNAME: {
-                if (query.PrivateDriverDataSize < 520) // MAX_PATH * 2
+                struct D3DKMT_UMDFILENAMEINFO
+                {
+                    UINT32 Version;
+                    std::array<char16_t, 260> UmdFileName;
+                };
+
+                static_assert(sizeof(D3DKMT_UMDFILENAMEINFO) == 524);
+
+                if (query.PrivateDriverDataSize < sizeof(D3DKMT_UMDFILENAMEINFO))
                 {
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                struct EMU_D3DKMT_UMDRIVERNAME
-                {
-                    uint32_t Version;
-                    char16_t UhDriverName[260]; // NOLINT
-                } driver_name{};
-
-                utils::string::copy(driver_name.UhDriverName, u"d3d10warp.dll");
-
-                c.emu.write_memory(query.pPrivateDriverData, &driver_name, sizeof(driver_name));
+                D3DKMT_UMDFILENAMEINFO driver_name{};
+                std::ranges::copy(u"d3d10warp.dll", driver_name.UmdFileName.begin());
+                c.emu.write_memory(query.pPrivateDriverData + offsetof(D3DKMT_UMDFILENAMEINFO, UmdFileName), driver_name.UmdFileName.data(),
+                                   sizeof(driver_name.UmdFileName));
                 return STATUS_SUCCESS;
             }
 
             case KMTQAITYPE::KMTQAITYPE_GETSEGMENTSIZE: {
                 if (query.PrivateDriverDataSize == 24)
                 {
-                    struct EMU_D3DKMT_SEGMENTSIZEINFO_ONLY
+                    struct EMU_D3DKMT_SEGMENTSIZEINFO
                     {
                         UINT64 DedicatedVideoMemorySize;
                         UINT64 DedicatedSystemMemorySize;
                         UINT64 SharedSystemMemorySize;
                     } segment_info{};
 
-                    segment_info.DedicatedVideoMemorySize = k_dxgk_dedicated_video_memory_size;
+                    segment_info.DedicatedVideoMemorySize = dxgk_state::dedicated_video_memory_size;
                     segment_info.DedicatedSystemMemorySize = 0;
-                    segment_info.SharedSystemMemorySize = k_dxgk_shared_system_memory_size;
+                    segment_info.SharedSystemMemorySize = dxgk_state::shared_system_memory_size;
 
                     c.emu.write_memory(query.pPrivateDriverData, &segment_info, sizeof(segment_info));
                     return STATUS_SUCCESS;
@@ -6623,9 +8414,9 @@ namespace sogen
                         UINT64 SharedSystemMemorySize;
                     } segment_data{};
 
-                    segment_data.DedicatedVideoMemorySize = k_dxgk_dedicated_video_memory_size;
+                    segment_data.DedicatedVideoMemorySize = dxgk_state::dedicated_video_memory_size;
                     segment_data.DedicatedSystemMemorySize = 0;
-                    segment_data.SharedSystemMemorySize = k_dxgk_shared_system_memory_size;
+                    segment_data.SharedSystemMemorySize = dxgk_state::shared_system_memory_size;
 
                     c.emu.write_memory(query.pPrivateDriverData, &segment_data, sizeof(segment_data));
                     return STATUS_SUCCESS;
@@ -6635,7 +8426,8 @@ namespace sogen
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERGUID: {
-                GUID adapter_guid = k_dxgk_adapter_unique_id;
+                constexpr GUID adapter_guid = {
+                    .Data1 = 0x00000001, .Data2 = 0x0002, .Data3 = 0x0003, .Data4 = {0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
                 return write_query_adapter_info(c, query, adapter_guid);
             }
 
@@ -6663,6 +8455,16 @@ namespace sogen
                 return write_query_adapter_info(c, query, 3200);
             }
 
+            case KMTQAITYPE::KMTQAITYPE_DRIVERVERSION_RENDER: {
+                return write_query_adapter_info(c, query, 3200);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_DRIVER_DESCRIPTION_RENDER: {
+                std::array<char16_t, 4096> description{};
+                std::ranges::copy(emulated_display::description, description.begin());
+                return write_query_adapter_info(c, query, description);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_WDDM_1_2_CAPS: {
                 struct EMU_D3DKMT_WDDM_1_2_CAPS
                 {
@@ -6671,60 +8473,101 @@ namespace sogen
                     UINT32 Value2;
                 } caps{};
 
-                if (query.PrivateDriverDataSize < sizeof(caps))
+                if (is_discrete_adapter)
                 {
-                    return STATUS_BUFFER_TOO_SMALL;
+                    caps.Value0 = 0x190;
+                    caps.Value1 = 0xC8;
+                    caps.Value2 = 0x1DF;
                 }
-
-                caps.Value0 = 0x190;
-                caps.Value1 = 0x0C8;
-                caps.Value2 = 0x1DF;
+                else
+                {
+                    caps.Value0 = 0x1F4;
+                    caps.Value1 = 0x1F4;
+                    caps.Value2 = 0x34;
+                }
 
                 return write_query_adapter_info(c, query, caps);
             }
 
             case KMTQAITYPE::KMTQAITYPE_WDDM_1_3_CAPS: {
-                return write_query_adapter_info(c, query, 0x34u);
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x34u : 0x20u);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_UMD_DRIVER_VERSION: {
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x0020000000100440ull : 0x000A000065F4265Aull);
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERTYPE: {
-                return write_query_adapter_info(c, query, 3);
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x31Bu : 0x105u);
             }
 
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERCOUNT: {
                 return write_query_adapter_info(c, query, 1);
             }
 
+            case KMTQAITYPE::KMTQAITYPE_NODEMETADATA: {
+                return write_node_metadata(c, query);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: {
                 struct EMU_D3DKMT_PHYSICAL_ADAPTER_DEVICE_IDS
                 {
+                    UINT32 PhysicalAdapterIndex;
                     UINT32 VendorID;
                     UINT32 DeviceID;
+                    UINT32 SubVendorID;
                     UINT32 SubSystemID;
                     UINT32 RevisionID;
-                    UINT32 BusNumber;
-                    UINT32 DeviceNumber;
-                    UINT32 FunctionNumber;
+                    UINT32 BusType;
                 } ids{};
 
+                static_assert(sizeof(ids) == 28);
+                ids.PhysicalAdapterIndex = 0;
                 ids.VendorID = emulated_display::vendor_id;
                 ids.DeviceID = emulated_display::device_id;
+                ids.SubVendorID = 0;
                 ids.SubSystemID = 0;
                 ids.RevisionID = emulated_display::revision_id;
-                ids.BusNumber = 0;
-                ids.DeviceNumber = 0;
-                ids.FunctionNumber = 0;
+                ids.BusType = 3;
 
                 return write_query_adapter_info(c, query, ids);
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERTYPE_RENDER: {
-                return write_query_adapter_info(c, query, 1);
+                const uint32_t adapter_type = query.hAdapter == dxgk_state::warp_adapter_handle ? 0x105u : 1u;
+                return write_query_adapter_info(c, query, adapter_type);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_CROSSADAPTERRESOURCE_SUPPORT: {
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 1u : 2u);
             }
 
             case KMTQAITYPE::KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID: {
-                GUID unique_guid = k_dxgk_adapter_unique_id;
+                std::array<char16_t, 40> unique_guid{};
+
+                static_assert(sizeof(unique_guid) == 80);
+                const std::u16string_view guid =
+                    is_discrete_adapter ? u"{00000002-0002-0003-0004-000000000002}" : u"{00000001-0002-0003-0004-000000000001}";
+                std::ranges::copy(guid, unique_guid.begin());
                 return write_query_adapter_info(c, query, unique_guid);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_NODEPERFDATA:
+            case KMTQAITYPE::KMTQAITYPE_ADAPTERPERFDATA: {
+                if (is_discrete_adapter)
+                {
+                    const uint32_t data_size = query.Type == KMTQAITYPE::KMTQAITYPE_NODEPERFDATA ? 56 : 64;
+                    if (query.PrivateDriverDataSize < data_size)
+                    {
+                        return STATUS_BUFFER_TOO_SMALL;
+                    }
+
+                    std::array<uint8_t, 64> data{};
+                    c.emu.write_memory(query.pPrivateDriverData, data.data(), data_size);
+                    return STATUS_SUCCESS;
+                }
+
+                return STATUS_INVALID_PARAMETER;
             }
 
             default: {
@@ -6749,20 +8592,212 @@ namespace sogen
             }
 
             device_desc.access([&](EMU_D3DKMT_CREATEDEVICE& create_device) {
-                if (create_device.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(create_device.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDICreateDevice: Invalid Adapter Handle 0x%X", create_device.hAdapter);
                 }
 
-                create_device.hDevice = k_dxgk_device_handle;
+                create_device.hDevice = c.proc.dxgk.create_device();
                 create_device.pCommandBuffer = 0;
                 create_device.CommandBufferSize = 0;
+                create_device.pAllocationList = 0;
+                create_device.AllocationListSize = 0;
+                create_device.pPatchLocationList = 0;
+                create_device.PatchLocationListSize = 0;
 
                 dxgk_info(c, "NtGdiDdDDICreateDevice: Created Device Handle 0x%X on Adapter 0x%X", create_device.hDevice,
                           create_device.hAdapter);
             });
 
             return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, const emulator_object<EMU_D3DKMT_SETQUEUEDLIMIT> request)
+        {
+            constexpr UINT32 set_queued_present_limit = 1;
+            constexpr UINT32 set_queued_pending_flip_limit = 2;
+
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (!c.proc.dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (params->Type != set_queued_present_limit && params->Type != set_queued_pending_flip_limit)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetContextInProcessSchedulingPriority(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY> request)
+        {
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return c.proc.dxgk.has_context(params->hContext) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIMakeResident(const syscall_context& c, const emulator_object<EMU_D3DDDI_MAKERESIDENT> request)
+        {
+            auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (params->NumAllocations > 0x10000)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            std::vector<uint32_t> allocations(params->NumAllocations);
+            if (!allocations.empty() &&
+                !c.emu.try_read_memory(params->AllocationList, allocations.data(), allocations.size() * sizeof(uint32_t)))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto status = c.proc.dxgk.can_make_resident(params->hPagingQueue, allocations);
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            params->PagingFenceValue = 0;
+            params->NumBytesToTrim = 0;
+            return request.try_write(*params) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, const uint32_t object_count, const emulator_pointer object_handles,
+                                               const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                               const ACCESS_MASK /*desired_access*/, const emulator_object<handle> shared_handle)
+        {
+            constexpr uint32_t d3dkmt_max_objects_per_handle = 3;
+            std::array<uint32_t, d3dkmt_max_objects_per_handle> handles{};
+            if (object_count == 0 || object_count > handles.size())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if ((object_attributes && !object_attributes.try_read()) ||
+                !c.emu.try_read_memory(object_handles, handles.data(), object_count * sizeof(handles[0])))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto objects = std::span(handles).first(object_count);
+            if (!std::ranges::all_of(objects, [&](const uint32_t object) {
+                    return c.proc.dxgk.can_share(object) || object == dxgk_state::shared_primary_handle;
+                }))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            dxgk_shared_object shared_object{};
+            for (const auto object : objects)
+            {
+                const auto* resource = c.proc.dxgk.get_resource_private_data(object);
+                if (resource && c.proc.dxgk.has_resource(object))
+                {
+                    if (shared_object.resource)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                    shared_object.resource = *resource;
+                    std::erase_if(shared_object.resource->allocations,
+                                  [&](const auto& allocation) { return !c.proc.dxgk.get_allocation(allocation.handle); });
+                    if (shared_object.resource->allocations.empty())
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+                if (c.proc.dxgk.is_monitored_fence(object))
+                {
+                    if (shared_object.monitored_fence != 0)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                    shared_object.monitored_fence = object;
+                }
+            }
+            if (object_count != 1 && (shared_object.resource || shared_object.monitored_fence != 0))
+            {
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (shared_object.monitored_fence != 0)
+            {
+                c.proc.dxgk.retain_monitored_fence(shared_object.monitored_fence);
+            }
+            if (shared_object.resource)
+            {
+                for (const auto& allocation : shared_object.resource->allocations)
+                {
+                    c.proc.dxgk.retain_allocation(allocation.handle);
+                }
+            }
+            const auto shared = c.proc.dxgk_shared_objects.store(std::move(shared_object));
+            if (!shared_handle.try_write(shared))
+            {
+                if (const auto* object = c.proc.dxgk_shared_objects.get(shared); object && object->resource)
+                {
+                    for (const auto& allocation : object->resource->allocations)
+                    {
+                        c.proc.dxgk.release_allocation(c.win_emu.memory, allocation.handle);
+                    }
+                }
+                if (const auto* object = c.proc.dxgk_shared_objects.get(shared); object && object->monitored_fence != 0)
+                {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, object->monitored_fence);
+                }
+                c.proc.dxgk_shared_objects.erase(shared);
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDICreatePagingQueue(const syscall_context& c,
+                                                    const emulator_object<EMU_D3DKMT_CREATEPAGINGQUEUE> paging_queue_desc)
+        {
+            if (!paging_queue_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto request = paging_queue_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto queue = c.proc.dxgk.create_paging_queue(c.win_emu.memory, request.hDevice);
+            if (queue.handle == 0)
+            {
+                return STATUS_NO_MEMORY;
+            }
+
+            request.hPagingQueue = queue.handle;
+            request.hSyncObject = queue.fence;
+            request.FenceValueCPUVirtualAddress = queue.fence_address;
+            paging_queue_desc.write(request);
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIDestroyPagingQueue(const syscall_context& c, const emulator_object<UINT32> paging_queue_handle)
+        {
+            if (!paging_queue_handle)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return c.proc.dxgk.destroy_paging_queue(c.win_emu, paging_queue_handle.read()) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
 
         NTSTATUS handle_NtGdiDdDDIEscape(const syscall_context& c, const emulator_object<EMU_D3DKMT_ESCAPE> escape_desc)
@@ -6774,7 +8809,7 @@ namespace sogen
 
             auto escape = escape_desc.read();
 
-            if (escape.hAdapter != k_dxgk_adapter_handle)
+            if (escape.hAdapter != dxgk_state::warp_adapter_handle)
             {
                 dxgk_warn(c, "NtGdiDdDDIEscape: Unknown Adapter 0x%X", escape.hAdapter);
             }
@@ -6827,6 +8862,30 @@ namespace sogen
                     return STATUS_SUCCESS;
                 }
 
+                case 7: {
+                    struct WARP_CMD_GET_COMMAND_BUFFER_SIZE
+                    {
+                        UINT32 Command;
+                        UINT32 Reserved;
+                        uint64_t Context;
+                        uint64_t CommandBuffer;
+                        UINT32 CommandBufferSize;
+                        UINT32 Reserved2;
+                        uint64_t Reserved3;
+                        UINT32 CommandLength;
+                        UINT32 Reserved4;
+                    };
+
+                    if (escape.PrivateDriverDataSize >= sizeof(WARP_CMD_GET_COMMAND_BUFFER_SIZE))
+                    {
+                        const auto request = c.emu.read_memory<WARP_CMD_GET_COMMAND_BUFFER_SIZE>(escape.pPrivateDriverData);
+                        c.emu.write_memory(escape.pPrivateDriverData + offsetof(WARP_CMD_GET_COMMAND_BUFFER_SIZE, CommandLength),
+                                           request.CommandBufferSize);
+                        return STATUS_SUCCESS;
+                    }
+                    break;
+                }
+
                 case 0:
                     if (escape.PrivateDriverDataSize >= 56)
                     {
@@ -6854,57 +8913,94 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        void complete_warp_sync_command(const syscall_context& c, const uint64_t command_ptr, const UINT32 command_length)
+        NTSTATUS handle_NtGdiDdDDICreateSynchronizationObject(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2> sync_object_desc)
         {
-            constexpr uint32_t k_sync_magic = 0x434E5953;
-            constexpr uint32_t k_ack_magic = 0x4B415953;
-            constexpr uint32_t k_ack_length = 8;
-            if (command_ptr == 0 || command_length < 24)
+            if (!sync_object_desc)
             {
-                return;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            uint32_t magic{};
-            if (!c.emu.try_read_memory(command_ptr, &magic, sizeof(magic)) || magic != k_sync_magic)
+            auto request = sync_object_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
             {
-                return;
+                return STATUS_INVALID_HANDLE;
             }
 
-            // SYNC carries a UM completion event at +8 and an error event at +16. After the KM
-            // consumes the DMA buffer it overwrites the header with a sync-ack (magic + length 8).
-            // Leaving SYNC in place is treated as E_OUTOFMEMORY and the D3D11 device is removed.
-            // Signal only the completion event; the error event is DXGI_ERROR_DEVICE_REMOVED.
-            uint64_t completion{};
-            if (!c.emu.try_read_memory(command_ptr + 8, &completion, sizeof(completion)))
+            constexpr UINT32 monitored_fence_type = 5;
+            if (request.Info.Type == monitored_fence_type)
             {
-                return;
+                auto& fence = request.Info.Value.MonitoredFence;
+                constexpr uint32_t nt_security_share_flags = 0x3;
+                request.hSyncObject = c.proc.dxgk.create_monitored_fence(
+                    c.win_emu.memory, request.hDevice, fence.InitialFenceValue, fence.FenceValueCPUVirtualAddress,
+                    fence.FenceValueGPUVirtualAddress, (request.Info.Flags & nt_security_share_flags) == nt_security_share_flags);
+                if (request.hSyncObject == 0)
+                {
+                    return STATUS_NO_MEMORY;
+                }
+            }
+            else
+            {
+                request.hSyncObject = dxgk_state::legacy_sync_object_handle;
             }
 
-            uint32_t ack_magic = k_ack_magic;
-            uint32_t ack_length = k_ack_length;
-            if (!c.emu.try_write_memory(command_ptr, &ack_magic, sizeof(ack_magic)))
-            {
-                return;
-            }
+            request.Info.SharedHandle = 0;
+            sync_object_desc.write(request);
 
-            c.emu.try_write_memory(command_ptr + 4, &ack_length, sizeof(ack_length));
-            if (auto* entry = c.proc.events.get(completion))
-            {
-                c.win_emu.signal_event(*entry);
-            }
+            dxgk_info(c, "NtGdiDdDDICreateSynchronizationObject: Created synchronization object 0x%X on device 0x%X type %u",
+                      request.hSyncObject, request.hDevice, static_cast<UINT32>(request.Info.Type));
+
+            return STATUS_SUCCESS;
         }
 
-        void reserve_dxgk_submission_buffers(const syscall_context& c, const uint32_t command_buffer_size,
-                                             const uint32_t allocation_list_count, const uint32_t patch_location_list_count)
+        NTSTATUS handle_NtGdiDdDDIOpenSyncObjectFromNtHandle2(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2> sync_object_desc)
         {
-            auto& dxgk = c.proc.dxgk;
-            auto& memory = c.win_emu.memory;
+            if (!sync_object_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
 
-            using dxgk_state = process_context::dxgk_state;
+            auto request = sync_object_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
 
-            dxgk_state::reserve_buffer(memory, dxgk.command_buffer, command_buffer_size);
-            dxgk_state::reserve_buffer(memory, dxgk.allocation_list, allocation_list_count * k_dxgk_allocation_list_entry_size);
-            dxgk_state::reserve_buffer(memory, dxgk.patch_location_list, patch_location_list_count * k_dxgk_patch_location_list_entry_size);
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(request.hNtHandle));
+            if (!shared || shared->monitored_fence == 0)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            request.hSyncObject = c.proc.dxgk.open_shared_monitored_fence(shared->monitored_fence, request.hDevice,
+                                                                          request.Value.MonitoredFence.FenceValueCPUVirtualAddress,
+                                                                          request.Value.MonitoredFence.FenceValueGPUVirtualAddress);
+            if (request.hSyncObject == 0)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            if (!sync_object_desc.try_write(request))
+            {
+                c.proc.dxgk.destroy_monitored_fence(c.win_emu, request.hSyncObject);
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIDestroySynchronizationObject(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT> sync_object_desc)
+        {
+            if (!sync_object_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto h_sync_object = sync_object_desc.read().hSyncObject;
+            return h_sync_object == dxgk_state::legacy_sync_object_handle || c.proc.dxgk.destroy_monitored_fence(c.win_emu, h_sync_object)
+                       ? STATUS_SUCCESS
+                       : STATUS_INVALID_HANDLE;
         }
 
         NTSTATUS handle_NtGdiDdDDICreateContext(const syscall_context& c, const emulator_object<EMU_D3DKMT_CREATECONTEXT> context_desc)
@@ -6914,32 +9010,70 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            NTSTATUS status = STATUS_SUCCESS;
             context_desc.access([&](EMU_D3DKMT_CREATECONTEXT& create_context) {
-                if (create_context.hDevice != k_dxgk_device_handle)
+                if (!c.proc.dxgk.has_device(create_context.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDICreateContext: Invalid Device Handle 0x%X", create_context.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                create_context.hContext = k_dxgk_context_handle;
+                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, true);
+                if (create_context.hContext == 0)
+                {
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
 
-                reserve_dxgk_submission_buffers(c, k_dxgk_command_buffer_size, k_dxgk_allocation_list_count,
-                                                k_dxgk_patch_location_list_count);
+                const auto* buffers = c.proc.dxgk.get_submission_buffers(create_context.hContext);
+                if (!buffers)
+                {
+                    handle completion{};
+                    c.proc.dxgk.destroy_context(c.win_emu, create_context.hContext, completion);
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
 
-                const auto& dxgk = c.proc.dxgk;
-
-                create_context.pCommandBuffer = dxgk.command_buffer.address;
-                create_context.CommandBuffer = dxgk.command_buffer.address;
-                create_context.CommandBufferSize = dxgk.command_buffer.size;
-                create_context.pAllocationList = dxgk.allocation_list.address;
-                create_context.AllocationListSize = dxgk.allocation_list.size / k_dxgk_allocation_list_entry_size;
-                create_context.pPatchLocationList = dxgk.patch_location_list.address;
-                create_context.PatchLocationListSize = dxgk.patch_location_list.size / k_dxgk_patch_location_list_entry_size;
+                create_context.pCommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBufferSize = buffers->command_buffer.size;
+                create_context.pAllocationList = buffers->allocation_list.address;
+                create_context.AllocationListSize = buffers->allocation_list.size / dxgk_state::allocation_list_entry_size;
+                create_context.pPatchLocationList = buffers->patch_location_list.address;
+                create_context.PatchLocationListSize = buffers->patch_location_list.size / dxgk_state::patch_location_list_entry_size;
 
                 dxgk_info(c, "NtGdiDdDDICreateContext: Created Context 0x%X on Device 0x%X (CmdBuf: 0x%llX)", create_context.hContext,
-                          create_context.hDevice, dxgk.command_buffer.address);
+                          create_context.hDevice, buffers->command_buffer.address);
             });
 
-            return STATUS_SUCCESS;
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDICreateContextVirtual(const syscall_context& c,
+                                                       const emulator_object<EMU_D3DKMT_CREATECONTEXTVIRTUAL> context_desc)
+        {
+            if (!context_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            NTSTATUS status = STATUS_SUCCESS;
+            context_desc.access([&](EMU_D3DKMT_CREATECONTEXTVIRTUAL& create_context) {
+                if (!c.proc.dxgk.has_device(create_context.hDevice))
+                {
+                    dxgk_warn(c, "NtGdiDdDDICreateContextVirtual: Invalid Device Handle 0x%X", create_context.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
+                }
+
+                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, false);
+
+                dxgk_info(c, "NtGdiDdDDICreateContextVirtual: Created Context 0x%X on Device 0x%X", create_context.hContext,
+                          create_context.hDevice);
+            });
+
+            return status;
         }
 
         NTSTATUS handle_NtGdiDdDDIRender(const syscall_context& c, const emulator_object<EMU_D3DKMT_RENDER> render_desc)
@@ -6949,41 +9083,187 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            NTSTATUS status = STATUS_SUCCESS;
             render_desc.access([&](EMU_D3DKMT_RENDER& render) {
-                if (render.hContext != k_dxgk_context_handle && render.hContext != k_dxgk_device_handle)
+                auto& dxgk = c.proc.dxgk;
+                const auto* current_buffers = dxgk.get_submission_buffers(render.hContext);
+                if (!current_buffers)
                 {
                     dxgk_warn(c, "NtGdiDdDDIRender: Unknown context 0x%X", render.hContext);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                const auto& command_buffer = c.proc.dxgk.command_buffer;
+                const auto& command_buffer = current_buffers->command_buffer;
                 const auto command_offset = static_cast<uint64_t>(render.CommandOffset);
                 const auto command_length = static_cast<uint64_t>(render.CommandLength);
+
                 if (command_buffer.address != 0 && command_offset <= command_buffer.size &&
                     command_length <= static_cast<uint64_t>(command_buffer.size) - command_offset)
                 {
-                    complete_warp_sync_command(c, command_buffer.address + command_offset, render.CommandLength);
+                    std::optional<dxgk_state::submission_events> events;
+                    status = read_legacy_warp_sync(c, command_buffer.address + command_offset, render.CommandLength, events);
+                    if (status != STATUS_SUCCESS)
+                    {
+                        return;
+                    }
+
+                    if (events)
+                    {
+                        status = dxgk.submit(c.proc, std::span{&render.hContext, 1}, events);
+                        if (status != STATUS_SUCCESS)
+                        {
+                            return;
+                        }
+                    }
                 }
 
-                // Clamp the guest-controlled sizes: at least the defaults, but never above the caps above.
-                reserve_dxgk_submission_buffers(
-                    c, std::clamp(render.NewCommandBufferSize, k_dxgk_command_buffer_size, k_dxgk_max_command_buffer_size),
-                    std::clamp(render.NewAllocationListSize, k_dxgk_allocation_list_count, k_dxgk_max_list_count),
-                    std::clamp(render.NewPatchLocationListSize, k_dxgk_patch_location_list_count, k_dxgk_max_list_count));
-
-                const auto& dxgk = c.proc.dxgk;
-
-                render.pNewCommandBuffer = dxgk.command_buffer.address;
-                render.NewCommandBuffer = dxgk.command_buffer.address;
-                render.NewCommandBufferSize = dxgk.command_buffer.size;
-                render.pNewAllocationList = dxgk.allocation_list.address;
-                render.NewAllocationListSize = dxgk.allocation_list.size / k_dxgk_allocation_list_entry_size;
-                render.pNewPatchLocationList = dxgk.patch_location_list.address;
-                render.NewPatchLocationListSize = dxgk.patch_location_list.size / k_dxgk_patch_location_list_entry_size;
-                render.QueuedBufferCount = 0;
+                const auto& buffers = dxgk.reserve_submission_buffers(c.win_emu.memory, render.hContext, render.NewCommandBufferSize,
+                                                                      render.NewAllocationListSize, render.NewPatchLocationListSize);
+                render.pNewCommandBuffer = buffers.command_buffer.address;
+                render.NewCommandBuffer = buffers.command_buffer.address;
+                render.NewCommandBufferSize = buffers.command_buffer.size;
+                render.pNewAllocationList = buffers.allocation_list.address;
+                render.NewAllocationListSize = buffers.allocation_list.size / dxgk_state::allocation_list_entry_size;
+                render.pNewPatchLocationList = buffers.patch_location_list.address;
+                render.NewPatchLocationListSize = buffers.patch_location_list.size / dxgk_state::patch_location_list_entry_size;
+                render.QueuedBufferCount = dxgk.queued_submission_count(render.hContext);
 
                 dxgk_info(c, "NtGdiDdDDIRender: Context 0x%X CommandOffset=0x%X CommandLength=0x%X Allocations=%u Patches=%u",
                           render.hContext, render.CommandOffset, render.CommandLength, render.AllocationCount, render.PatchLocationCount);
             });
+
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISubmitCommand(const syscall_context& c,
+                                                const emulator_object<EMU_D3DKMT_SUBMITCOMMAND> submit_command_desc)
+        {
+            if (!submit_command_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto submit_command = submit_command_desc.read();
+            if (submit_command.BroadcastContextCount > 64 || submit_command.NumPrimaries > 16)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto contexts = std::span(submit_command.BroadcastContext, submit_command.BroadcastContextCount);
+
+            constexpr uint64_t private_sync_offset = 0x118;
+            constexpr auto private_sync_size = private_sync_offset + sizeof(warp_sync_packet);
+            const auto private_data = submit_command.pPrivateDriverData;
+
+            std::optional<dxgk_state::submission_events> events;
+            if (submit_command.PrivateDriverDataSize == private_sync_size && private_data != 0 &&
+                private_data <= std::numeric_limits<uint64_t>::max() - private_sync_size)
+            {
+                const auto packet = emulator_object<warp_sync_packet>{c.emu, private_data + private_sync_offset}.try_read();
+                if (packet && packet->magic == warp_sync_magic && packet->size == sizeof(warp_sync_packet))
+                {
+                    events = dxgk_state::submission_events{.start = packet->start_event, .completion = packet->completion_event};
+                }
+            }
+
+            return c.proc.dxgk.submit(c.proc, contexts, events);
+        }
+
+        NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, const emulator_object<EMU_D3DKMT_PRESENT> present_desc)
+        {
+            if (!present_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto present = present_desc.try_read();
+            if (!present)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto read_flip_present_info = [&](const emulator_object<EMU_D3DKMT_PRESENT> desc, const uint32_t flags) {
+                struct flip_present_info
+                {
+                    handle composition_surface{};
+                    std::optional<bool> vsync{};
+                    uint64_t binding_id{};
+                    uint64_t fence_value{};
+                };
+
+                if ((flags & d3dkmt_present_redirected_flip) == 0)
+                {
+                    return flip_present_info{};
+                }
+
+                constexpr uint32_t flip_model = 2;
+                constexpr size_t token_offset = offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken);
+                const auto token = desc.field<EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX>(token_offset).try_read();
+                if (!token || token->Model != flip_model)
+                {
+                    return flip_present_info{};
+                }
+
+                return flip_present_info{
+                    .composition_surface = make_handle(token->Flip.hLogicalSurface),
+                    .vsync = token->Flip.FlipInterval != 0,
+                    .binding_id = token->CompositionBindingId,
+                    .fence_value = token->Flip.FenceValue,
+                };
+            };
+
+            const auto flip = read_flip_present_info(present_desc, present->Flags);
+
+            dxgk_state::present_request request{.window_handle = present->hWindow,
+                                                .source_handle = present->hSource,
+                                                .destination_handle = present->hDestination,
+                                                .vsync = flip.vsync,
+                                                .flags = present->Flags,
+                                                .source_left = present->SrcRect.left,
+                                                .source_top = present->SrcRect.top,
+                                                .source_right = present->SrcRect.right,
+                                                .source_bottom = present->SrcRect.bottom,
+                                                .destination_left = present->DstRect.left,
+                                                .destination_top = present->DstRect.top,
+                                                .destination_right = present->DstRect.right,
+                                                .destination_bottom = present->DstRect.bottom,
+                                                .composition_binding_id = flip.binding_id,
+                                                .flip_fence_value = flip.fence_value};
+
+            if (present->SubRectCnt != 0)
+            {
+                if (!present->pSrcSubRects)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const auto bytes = static_cast<uint64_t>(present->SubRectCnt) * sizeof(RECT);
+                if (bytes > std::numeric_limits<uint32_t>::max())
+                {
+                    return STATUS_INTEGER_OVERFLOW;
+                }
+
+                if (!is_readable_range(c.win_emu, present->pSrcSubRects, bytes))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                request.source_rects.resize(present->SubRectCnt);
+
+                if (!c.emu.try_read_memory(present->pSrcSubRects, request.source_rects.data(), static_cast<size_t>(bytes)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+            }
+
+            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, std::move(request), flip.composition_surface);
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            dxgk_info(c, "NtGdiDdDDIPresent: Window=0x%llX Source=0x%X Flags=0x%08X", present->hWindow, present->hSource, present->Flags);
 
             return STATUS_SUCCESS;
         }
@@ -6996,55 +9276,131 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            allocation_desc.access([&](EMU_D3DKMT_CREATEALLOCATION& create_alloc) {
-                if (create_alloc.hDevice != k_dxgk_device_handle)
+            auto request = allocation_desc.read();
+            auto& dxgk = c.proc.dxgk;
+            auto& memory = c.win_emu.memory;
+
+            if (!dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            if (request.hResource != 0 && !dxgk.get_resource_private_data(request.hResource))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            constexpr uint32_t create_resource_flag = 0x1;
+            constexpr uint32_t nt_security_share_flags = 0x43;
+            const bool created_resource = (request.Flags & create_resource_flag) != 0 && request.hResource == 0;
+            if ((request.Flags & create_resource_flag) != 0)
+            {
+                if (request.NumAllocations == 0 || request.pAllocationInfo == 0)
                 {
-                    dxgk_warn(c, "NtGdiDdDDICreateAllocation: Unexpected Device Handle 0x%X", create_alloc.hDevice);
+                    return STATUS_INVALID_PARAMETER;
                 }
 
-                if (create_alloc.hResource == 0)
+                if (created_resource)
                 {
-                    create_alloc.hResource = c.proc.dxgk.create_resource();
-                }
-
-                if (create_alloc.NumAllocations > 0 && create_alloc.pAllocationInfo != 0)
-                {
-                    for (UINT32 allocation_index = 0; allocation_index < create_alloc.NumAllocations; ++allocation_index)
+                    const bool nt_security_sharing = (request.Flags & nt_security_share_flags) == nt_security_share_flags;
+                    std::vector<uint8_t> runtime;
+                    std::vector<uint8_t> driver;
+                    if (nt_security_sharing)
                     {
-                        constexpr size_t info_size = sizeof(EMU_D3DDDI_ALLOCATIONINFO);
-                        const emulator_pointer current_info_ptr = create_alloc.pAllocationInfo + (allocation_index * info_size);
-                        const emulator_object<EMU_D3DDDI_ALLOCATIONINFO> allocation_info{c.emu, current_info_ptr};
+                        auto runtime_data = read_dxgk_private_data(c, request.pPrivateRuntimeData, request.PrivateRuntimeDataSize);
+                        auto driver_data = read_dxgk_private_data(c, request.pPrivateDriverData, request.PrivateDriverDataSize);
+                        if (!runtime_data || !driver_data)
+                        {
+                            return STATUS_ACCESS_VIOLATION;
+                        }
+                        runtime = std::move(*runtime_data);
+                        driver = std::move(*driver_data);
+                    }
+                    request.hResource = dxgk.create_resource();
+                    dxgk.record_resource_private_data(request.hResource, std::move(runtime), std::move(driver), nt_security_sharing);
+                }
+            }
 
-                        allocation_info.access([&](EMU_D3DDDI_ALLOCATIONINFO& alloc_info) {
-                            const uint64_t backing_size = infer_warp_allocation_size_from_private_data(c, alloc_info.pPrivateDriverData,
-                                                                                                       alloc_info.PrivateDriverDataSize);
+            if (request.NumAllocations > 0 && request.pAllocationInfo != 0)
+            {
+                std::vector<uint32_t> allocations;
 
-                            alloc_info.hAllocation = c.proc.dxgk.create_allocation(c.win_emu.memory, create_alloc.hResource, backing_size);
+                const emulator_object<EMU_D3DDDI_ALLOCATIONINFO> infos{c.emu, request.pAllocationInfo};
+                for (uint32_t index = 0; index < request.NumAllocations; ++index)
+                {
+                    dxgk_state::surface_layout surface{};
 
-                            const auto* allocation = c.proc.dxgk.get_allocation(alloc_info.hAllocation);
-                            const auto actual_size = allocation ? allocation->backing_size : 0ull;
-                            const auto backing_memory = allocation ? allocation->backing_memory : 0ull;
+                    const auto info = infos.read(index);
+                    std::optional<std::vector<uint8_t>> driver;
+                    const bool capture_private_data =
+                        request.hResource != 0 && dxgk.get_resource_private_data(request.hResource)->nt_security_sharing;
+                    if (capture_private_data)
+                    {
+                        driver = read_dxgk_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize);
+                        if (!driver)
+                        {
+                            for (const auto alloc_handle : allocations)
+                            {
+                                dxgk.destroy_allocation(memory, alloc_handle);
+                            }
+                            if (created_resource)
+                            {
+                                dxgk.destroy_resource_allocations(memory, request.hResource);
+                            }
+                            return STATUS_ACCESS_VIOLATION;
+                        }
+                    }
+                    const auto size =
+                        infer_warp_allocation_size_from_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize, surface);
 
-                            dxgk_info(c, "NtGdiDdDDICreateAllocation: Alloc %u/%u -> Handle 0x%X Size=0x%llX Address=0x%llX",
-                                      allocation_index + 1, create_alloc.NumAllocations, alloc_info.hAllocation, actual_size,
-                                      backing_memory);
-                        });
+                    auto& handle = allocations.emplace_back();
+                    handle = dxgk.create_allocation(memory, request.hDevice, request.hResource, size, surface);
+
+                    if (handle == 0)
+                    {
+                        for (const auto alloc_handle : allocations)
+                        {
+                            dxgk.destroy_allocation(memory, alloc_handle);
+                        }
+                        if (created_resource)
+                        {
+                            dxgk.destroy_resource_allocations(memory, request.hResource);
+                        }
+                        return STATUS_NO_MEMORY;
+                    }
+                    if (capture_private_data)
+                    {
+                        dxgk.record_allocation_private_data(handle, std::move(*driver));
                     }
                 }
-            });
 
+                for (size_t index = 0; index < allocations.size(); ++index)
+                {
+                    c.emu.write_memory(request.pAllocationInfo + index * sizeof(EMU_D3DDDI_ALLOCATIONINFO) +
+                                           offsetof(EMU_D3DDDI_ALLOCATIONINFO, hAllocation),
+                                       allocations[index]);
+                }
+
+                constexpr uint32_t zeroed_flag = 0x4000;
+                request.Flags |= zeroed_flag;
+
+                allocation_desc.write(request);
+
+                return STATUS_SUCCESS;
+            }
+
+            allocation_desc.write(request);
             return STATUS_SUCCESS;
         }
 
         bool write_warp_open_resource_resource_private_data(const syscall_context& c, const uint64_t buffer, const uint32_t buffer_size,
                                                             const uint64_t allocation_private)
         {
-            if (buffer == 0 || buffer_size < k_dxgk_open_resource_resource_private_size)
+            if (buffer == 0 || buffer_size < dxgk_state::open_resource_resource_private_size)
             {
                 return false;
             }
 
-            std::vector<uint8_t> resource_private_data(k_dxgk_open_resource_resource_private_size, 0);
+            std::vector<uint8_t> resource_private_data(dxgk_state::open_resource_resource_private_size, 0);
             std::memcpy(resource_private_data.data() + 0x08, &allocation_private, sizeof(allocation_private));
 
             c.emu.write_memory(buffer, resource_private_data.data(), resource_private_data.size());
@@ -7056,15 +9412,15 @@ namespace sogen
 
         bool write_warp_open_resource_allocation_private_data(const syscall_context& c, const uint64_t buffer, const uint32_t buffer_size)
         {
-            if (buffer == 0 || buffer_size < k_dxgk_open_resource_total_private_size)
+            if (buffer == 0 || buffer_size < dxgk_state::open_resource_total_private_size)
             {
                 return false;
             }
 
-            std::vector<uint8_t> private_data(k_dxgk_open_resource_total_private_size, 0);
+            std::vector<uint8_t> private_data(dxgk_state::open_resource_total_private_size, 0);
 
             const uint64_t allocation_private = buffer;
-            const uint64_t descriptor = buffer + k_dxgk_open_resource_allocation_private_size;
+            const uint64_t descriptor = buffer + dxgk_state::open_resource_allocation_private_size;
 
             const auto write_private = [&](const size_t offset, const auto value) {
                 std::memcpy(private_data.data() + offset, &value, sizeof(value));
@@ -7072,7 +9428,7 @@ namespace sogen
 
             write_private(0x08, descriptor);
 
-            const size_t descriptor_offset = k_dxgk_open_resource_allocation_private_size;
+            const size_t descriptor_offset = dxgk_state::open_resource_allocation_private_size;
             write_private(descriptor_offset + 0x00, 2u);
             write_private(descriptor_offset + 0x04, c.proc.display_width);
             write_private(descriptor_offset + 0x08, c.proc.display_height);
@@ -7097,12 +9453,12 @@ namespace sogen
             }
 
             resource_info.access([&](EMU_D3DKMT_QUERYRESOURCEINFO& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDIQueryResourceInfo: Unexpected device 0x%X", params.hDevice);
                 }
 
-                if (params.hGlobalShare != k_dxgk_shared_primary_handle && params.hGlobalShare <= 0x8000)
+                if (params.hGlobalShare != dxgk_state::shared_primary_handle && params.hGlobalShare <= 0x8000)
                 {
                     dxgk_warn(c, "NtGdiDdDDIQueryResourceInfo: Unexpected global share 0x%X", params.hGlobalShare);
                 }
@@ -7114,11 +9470,163 @@ namespace sogen
                 }
 
                 params.PrivateRuntimeDataSize = 0;
-                params.TotalPrivateDriverDataSize = k_dxgk_open_resource_total_private_size;
-                params.ResourcePrivateDriverDataSize = k_dxgk_open_resource_resource_private_size;
+                params.TotalPrivateDriverDataSize = dxgk_state::open_resource_total_private_size;
+                params.ResourcePrivateDriverDataSize = dxgk_state::open_resource_resource_private_size;
                 params.NumAllocations = 1;
             });
 
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIQueryResourceInfoFromNtHandle(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE> resource_info)
+        {
+            auto params = resource_info.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (!c.proc.dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(params->hNtHandle));
+            if (!shared || !shared->resource)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto& resource = *shared->resource;
+            uint64_t total_driver_size = 0;
+            for (const auto& allocation : resource.allocations)
+            {
+                total_driver_size += allocation.private_data.size();
+            }
+            if (total_driver_size > std::numeric_limits<uint32_t>::max())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto capacity = params->PrivateRuntimeDataSize;
+            params->PrivateRuntimeDataSize = static_cast<uint32_t>(resource.runtime_private_data.size());
+            params->TotalPrivateDriverDataSize = static_cast<uint32_t>(total_driver_size);
+            params->ResourcePrivateDriverDataSize = static_cast<uint32_t>(resource.resource_private_data.size());
+            params->NumAllocations = static_cast<uint32_t>(resource.allocations.size());
+
+            if (!resource_info.try_write(*params))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (params->pPrivateRuntimeData == 0 || resource.runtime_private_data.empty())
+            {
+                return STATUS_SUCCESS;
+            }
+            if (capacity < resource.runtime_private_data.size())
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            return c.emu.try_write_memory(params->pPrivateRuntimeData, resource.runtime_private_data.data(),
+                                          resource.runtime_private_data.size())
+                       ? STATUS_SUCCESS
+                       : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIOpenResourceFromNtHandle(const syscall_context& c,
+                                                           const emulator_object<EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE> open_resource)
+        {
+            auto params = open_resource.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            auto& dxgk = c.proc.dxgk;
+            if (!dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(params->hNtHandle));
+            if (!shared || !shared->resource)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto& source = *shared->resource;
+            uint64_t total_driver_size = 0;
+            for (const auto& allocation : source.allocations)
+            {
+                total_driver_size += allocation.private_data.size();
+            }
+            if (total_driver_size > std::numeric_limits<uint32_t>::max() || params->NumAllocations != source.allocations.size() ||
+                params->pOpenAllocationInfo2 == 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (params->PrivateRuntimeDataSize < source.runtime_private_data.size() ||
+                params->ResourcePrivateDriverDataSize < source.resource_private_data.size() ||
+                params->TotalPrivateDriverDataBufferSize < total_driver_size ||
+                (!source.runtime_private_data.empty() && params->pPrivateRuntimeData == 0) ||
+                (!source.resource_private_data.empty() && params->pResourcePrivateDriverData == 0) ||
+                (total_driver_size != 0 && params->pTotalPrivateDriverDataBuffer == 0))
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+
+            const auto write_blob = [&](const uint64_t address, const std::vector<uint8_t>& data) {
+                return data.empty() || c.emu.try_write_memory(address, data.data(), data.size());
+            };
+            if (!write_blob(params->pPrivateRuntimeData, source.runtime_private_data) ||
+                !write_blob(params->pResourcePrivateDriverData, source.resource_private_data))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto resource = dxgk.create_resource();
+            dxgk.record_resource_private_data(resource, source.runtime_private_data, source.resource_private_data,
+                                              source.nt_security_sharing);
+
+            uint64_t private_offset = 0;
+            for (size_t index = 0; index < source.allocations.size(); ++index)
+            {
+                const auto& original = source.allocations[index];
+                const auto allocation = dxgk.open_shared_allocation(original.handle, params->hDevice, resource);
+                if (allocation == 0)
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_INVALID_HANDLE;
+                }
+                dxgk.record_allocation_private_data(allocation, original.private_data);
+
+                const auto private_address = params->pTotalPrivateDriverDataBuffer + private_offset;
+                if (!write_blob(private_address, original.private_data))
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                const auto* opened = dxgk.get_allocation(allocation);
+                EMU_D3DDDI_OPENALLOCATIONINFO2 info{};
+                info.hAllocation = allocation;
+                info.pPrivateDriverData = original.private_data.empty() ? 0 : private_address;
+                info.PrivateDriverDataSize = static_cast<uint32_t>(original.private_data.size());
+                info.GpuVirtualAddress = opened->backing_memory;
+                const emulator_object<EMU_D3DDDI_OPENALLOCATIONINFO2> output{c.emu, params->pOpenAllocationInfo2 +
+                                                                                        index * sizeof(EMU_D3DDDI_OPENALLOCATIONINFO2)};
+                if (!output.try_write(info))
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                private_offset += original.private_data.size();
+            }
+
+            params->hResource = resource;
+            params->hKeyedMutex = 0;
+            params->hSyncObject = 0;
+            params->TotalPrivateDriverDataBufferSize = static_cast<uint32_t>(total_driver_size);
+            if (!open_resource.try_write(*params))
+            {
+                dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                return STATUS_ACCESS_VIOLATION;
+            }
             return STATUS_SUCCESS;
         }
 
@@ -7129,42 +9637,61 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            NTSTATUS status = STATUS_SUCCESS;
+            auto& dxgk = c.proc.dxgk;
+            auto& memory = c.win_emu.memory;
 
+            std::vector<uint32_t> allocations;
+
+            NTSTATUS status = STATUS_SUCCESS;
             open_resource.access([&](EMU_D3DKMT_OPENRESOURCE& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (!c.proc.dxgk.has_device(params.hDevice))
                 {
-                    dxgk_warn(c, "NtGdiDdDDIOpenResource: Unexpected device 0x%X", params.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                if (params.hGlobalShare != k_dxgk_shared_primary_handle && params.hGlobalShare <= 0x8000)
+                if (params.hGlobalShare != dxgk_state::shared_primary_handle && params.hGlobalShare <= 0x8000)
                 {
                     dxgk_warn(c, "NtGdiDdDDIOpenResource: Unexpected global share 0x%X", params.hGlobalShare);
                 }
 
                 if (params.pTotalPrivateDriverDataBuffer == 0 ||
-                    params.TotalPrivateDriverDataBufferSize < k_dxgk_open_resource_total_private_size)
+                    params.TotalPrivateDriverDataBufferSize < dxgk_state::open_resource_total_private_size)
                 {
                     status = STATUS_BUFFER_TOO_SMALL;
                     return;
                 }
 
                 if (params.pResourcePrivateDriverData == 0 ||
-                    params.ResourcePrivateDriverDataSize < k_dxgk_open_resource_resource_private_size)
+                    params.ResourcePrivateDriverDataSize < dxgk_state::open_resource_resource_private_size)
                 {
                     status = STATUS_BUFFER_TOO_SMALL;
                     return;
                 }
 
-                params.hResource = c.proc.dxgk.create_resource();
-
+                const auto resource = dxgk.create_resource();
                 const auto backing_size = static_cast<uint64_t>(c.proc.display_width) * static_cast<uint64_t>(c.proc.display_height) * 4ull;
+                if (params.pOpenAllocationInfo != 0)
+                {
+                    for (uint32_t index = 0; index < params.NumAllocations; ++index)
+                    {
+                        auto& handle = allocations.emplace_back();
+                        handle = dxgk.create_allocation(memory, params.hDevice, resource, backing_size, {});
+                        if (handle == 0)
+                        {
+                            status = STATUS_NO_MEMORY;
+                            return;
+                        }
+                    }
+                }
+
+                params.hResource = resource;
                 const auto allocation_private_data = params.pTotalPrivateDriverDataBuffer;
 
                 if (allocation_private_data != 0 &&
                     write_warp_open_resource_allocation_private_data(c, allocation_private_data, params.TotalPrivateDriverDataBufferSize))
                 {
-                    params.TotalPrivateDriverDataBufferSize = k_dxgk_open_resource_total_private_size;
+                    params.TotalPrivateDriverDataBufferSize = dxgk_state::open_resource_total_private_size;
                 }
 
                 if (params.pResourcePrivateDriverData != 0)
@@ -7183,14 +9710,14 @@ namespace sogen
                         const emulator_object<EMU_D3DDDI_OPENALLOCATIONINFO2> allocation_info{c.emu, info_ptr};
 
                         allocation_info.access([&](EMU_D3DDDI_OPENALLOCATIONINFO2& alloc_info) {
-                            alloc_info.hAllocation = c.proc.dxgk.create_allocation(c.win_emu.memory, params.hResource, backing_size);
+                            alloc_info.hAllocation = allocations[allocation_index];
                             alloc_info.pPrivateDriverData = allocation_private_data;
                             alloc_info.PrivateDriverDataSize =
-                                allocation_private_data != 0 ? k_dxgk_open_resource_allocation_private_size : 0;
+                                allocation_private_data != 0 ? dxgk_state::open_resource_allocation_private_size : 0;
 
-                            const auto* allocation = c.proc.dxgk.get_allocation(alloc_info.hAllocation);
-                            const auto actual_size = allocation ? allocation->backing_size : 0ull;
-                            const auto backing_memory = allocation ? allocation->backing_memory : 0ull;
+                            const auto& allocation = *dxgk.get_allocation(alloc_info.hAllocation);
+                            const auto actual_size = allocation.backing_size;
+                            const auto backing_memory = allocation.backing_memory;
 
                             alloc_info.GpuVirtualAddress = backing_memory;
                             std::ranges::fill(alloc_info.Reserved, 0ull);
@@ -7205,6 +9732,14 @@ namespace sogen
                           params.NumAllocations);
             });
 
+            if (status != STATUS_SUCCESS)
+            {
+                for (const auto handle : allocations)
+                {
+                    dxgk.destroy_allocation(memory, handle);
+                }
+            }
+
             return status;
         }
 
@@ -7218,7 +9753,7 @@ namespace sogen
             NTSTATUS status = STATUS_SUCCESS;
 
             lock_desc.access([&](EMU_D3DKMT_LOCK& lock_params) {
-                if (lock_params.hDevice != k_dxgk_device_handle && lock_params.hDevice != 0)
+                if (!c.proc.dxgk.has_device(lock_params.hDevice) && lock_params.hDevice != 0)
                 {
                     dxgk_warn(c, "NtGdiDdDDILock: Locking on unknown device 0x%X", lock_params.hDevice);
                 }
@@ -7252,7 +9787,7 @@ namespace sogen
             NTSTATUS status = STATUS_SUCCESS;
 
             display_mode_list.access([&](EMU_D3DKMT_GETDISPLAYMODELIST& params) {
-                if (params.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(params.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDIGetDisplayModeList: Unknown adapter 0x%X", params.hAdapter);
                 }
@@ -7272,16 +9807,16 @@ namespace sogen
                 }
 
                 const emulator_object<EMU_D3DKMT_DISPLAYMODE> mode{c.emu, params.pModeList};
-                mode.access([&](EMU_D3DKMT_DISPLAYMODE& current_mode) {
-                    current_mode.Width = c.proc.display_width;
-                    current_mode.Height = c.proc.display_height;
-                    current_mode.Format = 22;
-                    current_mode.IntegerRefreshRate = 60;
-                    current_mode.RefreshRate = {.Numerator = 60, .Denominator = 1};
-                    current_mode.ScanLineOrdering = 1;
-                    current_mode.DisplayOrientation = 1;
-                    current_mode.DisplayFixedOutput = 0;
-                    current_mode.Flags = 0;
+                mode.write({
+                    .Width = c.proc.display_width,
+                    .Height = c.proc.display_height,
+                    .Format = 22,
+                    .IntegerRefreshRate = c.proc.display_refresh_rate,
+                    .RefreshRate = {.Numerator = c.proc.display_refresh_rate, .Denominator = 1},
+                    .ScanLineOrdering = 1,
+                    .DisplayOrientation = 1,
+                    .DisplayFixedOutput = 0,
+                    .Flags = {},
                 });
             });
 
@@ -7297,34 +9832,66 @@ namespace sogen
             }
 
             shared_primary.access([&](EMU_D3DKMT_GETSHAREDPRIMARYHANDLE& params) {
-                if (params.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(params.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDIGetSharedPrimaryHandle: Unknown adapter 0x%X", params.hAdapter);
                 }
 
-                params.hSharedPrimary = k_dxgk_shared_primary_handle;
+                params.hSharedPrimary = dxgk_state::shared_primary_handle;
             });
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIConfigureSharedResource(const syscall_context& c,
+                                                          const emulator_object<EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE> request)
+        {
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            if (!c.proc.dxgk.has_device(params->device) || !c.proc.dxgk.has_resource(params->resource, params->device))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            dxgk_info(c, "NtGdiDdDDIConfigureSharedResource: Device=0x%X Resource=0x%X IsDwm=%u Process=0x%llX AllowAccess=%u",
+                      params->device, params->resource, params->is_dwm, params->process, params->allow_access);
 
             return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, const emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state)
         {
+            constexpr UINT32 execution_state_type = 1;
+            constexpr UINT32 active_execution_state = 1;
+
             if (!device_state)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            device_state.access([&](EMU_D3DKMT_GETDEVICESTATE& state) {
-                if (state.hDevice != k_dxgk_device_handle)
+            NTSTATUS status = STATUS_SUCCESS;
+            device_state.access([&](EMU_D3DKMT_GETDEVICESTATE& params) {
+                if (!c.proc.dxgk.has_device(params.hDevice))
                 {
-                    dxgk_warn(c, "NtGdiDdDDIGetDeviceState: Unknown device 0x%X", state.hDevice);
+                    status = STATUS_INVALID_PARAMETER;
+                    return;
                 }
 
-                state.State = 0;
+                if (params.StateType == execution_state_type)
+                {
+                    params.ExecutionState = active_execution_state;
+                }
+                else
+                {
+                    params.State = 0;
+                }
             });
 
-            return STATUS_SUCCESS;
+            return status;
         }
 
         NTSTATUS handle_NtGdiDdDDIMarkDeviceAsError(const syscall_context& c,
@@ -7336,7 +9903,7 @@ namespace sogen
             }
 
             mark_error.access([&](const EMU_D3DKMT_MARKDEVICEASERROR& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDIMarkDeviceAsError: Unexpected device 0x%X", params.hDevice);
                 }
@@ -7347,11 +9914,54 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        NTSTATUS handle_NtGdiDdDDIQueryVideoMemoryInfo(const syscall_context& c,
+                                                       const emulator_object<EMU_D3DKMT_QUERYVIDEOMEMORYINFO> video_memory_info)
+        {
+            constexpr UINT32 segment_group_local = 0;
+            constexpr UINT32 segment_group_non_local = 1;
+
+            if (!video_memory_info)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto input = video_memory_info.try_read();
+            if (!input)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (input->hProcess != 0 && !c.proc.is_current_process_handle(handle{.bits = input->hProcess}))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (!dxgk_state::has_adapter(input->hAdapter) || input->PhysicalAdapterIndex != 0 ||
+                (input->MemorySegmentGroup != segment_group_local && input->MemorySegmentGroup != segment_group_non_local))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const bool is_discrete = input->hAdapter == dxgk_state::discrete_adapter_handle;
+            const uint64_t budget = (input->MemorySegmentGroup == segment_group_local && is_discrete)
+                                        ? dxgk_state::dedicated_video_memory_size
+                                        : dxgk_state::shared_system_memory_size;
+
+            auto result = *input;
+            result.Budget = budget;
+            result.CurrentUsage = 0;
+            result.CurrentReservation = 0;
+            result.AvailableForReservation = budget / 2;
+            video_memory_info.write(result);
+
+            return STATUS_SUCCESS;
+        }
+
         NTSTATUS handle_NtGdiDdDDIGetCachedHybridQueryValue(const syscall_context&, const emulator_object<uint32_t> value)
         {
             if (value)
             {
-                value.write(3);
+                value.write(0);
             }
             return STATUS_SUCCESS;
         }
@@ -7390,14 +10000,51 @@ namespace sogen
             return destroy_dxgk_allocations(c, destroy_allocation);
         }
 
-        NTSTATUS handle_NtGdiDdDDIDestroyContext()
+        NTSTATUS handle_NtGdiDdDDIDestroyContext(const syscall_context& c, const emulator_object<uint32_t> context_desc)
         {
-            return STATUS_SUCCESS;
+            const auto context = context_desc ? context_desc.try_read() : std::nullopt;
+            if (!context)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            handle internal_event{};
+            if (!c.proc.dxgk.destroy_context(c.win_emu, *context, internal_event))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (!internal_event.bits)
+            {
+                return STATUS_SUCCESS;
+            }
+
+            const auto status = handle_NtWaitForSingleObject(c, internal_event, FALSE, {c.emu.memory()});
+            c.proc.events.erase(internal_event);
+            return status;
         }
 
-        NTSTATUS handle_NtGdiDdDDIDestroyDevice()
+        NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, const emulator_object<uint32_t> device_desc)
         {
-            return STATUS_SUCCESS;
+            const auto device = device_desc ? device_desc.try_read() : std::nullopt;
+            return device && c.proc.dxgk.destroy_device(c.win_emu, *device) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        }
+
+        BOOL handle_NtGdiBeginGdiRendering(const syscall_context& c, const uint32_t bitmap, BOOL /*discard*/, uint32_t /*device*/)
+        {
+            return is_memory_dc_bitmap(c, bitmap) ? TRUE : FALSE;
+        }
+
+        BOOL handle_NtGdiEndGdiRendering(const syscall_context& c, const uint32_t bitmap, BOOL /*discard*/, const emulator_pointer output,
+                                         uint32_t /*device*/)
+        {
+            constexpr uint32_t result = 0;
+            if (output && !write_guest_block(c, output, &result, sizeof(result)))
+            {
+                return FALSE;
+            }
+
+            return is_memory_dc_bitmap(c, bitmap) ? TRUE : FALSE;
         }
 
         NTSTATUS handle_NtGdiDdDDICreateDCFromMemory(const syscall_context& c,
@@ -7409,12 +10056,23 @@ namespace sogen
             }
 
             const auto params = create_dc.read();
-            if (params.Width == 0 || params.Height == 0 || params.Pitch == 0 || params.pMemory == 0)
+            constexpr uint32_t d3dddifmt_a8r8g8b8 = 21;
+            constexpr uint32_t d3dddifmt_x8r8g8b8 = 22;
+            const auto row_bytes = static_cast<uint64_t>(params.Width) * sizeof(uint32_t);
+            if (params.Width == 0 || params.Height == 0 || params.Pitch < row_bytes || params.pMemory == 0 ||
+                params.Height > static_cast<uint32_t>(std::numeric_limits<LONG>::max()) ||
+                (params.Format != d3dddifmt_a8r8g8b8 && params.Format != d3dddifmt_x8r8g8b8))
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
             if (params.hDeviceDc != 0 && !c.proc.gdi_dc_states.contains(static_cast<uint32_t>(params.hDeviceDc)))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto extent = static_cast<uint64_t>(params.Height - 1) * params.Pitch + row_bytes;
+            if (!is_writable_range(c.win_emu, params.pMemory, extent))
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -7426,64 +10084,21 @@ namespace sogen
                 return STATUS_NO_MEMORY;
             }
 
-            const auto initialize_surface = [&] {
-                constexpr uint32_t k_d3dddifmt_a8r8g8b8 = 21;
-                constexpr uint32_t k_d3dddifmt_x8r8g8b8 = 22;
-                constexpr uint32_t k_d3dddifmt_a8b8g8r8 = 32;
-                constexpr uint32_t k_d3dddifmt_x8b8g8r8 = 33;
-                constexpr size_t pixel_size = sizeof(uint32_t);
-
-                const auto width = static_cast<size_t>(params.Width);
-                const auto height = static_cast<size_t>(params.Height);
-                const auto pitch = static_cast<size_t>(params.Pitch);
-                const auto row_bytes = width * pixel_size;
-                if (pitch < row_bytes)
-                {
-                    return false;
-                }
-
-                std::vector<uint32_t> row(width);
-                for (size_t y = 0; y < height; ++y)
-                {
-                    c.emu.read_memory(params.pMemory + (y * pitch), row.data(), row_bytes);
-
-                    auto* dst = surface->pixels.data() + (y * width);
-                    switch (params.Format)
-                    {
-                    case k_d3dddifmt_a8r8g8b8:
-                        std::memcpy(dst, row.data(), row_bytes);
-                        break;
-
-                    case k_d3dddifmt_x8r8g8b8:
-                        for (size_t x = 0; x < width; ++x)
-                        {
-                            dst[x] = row[x] | 0xFF000000u;
-                        }
-                        break;
-
-                    case k_d3dddifmt_a8b8g8r8:
-                    case k_d3dddifmt_x8b8g8r8:
-                        for (size_t x = 0; x < width; ++x)
-                        {
-                            const auto src = row[x];
-                            const auto alpha = params.Format == k_d3dddifmt_x8b8g8r8 ? 0xFF000000u : (src & 0xFF000000u);
-                            dst[x] = alpha | ((src & 0x000000FFu) << 16) | (src & 0x0000FF00u) | ((src & 0x00FF0000u) >> 16);
-                        }
-                        break;
-
-                    default:
-                        return false;
-                    }
-                }
-
-                return true;
-            };
-
-            if (!initialize_surface())
-            {
-                handle_NtGdiDeleteObjectApp(c, bitmap_handle);
-                return STATUS_NOT_SUPPORTED;
-            }
+            surface->guest_bits = params.pMemory;
+            surface->guest_stride = params.Pitch;
+            surface->guest_top_down = true;
+            surface->is_dib_section = true;
+            surface->dib_header = {.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                   .biWidth = static_cast<LONG>(params.Width),
+                                   .biHeight = static_cast<LONG>(params.Height),
+                                   .biPlanes = 1,
+                                   .biBitCount = 32,
+                                   .biCompression = k_bi_rgb,
+                                   .biSizeImage = 0,
+                                   .biXPelsPerMeter = 0,
+                                   .biYPelsPerMeter = 0,
+                                   .biClrUsed = 0,
+                                   .biClrImportant = 0};
 
             uint64_t dc_attr = 0;
             const auto dc_handle = allocate_gdi_dc(c, dc_attr);
@@ -7560,8 +10175,9 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMLUID& params) { //
-                params.hAdapter = k_dxgk_adapter_handle;
+            open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMLUID& params) {
+                const bool is_discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                params.hAdapter = is_discrete_adapter ? dxgk_state::discrete_adapter_handle : dxgk_state::warp_adapter_handle;
             });
 
             return STATUS_SUCCESS;
@@ -7576,8 +10192,8 @@ namespace sogen
             }
 
             open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMHDC& open_params) {
-                open_params.hAdapter = k_dxgk_adapter_handle;
-                open_params.AdapterLuid = k_dxgk_adapter_luid;
+                open_params.hAdapter = dxgk_state::warp_adapter_handle;
+                open_params.AdapterLuid = dxgk_state::warp_adapter_luid;
                 open_params.VidPnSourceId = 0;
             });
 
@@ -7589,33 +10205,79 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu()
-        {
-            return STATUS_SUCCESS;
-        }
-
-        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
-            const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc)
+        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU> wait_desc)
         {
             if (!wait_desc)
             {
                 return STATUS_INVALID_PARAMETER;
             }
-
-            const auto wait = wait_desc.read();
-            if (wait.hAsyncEvent == 0)
+            const auto wait = wait_desc.try_read();
+            if (!wait || !valid_dxgk_array<uint32_t>(wait->ObjectHandleArray, wait->ObjectCount))
             {
-                return STATUS_SUCCESS;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            auto* entry = c.proc.events.get(wait.hAsyncEvent);
-            if (!entry)
+            const emulator_object<uint32_t> handles{c.emu, wait->ObjectHandleArray};
+            const auto first = handles.try_read();
+            if (!first)
             {
-                return STATUS_INVALID_HANDLE;
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*first == dxgk_state::legacy_sync_object_handle)
+            {
+                for (uint32_t i = 1; i < wait->ObjectCount; ++i)
+                {
+                    if (handles.try_read(i) != dxgk_state::legacy_sync_object_handle)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+                return c.proc.dxgk.has_context(wait->hContext) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
             }
 
-            c.win_emu.signal_event(*entry);
-            return STATUS_SUCCESS;
+            auto points =
+                read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->Value.MonitoredFenceValueArray, first);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            return c.proc.dxgk.wait_from_gpu(wait->hContext, std::move(*points));
+        }
+
+        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc)
+        {
+            constexpr uint32_t dxgk_wait_any = 1 << 0;
+
+            if (!wait_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto wait = wait_desc.try_read();
+            if (!wait || !c.proc.dxgk.has_device(wait->hDevice) || (wait->Flags & ~dxgk_wait_any) != 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto points = read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->FenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            handle internal_event{};
+            const auto status = c.proc.dxgk.wait_from_cpu(c.win_emu, wait->hDevice, std::move(*points), (wait->Flags & dxgk_wait_any) != 0,
+                                                          handle{.bits = wait->hAsyncEvent}, internal_event);
+            if (status != STATUS_SUCCESS || !internal_event.bits)
+            {
+                return status;
+            }
+
+            const auto wait_status = handle_NtWaitForSingleObject(c, internal_event, FALSE, {c.emu.memory()});
+            c.proc.events.erase(internal_event);
+            return wait_status;
         }
 
         NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu()
@@ -7623,9 +10285,84 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu()
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu2(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2> signal_desc)
         {
-            return STATUS_SUCCESS;
+            constexpr uint32_t dxgk_signal_at_submission = 1 << 0;
+            constexpr uint32_t dxgk_enqueue_cpu_event = 1 << 1;
+            constexpr uint32_t dxgk_allow_fence_rewind = 1 << 2;
+            constexpr uint32_t dxgk_max_signal_objects = 32;
+            constexpr uint32_t dxgk_max_broadcast_contexts = 64;
+
+            if (!signal_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            constexpr auto supported_flags = dxgk_signal_at_submission | dxgk_enqueue_cpu_event | dxgk_allow_fence_rewind;
+            const auto signal = signal_desc.try_read();
+            if (!signal || (signal->Flags & ~supported_flags) != 0 || signal->BroadcastContextCount > dxgk_max_broadcast_contexts ||
+                (signal->BroadcastContextCount != 0 && signal->BroadcastContextArray == 0))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            std::array<uint32_t, dxgk_max_broadcast_contexts> contexts{};
+            const auto broadcast = std::span(contexts).first(signal->BroadcastContextCount);
+            if (!broadcast.empty() && !c.emu.try_read_memory(signal->BroadcastContextArray, broadcast.data(), broadcast.size_bytes()))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const bool at_submission = (signal->Flags & dxgk_signal_at_submission) != 0;
+            const bool allow_rewind = (signal->Flags & dxgk_allow_fence_rewind) != 0;
+            if ((signal->Flags & dxgk_enqueue_cpu_event) != 0)
+            {
+                if (signal->ObjectCount != 0 || signal->Value.CpuEventHandle == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                return c.proc.dxgk.signal_from_gpu(c.win_emu, broadcast, {}, handle{.bits = signal->Value.CpuEventHandle}, at_submission,
+                                                   allow_rewind);
+            }
+
+            if (signal->ObjectCount > dxgk_max_signal_objects)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto points = read_dxgk_fence_points(c, signal->ObjectCount, signal->ObjectHandleArray, signal->Value.MonitoredFenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return c.proc.dxgk.signal_from_gpu(c.win_emu, broadcast, std::move(*points), {}, at_submission, allow_rewind);
+        }
+
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc)
+        {
+            if (!signal_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto signal = signal_desc.try_read();
+            if (!signal || !c.proc.dxgk.has_device(signal->hDevice))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto points = read_dxgk_fence_points(c, signal->ObjectCount, signal->ObjectHandleArray, signal->FenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            constexpr uint32_t dxgk_allow_fence_rewind = 1 << 2;
+            return c.proc.dxgk.signal_from_cpu(c.win_emu, *points, (signal->Flags & dxgk_allow_fence_rewind) != 0);
         }
 
         COLORREF handle_NtGdiSetPixel(const syscall_context& c, const hdc dc, const int x, const int y, const COLORREF color)
@@ -7643,8 +10380,9 @@ namespace sogen
                 return clr_invalid;
             }
 
-            const auto surface_x = x + origin_x;
-            const auto surface_y = y + origin_y;
+            const auto position = device_position(c, dc, x, y);
+            const auto surface_x = clamp_to_long(position.x + origin_x);
+            const auto surface_y = clamp_to_long(position.y + origin_y);
             if (!get_surface_pixel(*surface, surface_x, surface_y).has_value())
             {
                 return clr_invalid;
@@ -7656,8 +10394,10 @@ namespace sogen
             }
 
             const auto bgra = colorref_to_bgra(color);
-            set_surface_pixel(*surface, surface_x, surface_y, bgra);
-            accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + 1, static_cast<int64_t>(y) + 1);
+            set_surface_pixel(*surface, surface_x, surface_y, is_memory_dc_bitmap(*surface) ? bgra & 0x00FFFFFFu : bgra);
+            accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + 1, position.y + 1);
+            transfer_dib(c, *surface, RECT{.left = surface_x, .top = surface_y, .right = surface_x + 1, .bottom = surface_y + 1},
+                         dib_transfer::store);
             present_win_surface(c, present_handle, surface);
 
             return bgra_to_colorref(bgra);
@@ -7670,13 +10410,26 @@ namespace sogen
             int32_t origin_x = 0;
             int32_t origin_y = 0;
             uint32_t present_handle = 0;
-            const auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, origin_x, origin_y, present_handle, visible);
             if (!surface)
             {
                 return clr_invalid;
             }
 
-            const auto pixel = get_surface_pixel(*surface, x + origin_x, y + origin_y);
+            const auto position = device_position(c, dc, x, y);
+            const int64_t sx = position.x + origin_x;
+            const int64_t sy = position.y + origin_y;
+            if (!visible.contains(sx, sy))
+            {
+                return clr_invalid;
+            }
+            const auto area = clamped_to_surface(*surface, sx, sy, sx + 1, sy + 1);
+            if (area.left >= area.right || area.top >= area.bottom || !transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return clr_invalid;
+            }
+            const auto pixel = get_surface_pixel(*surface, area.left, area.top);
             if (!pixel.has_value())
             {
                 return clr_invalid;
@@ -7791,6 +10544,46 @@ namespace sogen
             }
 
             return previous && !store_dc_mapping(c, *dc_attr, *mapping) ? FALSE : TRUE;
+        }
+
+        BOOL handle_NtGdiGetTransform(const syscall_context& c, const hdc dc, const uint32_t transform, const emulator_pointer result)
+        {
+            constexpr uint32_t world_to_page = 0x0203;
+            constexpr uint32_t world_to_device = 0x0204;
+            constexpr uint32_t page_to_device = 0x0304;
+            constexpr uint32_t device_to_world = 0x0402;
+
+            const auto dc_attr = find_mapping_dc_attr(c, dc);
+            const auto mapping = dc_attr ? load_dc_mapping(c, *dc_attr) : std::nullopt;
+            if (!mapping || !result)
+            {
+                return FALSE;
+            }
+
+            std::array<float, 6> matrix{1, 0, 0, 1, 0, 0};
+            if (transform != world_to_page)
+            {
+                const bool inverse = transform == device_to_world;
+                if (!inverse && transform != page_to_device && transform != world_to_device)
+                {
+                    return FALSE;
+                }
+
+                const auto& from = inverse ? mapping->viewport_ext : mapping->window_ext;
+                const auto& to = inverse ? mapping->window_ext : mapping->viewport_ext;
+                if (from.x == 0 || from.y == 0)
+                {
+                    return FALSE;
+                }
+
+                const auto& source = inverse ? mapping->viewport_org : mapping->window_org;
+                const auto& destination = inverse ? mapping->window_org : mapping->viewport_org;
+                matrix[0] = static_cast<float>(to.x) / static_cast<float>(from.x);
+                matrix[3] = static_cast<float>(to.y) / static_cast<float>(from.y);
+                matrix[4] = static_cast<float>(destination.x) - static_cast<float>(source.x) * matrix[0];
+                matrix[5] = static_cast<float>(destination.y) - static_cast<float>(source.y) * matrix[3];
+            }
+            return c.emu.try_write_memory(result, matrix.data(), sizeof(matrix)) ? TRUE : FALSE;
         }
 
         BOOL handle_NtGdiTransformPoints(const syscall_context& c, const hdc dc, const emulator_pointer source,
@@ -7908,7 +10701,7 @@ namespace sogen
         }
 
         uint32_t handle_NtGdiGetGlyphIndicesW(const syscall_context& c, const hdc dc, const emulator_pointer text, const int32_t char_count,
-                                              const emulator_pointer glyph_indices, const uint32_t)
+                                              const emulator_pointer glyph_indices, const uint32_t flags)
         {
             constexpr uint32_t gdi_error = 0xFFFFFFFF;
             constexpr size_t max_glyph_count = 1 << 16;
@@ -7917,17 +10710,55 @@ namespace sogen
                 return gdi_error;
             }
 
-            std::array<char16_t, 256> characters{};
             const auto count = static_cast<size_t>(char_count);
-            for (size_t offset = 0; offset < count; offset += characters.size())
+            std::vector<char16_t> characters(count);
+            if (!c.win_emu.memory.try_read_memory(text, characters.data(), count * sizeof(char16_t)))
             {
-                const auto chunk_count = std::min(characters.size(), count - offset);
-                const auto byte_count = chunk_count * sizeof(char16_t);
-                if (!c.win_emu.memory.try_read_memory(text + offset * sizeof(char16_t), characters.data(), byte_count) ||
-                    !c.win_emu.memory.try_write_memory(glyph_indices + offset * sizeof(char16_t), characters.data(), byte_count))
+                return gdi_error;
+            }
+
+            // Without a resolvable font the historical behavior answers the UTF-16 units themselves.
+            std::vector<uint16_t> indices(count);
+            const auto logfont = logfont_for_dc(c, dc);
+            std::optional<gdi_font_reference> font{};
+            if (logfont)
+            {
+                try
                 {
-                    return gdi_error;
+                    font = make_font_source(c).select(*logfont);
                 }
+                catch (...)
+                {
+                    font = std::nullopt;
+                }
+            }
+
+            if (!font)
+            {
+                std::ranges::copy(characters, indices.begin());
+            }
+            else
+            {
+                const uint32_t missing_index = (flags & k_ggi_mark_nonexisting_glyphs) != 0 ? 0xFFFF : 0;
+                for (size_t offset = 0; offset < count; ++offset)
+                {
+                    uint32_t index = 0;
+                    try
+                    {
+                        index = c.proc.gdi_font_resources.glyph_index(*font, characters[offset]);
+                    }
+                    catch (...)
+                    {
+                        index = 0;
+                    }
+
+                    indices[offset] = static_cast<uint16_t>(index != 0 ? index : missing_index);
+                }
+            }
+
+            if (!write_guest_bytes_up_to_fault(c, glyph_indices, indices.data(), indices.size() * sizeof(uint16_t)))
+            {
+                return gdi_error;
             }
 
             return static_cast<uint32_t>(count);
@@ -7937,6 +10768,18 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    std::vector<RECT> gdi::union_regions(const std::span<const RECT> first, const std::span<const RECT> second)
+    {
+        return syscalls::combine_regions(first, second, RGN_OR);
+    }
+
+    void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)
+    {
+        auto& vcpu = emu.vcpu(0);
+        const syscall_context context{.win_emu = emu, .emu = vcpu.cpu, .vcpu = vcpu, .proc = emu.process};
+        syscalls::resize_window_surface(context, root, surface);
     }
 
 } // namespace sogen

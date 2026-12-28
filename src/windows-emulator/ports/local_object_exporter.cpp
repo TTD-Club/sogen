@@ -1,6 +1,7 @@
 #include "../std_include.hpp"
 #include "local_object_exporter.hpp"
 #include "nsi_service.hpp"
+#include "umpo.hpp"
 #include "../windows_emulator.hpp"
 #include <binary_writer.hpp>
 
@@ -12,7 +13,8 @@ namespace sogen
                                                              0x9a, 0xf1, 0x00, 0x20, 0xaf, 0x6e, 0x72, 0xf4};
         constexpr std::array<uint8_t, 16> endpoint_mapper_interface{0x08, 0x83, 0xaf, 0xe1, 0x1f, 0x5d, 0xc9, 0x11,
                                                                     0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa};
-        constexpr std::array<uint32_t, 3> endpoint_mapper_map_procedures{3, 7, 8};
+        constexpr uint32_t endpoint_mapper_map = 3;
+        constexpr std::array<uint32_t, 3> endpoint_mapper_map_procedures{endpoint_mapper_map, 7, 8};
         constexpr uint32_t endpoint_not_registered = 0x16c9a0d6;
         constexpr uint32_t maximum_reserved_ids = 0x20000;
         constexpr uint32_t maximum_object_ids = 0x100000;
@@ -261,16 +263,18 @@ namespace sogen
                     return STATUS_NOT_SUPPORTED;
                 }
 
-                // Every map procedure starts with the [unique] object UUID and the [unique] lookup tower (a conformant twr_t:
-                // its conformance, its length and its octets). Some add parameters before the entry handle; max_towers is
-                // always the last argument.
-                if (reader.pointer() != 0)
+                // Every map procedure starts with the object UUID and the lookup tower (a conformant twr_t: its conformance, its
+                // length and its octets). ept_map passes both as full pointers; the authenticated map procedures that rpcrt4
+                // uses to resolve endpoints pass both by reference, inline. Some add parameters before the entry handle;
+                // max_towers is always the last argument.
+                const bool by_reference = procedure != endpoint_mapper_map;
+                if (by_reference || reader.pointer() != 0)
                 {
                     (void)reader.read<std::array<uint32_t, 4>>();
                 }
 
                 std::span<const uint8_t> lookup_tower{};
-                if (reader.pointer() != 0)
+                if (by_reference || reader.pointer() != 0)
                 {
                     (void)reader.pointer();
                     const auto tower_length = reader.read<uint32_t>();
@@ -304,9 +308,10 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
-            // An ncalrpc tower floor of the NSI service: the interface (protocol 0x0d, its UUID and major version, then the
+            // An ncalrpc tower names the interface (protocol 0x0d, its UUID and major version, then the
             // minor version), the NDR or NDR64 transfer syntax the same way, LRPC (0x0c) and the endpoint name (0x10).
-            static bool is_supported_floor(const uint16_t floor, const std::span<const uint8_t> lhs, const std::span<const uint8_t> rhs)
+            static bool is_supported_floor(const uint16_t floor, const std::span<const uint8_t> lhs, const std::span<const uint8_t> rhs,
+                                           std::u16string_view& endpoint)
             {
                 constexpr uint8_t uuid_protocol = 0x0d;
                 constexpr uint8_t lrpc_protocol = 0x0c;
@@ -330,7 +335,15 @@ namespace sogen
                 switch (floor)
                 {
                 case 0:
-                    return names_uuid(nsi_service_interface, nsi_service_interface_major_version);
+                    if (names_uuid(nsi_service_interface, nsi_service_interface_major_version))
+                    {
+                        endpoint = nsi_service_endpoint;
+                    }
+                    else if (names_uuid(game_config_store_interface, 0))
+                    {
+                        endpoint = umpo_endpoint;
+                    }
+                    return !endpoint.empty();
                 case 1:
                     return names_uuid(ndr_syntax, 2) || names_uuid(ndr64_syntax, 1);
                 case 2:
@@ -367,6 +380,7 @@ namespace sogen
                 offset += sizeof(uint16_t);
 
                 std::vector<uint8_t> tower(lookup.begin(), lookup.begin() + sizeof(uint16_t));
+                std::u16string_view endpoint_name;
                 for (uint16_t floor = 0; floor < floor_count; ++floor)
                 {
                     const auto lhs = read_u16(offset);
@@ -382,7 +396,7 @@ namespace sogen
                         return std::nullopt;
                     }
 
-                    if (!is_supported_floor(floor, lhs_data, lookup.subspan(rhs_at + sizeof(uint16_t), *rhs)))
+                    if (!is_supported_floor(floor, lhs_data, lookup.subspan(rhs_at + sizeof(uint16_t), *rhs), endpoint_name))
                     {
                         return std::nullopt;
                     }
@@ -392,7 +406,7 @@ namespace sogen
                     if (floor + 1 == floor_count)
                     {
                         std::string endpoint{};
-                        for (const auto character : nsi_service_endpoint)
+                        for (const auto character : endpoint_name)
                         {
                             endpoint.push_back(static_cast<char>(character));
                         }
