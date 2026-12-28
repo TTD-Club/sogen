@@ -86,7 +86,8 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, this->rename(u"x:\\SOURCE.TXT", false));
         this->close_source();
 
-        EXPECT_EQ("source", this->read_host_file("source.txt"));
+        // The host file takes the new spelling, which matters on case-sensitive hosts.
+        EXPECT_EQ("source", this->read_host_file("SOURCE.TXT"));
     }
 
     TEST_F(FileRenameTest, NoReplaceOntoExistingFileIsRefused)
