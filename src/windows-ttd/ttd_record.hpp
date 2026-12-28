@@ -131,7 +131,7 @@ namespace sogen::ttd
         // The last bulk_reference_span closed blocks, oldest first.
         std::deque<bulk_block> recent_bulk_{};
         background_compressor bulk_compressor_{
-            [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level); }, bulk_workers,
+            [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level, 0); }, bulk_workers,
             max_pending_compressions};
         // Encodes and compresses chunks (see flush_chunk).
         background_compressor chunk_compressor_{{}, chunk_workers, max_pending_compressions};
@@ -244,8 +244,10 @@ namespace sogen::ttd
         // Exact event and memory-map progress captured in each checkpoint state.
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         external_states external_states_{};
+        external_write_events external_write_events_{};
         size_t external_state_size_{};
         void record_external_state();
+        void record_external_write();
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
@@ -332,6 +334,7 @@ namespace sogen::ttd
     {
       public:
         replay_verifier(windows_emulator& emu, trace& recorded, uint64_t from_step, bool strict = false);
+        ~replay_verifier();
         replay_verifier(const replay_verifier&) = delete;
         replay_verifier& operator=(const replay_verifier&) = delete;
         void finish();
@@ -405,7 +408,11 @@ namespace sogen::ttd
         std::span<const mapping_change> pending_mapping_changes_{};
         std::span<const memory_region> pending_memory_regions_{};
         std::span<const external_state_entry> pending_external_states_{};
+        size_t next_external_write_{};
+        bool apply_external_inputs_at_boundary();
         bool apply_external_states(uint64_t step, uint64_t through_event);
+        bool apply_external_write(uint64_t event_number);
+        bool is_external_write(uint64_t event_number) const;
         bool apply_memory_regions(uint64_t step, uint64_t through_event);
         bool apply_memory_region(const memory_region& region);
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);

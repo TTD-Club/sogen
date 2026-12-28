@@ -442,7 +442,7 @@ namespace sogen::ttd
         chunk_page_list_.clear();
         recent_page_of_kind_.fill(no_recent_page);
         chunk_compressor_.submit_job(index, [events, code_ids = std::move(code_ids), bulk = std::move(bulk)] {
-            return utils::compression::zstd::compress(encode_chunk(*events, code_ids, bulk), chunk_compression_level);
+            return utils::compression::zstd::compress(encode_chunk(*events, code_ids, bulk), chunk_compression_level, 0);
         });
         write_compressed(false);
     }
@@ -514,7 +514,7 @@ namespace sogen::ttd
         {
             checkpoints_.push_back({.step = step});
             checkpoint_compressor_.submit_job(
-                index, [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level); });
+                index, [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level, 0); });
             base_states_.assign(checkpoint_levels, state);
             write_compressed(false);
             return;
@@ -560,7 +560,7 @@ namespace sogen::ttd
         if (index % register_snapshots_per_base == 0)
         {
             register_base_ = registers;
-            register_compressor_.submit_job(index, [registers] { return utils::compression::zstd::compress(*registers, 3); });
+            register_compressor_.submit_job(index, [registers] { return utils::compression::zstd::compress(*registers, 3, 0); });
         }
         else
         {
@@ -614,7 +614,13 @@ namespace sogen::ttd
             throw std::runtime_error("Native replay input ended without a matching begin");
         }
         open_input_->continuation = continuation;
-        open_input_->state = std::move(state);
+        open_input_->state = utils::compression::zstd::compress_with_reference(state, replay_state_reference_);
+        if (open_input_->state.empty())
+        {
+            throw std::runtime_error("Cannot compress native replay input state");
+        }
+        replay_state_reference_ = std::move(state);
+        replay_inputs_.delta_states = true;
         replay_inputs_.inputs.push_back(std::move(*open_input_));
         open_input_.reset();
     }
@@ -820,7 +826,7 @@ namespace sogen::ttd
         const auto stacks = encode_thread_stacks(thread_stacks_);
         const auto regions = encode_memory_regions(memory_regions_);
         const auto process_images = encode_process_images(process_images_);
-        const auto replay_inputs = encode_native_replay_inputs(replay_inputs_);
+        const auto replay_inputs = encode_native_replay_delta_inputs(replay_inputs_);
         const auto network_events = encode_native_network_records(network_events_);
 
         const std::array sections{
@@ -847,7 +853,7 @@ namespace sogen::ttd
             section_entry{.type = section_type::process_images,
                           .offset = append_to_file(process_images),
                           .size = process_images.size()},
-            section_entry{.type = section_type::native_replay_inputs,
+            section_entry{.type = section_type::native_replay_delta_inputs,
                           .offset = append_to_file(replay_inputs),
                           .size = replay_inputs.size()},
             section_entry{.type = section_type::native_network_events,

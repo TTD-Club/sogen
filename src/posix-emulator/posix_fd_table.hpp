@@ -78,6 +78,8 @@ namespace sogen
         int protocol{};
         bool listening{};
         bool connected{};
+        // Created by guest socketpair and never routed outside the emulator.
+        bool internal{};
         int so_reuseaddr{};
         int so_keepalive{};
         int so_reuseport{};

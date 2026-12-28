@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <string>
 
 namespace sogen
@@ -242,7 +243,8 @@ namespace sogen
                 this->frame_complete_ = result == 0;
             }
 
-            std::vector<std::byte> compress(const std::span<const std::byte> data, const int compression_level)
+            std::vector<std::byte> compress(const std::span<const std::byte> data, const int compression_level,
+                                            const unsigned workers)
             {
                 const auto max_size = ZSTD_compressBound(data.size());
                 std::vector<std::byte> result(max_size);
@@ -252,6 +254,10 @@ namespace sogen
                 {
                     return {};
                 }
+
+                const auto worker_count = workers == automatic_workers ? std::thread::hardware_concurrency() : workers;
+                // Builds without multithreading reject workers and compress on the calling thread instead.
+                (void)ZSTD_CCtx_setParameter(context.get(), ZSTD_c_nbWorkers, static_cast<int>(worker_count));
 
                 const auto compressed_size = ZSTD_compress2(context.get(), result.data(), max_size, data.data(), data.size());
                 if (ZSTD_isError(compressed_size))

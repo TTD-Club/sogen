@@ -1768,23 +1768,23 @@ namespace sogen
     {
         std::optional<posix_file_ioctl> file_ioctl(const uint64_t request)
         {
-            constexpr uint64_t FIONREAD = 0x541B;
-            constexpr uint64_t FIONBIO = 0x5421;
-            constexpr uint64_t FIONCLEX = 0x5450;
-            constexpr uint64_t FIOCLEX = 0x5451;
-            constexpr uint64_t FIOASYNC = 0x5452;
+            constexpr uint64_t LINUX_FIONREAD = 0x541B;
+            constexpr uint64_t LINUX_FIONBIO = 0x5421;
+            constexpr uint64_t LINUX_FIONCLEX = 0x5450;
+            constexpr uint64_t LINUX_FIOCLEX = 0x5451;
+            constexpr uint64_t LINUX_FIOASYNC = 0x5452;
 
             switch (request)
             {
-            case FIOCLEX:
+            case LINUX_FIOCLEX:
                 return posix_file_ioctl::set_close_on_exec;
-            case FIONCLEX:
+            case LINUX_FIONCLEX:
                 return posix_file_ioctl::clear_close_on_exec;
-            case FIONREAD:
+            case LINUX_FIONREAD:
                 return posix_file_ioctl::read_queued_bytes;
-            case FIONBIO:
+            case LINUX_FIONBIO:
                 return posix_file_ioctl::set_nonblocking;
-            case FIOASYNC:
+            case LINUX_FIOASYNC:
                 return posix_file_ioctl::set_async;
             default:
                 return std::nullopt;
@@ -1825,7 +1825,7 @@ namespace sogen
         constexpr uint64_t TIOCGWINSZ = 0x5413;
         constexpr uint64_t TIOCSWINSZ = 0x5414;
         constexpr uint64_t TIOCGPGRP = 0x540F;
-        constexpr uint64_t FIONREAD = 0x541B;
+        constexpr uint64_t LINUX_FIONREAD = 0x541B;
 
         auto* fd_entry = c.proc.fds.get(fd);
         if (!fd_entry)
@@ -1883,7 +1883,7 @@ namespace sogen
             write_linux_syscall_result(c, 0);
             break;
 
-        case FIONREAD: {
+        case LINUX_FIONREAD: {
             const auto arg_addr = get_linux_syscall_argument(c.emu, 2);
             int32_t count = 0;
             c.emu.write_memory(arg_addr, &count, sizeof(count));

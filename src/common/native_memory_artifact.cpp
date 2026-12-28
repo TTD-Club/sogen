@@ -12,7 +12,7 @@
 #include <stdexcept>
 
 #ifdef OS_WINDOWS
-#include <windows.h>
+#include <utils/win.hpp>
 #else
 #include <fcntl.h>
 #include <sys/file.h>

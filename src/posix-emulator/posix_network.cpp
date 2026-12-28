@@ -75,6 +75,11 @@ namespace sogen
         return remote;
     }
 
+    bool posix_network::is_offline(const posix_socket_state& socket) const
+    {
+        return this->settings_.mode == network::native_network_mode::offline && !socket.internal;
+    }
+
     std::string posix_network::protocol(const posix_socket_state& socket) const
     {
         switch (socket.type)
@@ -136,11 +141,11 @@ namespace sogen
     }
 
     int posix_network::connect(posix_socket_state& socket, const network::address& remote,
-                               const network::address* reported_remote)
+                               const network::address* reported_remote, const bool allow_offline)
     {
         const auto& intent = reported_remote != nullptr ? *reported_remote : remote;
         this->intended_remotes_.insert_or_assign(&socket, intent);
-        if (this->settings_.mode == network::native_network_mode::offline)
+        if (this->settings_.mode == network::native_network_mode::offline && !allow_offline)
         {
             errno = ENETUNREACH;
             this->report(socket, "connect", &intent, 0, errno, true);
@@ -194,7 +199,7 @@ namespace sogen
 #endif
     }
 
-    int posix_network::listen(posix_socket_state& socket, const int backlog)
+    int posix_network::listen(posix_socket_state& socket, [[maybe_unused]] const int backlog)
     {
         if (this->settings_.mode != network::native_network_mode::live)
         {
@@ -318,10 +323,11 @@ namespace sogen
 
     int64_t posix_network::send(posix_socket_state& socket, const std::span<const std::byte> data, const int flags)
     {
-        if (this->settings_.mode == network::native_network_mode::offline || socket.host_socket < 0)
+        const auto offline = this->is_offline(socket);
+        if (offline || socket.host_socket < 0)
         {
-            errno = this->settings_.mode == network::native_network_mode::offline ? ENETUNREACH : ENOTCONN;
-            this->report(socket, "send", nullptr, 0, errno, this->settings_.mode == network::native_network_mode::offline, data);
+            errno = offline ? ENETUNREACH : ENOTCONN;
+            this->report(socket, "send", nullptr, 0, errno, offline, data);
             return -1;
         }
 #if defined(_WIN32)
@@ -344,10 +350,11 @@ namespace sogen
 
     int64_t posix_network::receive(posix_socket_state& socket, const std::span<std::byte> data, const int flags)
     {
-        if (this->settings_.mode == network::native_network_mode::offline || socket.host_socket < 0)
+        const auto offline = this->is_offline(socket);
+        if (offline || socket.host_socket < 0)
         {
-            errno = this->settings_.mode == network::native_network_mode::offline ? ENETUNREACH : ENOTCONN;
-            this->report(socket, "receive", nullptr, 0, errno, this->settings_.mode == network::native_network_mode::offline);
+            errno = offline ? ENETUNREACH : ENOTCONN;
+            this->report(socket, "receive", nullptr, 0, errno, offline);
             return -1;
         }
 #if defined(_WIN32)
@@ -405,10 +412,11 @@ namespace sogen
     int64_t posix_network::receive_from(posix_socket_state& socket, network::address& remote,
                                         const std::span<std::byte> data, const int flags)
     {
-        if (this->settings_.mode == network::native_network_mode::offline || socket.host_socket < 0)
+        const auto offline = this->is_offline(socket);
+        if (offline || socket.host_socket < 0)
         {
-            errno = this->settings_.mode == network::native_network_mode::offline ? ENETUNREACH : ENOTCONN;
-            this->report(socket, "recvfrom", nullptr, 0, errno, this->settings_.mode == network::native_network_mode::offline);
+            errno = offline ? ENETUNREACH : ENOTCONN;
+            this->report(socket, "recvfrom", nullptr, 0, errno, offline);
             return -1;
         }
 #if defined(_WIN32)

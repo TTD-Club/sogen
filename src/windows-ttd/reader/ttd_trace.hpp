@@ -240,6 +240,12 @@ namespace sogen::ttd
             return external_states_;
         }
 
+        // Host-write events explicitly attributed to a process manager or debugger.
+        const external_write_events& recorded_external_writes() const
+        {
+            return external_write_events_;
+        }
+
         const native_network_records& native_network_events() const
         {
             return native_network_events_;
@@ -549,6 +555,7 @@ namespace sogen::ttd
         std::shared_ptr<const network_inputs> network_inputs_{};
         native_replay_inputs native_replay_inputs_{};
         external_states external_states_{};
+        external_write_events external_write_events_{};
         native_network_records native_network_events_{};
 
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.

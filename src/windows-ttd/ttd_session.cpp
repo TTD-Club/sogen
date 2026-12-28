@@ -273,6 +273,12 @@ namespace sogen::ttd
             throw std::runtime_error("TTD trace was recorded with CPUID results " + std::string(*cpuid) + "; this build reports " +
                                      std::string(cpuid_scheme));
         }
+        if (const auto rate = recorded.manifest_value("virtual_clock_rate");
+            rate && *rate != std::to_string(win_emu.virtual_time_frequency()))
+        {
+            throw std::runtime_error("TTD trace was recorded with a virtual clock rate of " + std::string(*rate) +
+                                     "; this emulator uses " + std::to_string(win_emu.virtual_time_frequency()));
+        }
         use_recorded_fake_environment(win_emu, recorded);
         use_recorded_registry(win_emu, recorded);
         use_recorded_network(win_emu, recorded);
@@ -544,6 +550,7 @@ namespace sogen::ttd
         trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(global_end_ticks));
         const auto elapsed_ticks = local_end_ticks - start_ticks;
         const auto frequency = win_emu.virtual_time_frequency();
+        trace_recorder.set_manifest("virtual_clock_rate", std::to_string(frequency));
         trace_recorder.set_manifest("virtual_clock_elapsed_ns",
                                     std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 +
                                                                    (elapsed_ticks % frequency) * 1'000'000'000 / frequency

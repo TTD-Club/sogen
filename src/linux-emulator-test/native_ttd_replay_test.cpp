@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <native_ttd_replay.hpp>
+#include <ttd_chunk.hpp>
+#include <utils/compression.hpp>
 #include <backend_selection.hpp>
 #include <linux_emulator.hpp>
 #include <native_ttd_input_hooks.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -99,5 +102,56 @@ namespace sogen::ttd::test
         };
 
         EXPECT_NO_THROW(replay.finish());
+    }
+
+    TEST(NativeTtdReplayTest, DeltaStatesRemainCompressedUntilReplay)
+    {
+        std::vector<std::byte> first(1U << 20U, std::byte{0x2A});
+        auto second = first;
+        second[0x80000] = std::byte{0x7B};
+        const auto first_delta = utils::compression::zstd::compress_with_reference(first, {});
+        const auto second_delta = utils::compression::zstd::compress_with_reference(second, first);
+        ASSERT_FALSE(first_delta.empty());
+        ASSERT_FALSE(second_delta.empty());
+
+        native_replay_inputs recorded{
+            .inputs =
+                {
+                    {.step = 3, .kind = native_replay_input_kind::syscall, .call = 1, .argument = 2, .state = first_delta},
+                    {.step = 4, .kind = native_replay_input_kind::syscall, .call = 3, .argument = 4, .state = second_delta},
+                },
+            .delta_states = true,
+        };
+        const auto encoded = encode_native_replay_delta_inputs(recorded);
+        EXPECT_LT(encoded.size(), first.size() / 4);
+        const auto decoded = decode_native_replay_delta_inputs(encoded);
+        ASSERT_TRUE(decoded.delta_states);
+        ASSERT_EQ(2U, decoded.inputs.size());
+        EXPECT_LT(decoded.inputs[0].state.size() + decoded.inputs[1].state.size(), first.size() / 4);
+
+        uint64_t position{3};
+        size_t restored{};
+        native_replayer replay{
+            decoded,
+            {.position = [&position] { return position; },
+             .apply_effect = [](const native_replay_effect&) {},
+             .restore_state = [&](const std::span<const std::byte> state) {
+                 EXPECT_TRUE(std::ranges::equal(
+                     state, restored++ == 0 ? std::span<const std::byte>{first} : std::span<const std::byte>{second}));
+             }},
+        };
+        EXPECT_EQ(instruction_hook_continuation::run_instruction, replay.consume(native_replay_input_kind::syscall, 1, 2));
+        position = 4;
+        EXPECT_EQ(instruction_hook_continuation::run_instruction, replay.consume(native_replay_input_kind::syscall, 3, 4));
+        EXPECT_NO_THROW(replay.finish());
+        EXPECT_EQ(2U, restored);
+    }
+
+    TEST(NativeTtdReplayTest, ExternalWriteProvenanceKeepsExactEventNumbers)
+    {
+        const external_write_events expected{.events = {0, 7, 19, 20}};
+        const auto encoded = encode_external_write_events(expected);
+        const auto decoded = decode_external_write_events(encoded);
+        EXPECT_EQ(expected.events, decoded.events);
     }
 }

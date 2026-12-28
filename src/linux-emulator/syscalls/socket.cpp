@@ -497,6 +497,7 @@ namespace sogen
             return;
         }
         auto remote = *intended;
+        bool explicitly_mapped{};
         if (remote.is_ipv4() && (read_network_u32(remote.get_in_addr().sin_addr.s_addr) >> 24U) == 127)
         {
             const auto mapped_port = c.emu_ref.port_mapper.get_host_port(read_network_u16(remote.get_in_addr().sin_port));
@@ -507,6 +508,7 @@ namespace sogen
             }
             remote.get_in_addr().sin_port = htons(mapped_port);
             remote.get_in_addr().sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            explicitly_mapped = true;
         }
         else if (remote.is_ipv6() && IN6_IS_ADDR_LOOPBACK(&remote.get_in6_addr().sin6_addr))
         {
@@ -517,9 +519,10 @@ namespace sogen
                 return;
             }
             remote.get_in6_addr().sin6_port = htons(mapped_port);
+            explicitly_mapped = true;
         }
         errno = 0;
-        if (c.emu_ref.network.connect(*state, remote, &*intended) != 0)
+        if (c.emu_ref.network.connect(*state, remote, &*intended, explicitly_mapped) != 0)
         {
             state->so_error = errno;
             write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
@@ -921,7 +924,7 @@ namespace sogen
         }
         int val{};
         c.emu.read_memory(optval_addr, &val, sizeof(val));
-        int host_option{-1};
+        [[maybe_unused]] int host_option{-1};
         switch (optname)
         {
         case LINUX_SO_REUSEADDR:
@@ -1083,6 +1086,7 @@ namespace sogen
             fd.socket_state->type = type;
             fd.socket_state->protocol = protocol;
             fd.socket_state->connected = true;
+            fd.socket_state->internal = true;
             fd.socket_state->host_socket = host_descriptors[index];
             guest_descriptors[index] = c.proc.fds.allocate(std::move(fd), close_on_exec);
             linux_socket_apply_fd_flags(guest_descriptors[index], *c.proc.fds.get(guest_descriptors[index]));

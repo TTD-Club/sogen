@@ -146,6 +146,12 @@ namespace sogen::ttd
         // Complete non-memory emulator state after process-manager mutations that a standalone replay cannot repeat;
         // encoded as described at encode_external_states.
         external_states = 27,
+        // Exact event numbers of host writes made by a process manager or debugger. Replay may substitute only these
+        // writes when no live peer repeats them; encoded as described at encode_external_write_events.
+        external_write_events = 28,
+        // Native replay inputs whose opaque states are zstd deltas against the preceding state. The section itself is
+        // uncompressed so readers retain only the bounded deltas.
+        native_replay_delta_inputs = 29,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -236,6 +242,8 @@ namespace sogen::ttd
     struct native_replay_inputs
     {
         std::vector<native_replay_input> inputs{};
+        // When true, each input state is a zstd delta against the preceding input's decompressed state.
+        bool delta_states{};
     };
 
     // A process manager or debugger changed non-memory emulator state between guest instructions. Memory writes and
@@ -245,6 +253,11 @@ namespace sogen::ttd
         uint64_t step{};
         uint64_t event_number{};
         std::vector<std::byte> state{};
+    };
+
+    struct external_write_events
+    {
+        std::vector<uint64_t> events{};
     };
 
     struct external_states

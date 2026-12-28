@@ -609,6 +609,13 @@ namespace sogen
         app.add_option("--network-pcap", options.network_pcap, "Write synthetic guest socket frames as a raw-IP PCAP");
 
         CLI11_PARSE(app, argc, argv);
+        if (options.ttd_record.empty() && (!options.network_report.empty() || !options.network_pcap.empty() ||
+                                           !options.memory_dump_directory.empty() || options.process_memory_dump))
+        {
+            std::fprintf(stderr,
+                         "Error: --network-report, --network-pcap, --memory-dump-dir and --process-memory-dump require --ttd-record\n");
+            return 1;
+        }
         if ((options.virtual_clock_rate == 0) != (options.max_virtual_seconds == 0))
         {
             std::fprintf(stderr, "Error: --virtual-clock-rate and --ttd-max-virtual-seconds must be used together\n");

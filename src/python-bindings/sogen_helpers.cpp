@@ -427,6 +427,7 @@ namespace sogen::py
             kwargs, "volume_available_allocation_units", settings.fake_env.volume_available_allocation_units);
         settings.fake_env.minimum_process_count =
             get_kwarg<uint32_t>(kwargs, "minimum_process_count", settings.fake_env.minimum_process_count);
+        settings.relative_time_frequency = get_kwarg<uint64_t>(kwargs, "virtual_clock_rate", settings.relative_time_frequency);
         settings.network = get_network_mode(kwargs);
         return settings;
     }

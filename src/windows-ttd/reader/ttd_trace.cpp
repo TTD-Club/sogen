@@ -580,6 +580,14 @@ namespace sogen::ttd
                 }
                 native_replay_inputs_ = decode_native_replay_inputs(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::native_replay_delta_inputs)
+            {
+                if (!fits(section.offset, section.size, 1) || !native_replay_inputs_.inputs.empty())
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                native_replay_inputs_ = decode_native_replay_delta_inputs(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::external_states)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -587,6 +595,14 @@ namespace sogen::ttd
                     throw std::runtime_error("Invalid TTD trace offsets");
                 }
                 external_states_ = decode_external_states(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::external_write_events)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                external_write_events_ = decode_external_write_events(read_bytes(section.offset, section.size));
             }
             else if (section.type == section_type::native_network_events)
             {
@@ -667,6 +683,13 @@ namespace sogen::ttd
             }))
         {
             throw std::runtime_error("Invalid TTD external states");
+        }
+        if (!std::ranges::is_sorted(external_write_events_.events) ||
+            std::ranges::adjacent_find(external_write_events_.events) != external_write_events_.events.end() ||
+            std::ranges::any_of(external_write_events_.events,
+                                [&](const uint64_t event) { return event >= metadata_.event_count; }))
+        {
+            throw std::runtime_error("Invalid TTD external write events");
         }
         if (!page_checkpoint_indices.empty())
         {

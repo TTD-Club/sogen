@@ -641,7 +641,7 @@ namespace sogen
 
         const auto domain = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
         const auto type = static_cast<int>(get_macos_syscall_argument(c.emu, 1));
-        const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
+        [[maybe_unused]] const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
         if ((domain != af_unix && domain != af_inet && domain != af_inet6) ||
             (type != sock_stream && type != sock_dgram))
         {
@@ -881,7 +881,7 @@ namespace sogen
     {
         const auto domain = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
         const auto type = static_cast<int>(get_macos_syscall_argument(c.emu, 1));
-        const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
+        [[maybe_unused]] const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
         if (domain != 1 || (type != SOCK_STREAM && type != SOCK_DGRAM))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
@@ -907,6 +907,7 @@ namespace sogen
             descriptor.socket_state->type = type;
             descriptor.socket_state->protocol = protocol;
             descriptor.socket_state->connected = true;
+            descriptor.socket_state->internal = true;
             descriptor.socket_state->host_socket = host[index];
             guest[index] = c.emu_ref.fds.allocate(std::move(descriptor));
         }

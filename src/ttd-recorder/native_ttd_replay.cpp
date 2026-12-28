@@ -1,4 +1,5 @@
 #include "native_ttd_replay.hpp"
+#include <utils/compression.hpp>
 
 #include <sstream>
 #include <stdexcept>
@@ -61,7 +62,19 @@ namespace sogen::ttd
                 throw divergence(next_, "effect " + std::to_string(effect_index) + " failed: " + error.what());
             }
         }
-        settings_.restore_state(input.state);
+        if (recorded_.delta_states)
+        {
+            if (!utils::compression::zstd::decompress_with_reference(input.state, previous_state_, state_buffer_))
+            {
+                throw divergence(next_, "recorded state delta is invalid");
+            }
+            settings_.restore_state(state_buffer_);
+            previous_state_.swap(state_buffer_);
+        }
+        else
+        {
+            settings_.restore_state(input.state);
+        }
         ++next_;
         if (input.continuation > static_cast<uint8_t>(instruction_hook_continuation::finalized_instruction_pointer))
         {

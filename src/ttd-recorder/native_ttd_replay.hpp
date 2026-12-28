@@ -8,6 +8,7 @@
 #include <functional>
 #include <span>
 
+#include <vector>
 namespace sogen::ttd
 {
     struct native_replayer_settings
@@ -37,5 +38,7 @@ namespace sogen::ttd
         const native_replay_inputs& recorded_;
         native_replayer_settings settings_{};
         size_t next_{};
+        std::vector<std::byte> previous_state_{};
+        std::vector<std::byte> state_buffer_{};
     };
 }

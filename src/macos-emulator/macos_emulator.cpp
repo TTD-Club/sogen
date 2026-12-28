@@ -557,8 +557,8 @@ namespace sogen
         return process_image;
     }
 
-    void macos_emulator::load_image(const macos_process_image& process_image, const std::string& executable_path,
-                                    const std::vector<std::string>& argv, const std::vector<std::string>& envp)
+    void macos_emulator::load_image(const macos_process_image& process_image, const std::string& new_executable_path,
+                                    const std::vector<std::string>& new_argv, const std::vector<std::string>& new_envp)
     {
         for (const auto& module : this->loaded_modules)
         {
@@ -570,14 +570,14 @@ namespace sogen
 
         map_image(this->memory, executable);
         this->executable_uuid = executable.uuid;
-        this->process_name = std::filesystem::path{executable_path}.filename().string();
-        this->executable_path = executable_path;
-        this->argv = argv;
-        this->envp = envp;
+        this->process_name = std::filesystem::path{new_executable_path}.filename().string();
+        this->executable_path = new_executable_path;
+        this->argv = new_argv;
+        this->envp = new_envp;
         this->loaded_modules.push_back({.base = executable.header_address,
                                         .size = executable.end_address - executable.header_address,
                                         .name = this->process_name,
-                                        .path = executable_path});
+                                        .path = new_executable_path});
 
         std::optional<uint64_t> main_header{};
         if (process_image.dylinker)
@@ -603,7 +603,8 @@ namespace sogen
 
         map_macos_commpage(this->memory);
 
-        const auto stack_pointer = setup_stack(this->memory, main_header, argv, envp, make_apple_strings(executable_path));
+        const auto stack_pointer =
+            setup_stack(this->memory, main_header, new_argv, new_envp, make_apple_strings(new_executable_path));
 
         this->emu().reg(x86_register::rip, process_image.entry_point);
         this->emu().reg(x86_register::rsp, stack_pointer);
@@ -617,8 +618,8 @@ namespace sogen
 
     // The process keeps its identity, working directory, signal mask and the descriptors not marked close-on-exec;
     // everything else belongs to the image being replaced.
-    void macos_emulator::exec_image(const macos_process_image& process_image, const std::string& executable_path,
-                                    const std::vector<std::string>& argv, const std::vector<std::string>& envp)
+    void macos_emulator::exec_image(const macos_process_image& process_image, const std::string& new_executable_path,
+                                    const std::vector<std::string>& new_argv, const std::vector<std::string>& new_envp)
     {
         this->memory.release_all_memory();
         this->mach_ports = this->mach_ports.for_new_task();
@@ -627,7 +628,7 @@ namespace sogen
         this->reset_workqueue();
         reset_thread_state(this->emu());
 
-        this->load_image(process_image, executable_path, argv, envp);
+        this->load_image(process_image, new_executable_path, new_argv, new_envp);
         this->on_exec();
     }
 

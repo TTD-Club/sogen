@@ -706,6 +706,13 @@ namespace sogen
             std::fprintf(stderr, "Error: TTD recording needs at least one access kind\n");
             return 1;
         }
+        if (opts.ttd_record.empty() &&
+            (!opts.network_report.empty() || !opts.network_pcap.empty() || !opts.memory_dump_directory.empty() || opts.process_memory_dump))
+        {
+            std::fprintf(stderr,
+                         "Error: --network-report, --network-pcap, --memory-dump-dir and --process-memory-dump require --ttd-record\n");
+            return 1;
+        }
         if ((opts.virtual_clock_rate == 0) != (opts.max_virtual_seconds == 0))
         {
             std::fprintf(stderr, "Error: --virtual-clock-rate and --ttd-max-virtual-seconds must be used together\n");

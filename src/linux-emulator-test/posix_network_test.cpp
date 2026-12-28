@@ -114,6 +114,41 @@ namespace sogen
         EXPECT_EQ("connect", events.front().action);
     }
 
+    TEST(posix_network_test, offline_mode_allows_explicitly_mapped_loopback)
+    {
+        const host_fd listener{::socket(AF_INET, SOCK_STREAM, 0)};
+        ASSERT_GE(listener.get(), 0);
+        const auto endpoint = loopback_listener(listener.get());
+
+        posix_network backend{};
+        posix_socket_state socket{};
+        socket.domain = AF_INET;
+        socket.type = SOCK_STREAM;
+        ASSERT_EQ(0, backend.connect(socket, endpoint, &endpoint, true));
+        const host_fd peer{::accept(listener.get(), nullptr, nullptr)};
+        ASSERT_GE(peer.get(), 0);
+    }
+
+    TEST(posix_network_test, offline_mode_allows_internal_socketpairs)
+    {
+        std::array<int, 2> pair{-1, -1};
+        ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, pair.data()));
+        posix_socket_state socket{};
+        socket.domain = AF_UNIX;
+        socket.type = SOCK_STREAM;
+        socket.connected = true;
+        socket.internal = true;
+        socket.host_socket = pair[0];
+        const host_fd peer{pair[1]};
+
+        posix_network backend{};
+        const std::string message{"internal"};
+        ASSERT_EQ(static_cast<int64_t>(message.size()), backend.send(socket, std::as_bytes(std::span{message})));
+        std::array<char, 16> received{};
+        ASSERT_EQ(static_cast<ssize_t>(message.size()), ::recv(peer.get(), received.data(), received.size(), 0));
+        EXPECT_EQ(message, std::string(received.data(), message.size()));
+    }
+
     TEST(posix_network_test, egress_mode_exchanges_data_with_a_controlled_listener)
     {
         const host_fd listener{::socket(AF_INET, SOCK_STREAM, 0)};

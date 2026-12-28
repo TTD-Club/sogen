@@ -32,7 +32,7 @@ namespace sogen
         std::function<void(const network::native_network_event&)> on_event{};
 
         int connect(posix_socket_state& socket, const network::address& remote,
-                    const network::address* reported_remote = nullptr);
+                    const network::address* reported_remote = nullptr, bool allow_offline = false);
         int bind(posix_socket_state& socket, const network::address& local);
         int listen(posix_socket_state& socket, int backlog);
         int accept(posix_socket_state& socket, posix_socket_state& accepted, network::address& remote);
@@ -51,6 +51,7 @@ namespace sogen
 
         int ensure_socket(posix_socket_state& socket, int family);
         network::address route(const network::address& remote) const;
+        bool is_offline(const posix_socket_state& socket) const;
         std::string protocol(const posix_socket_state& socket) const;
         std::string local_address_text(const posix_socket_state& socket) const;
         void report(const posix_socket_state& socket, std::string action, const network::address* remote,

@@ -157,7 +157,7 @@ namespace sogen::ttd
         std::deque<bulk_block> recent_bulk_{};
 
         background_compressor bulk_compressor_{
-            [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level); }, bulk_workers,
+            [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level, 0); }, bulk_workers,
             max_pending_compressions};
         background_compressor chunk_compressor_{{}, chunk_workers, max_pending_compressions};
         background_compressor checkpoint_compressor_{{}, checkpoint_workers, max_pending_checkpoints};
@@ -179,9 +179,11 @@ namespace sogen::ttd
         std::vector<mapping_change> mapping_changes_{};
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
-        native_replay_inputs replay_inputs_{};
+        native_replay_inputs replay_inputs_{.delta_states = true};
         native_network_records network_events_{};
         std::optional<native_replay_input> open_input_{};
+        // The only full replay state retained; recorded inputs keep deltas against it.
+        std::vector<std::byte> replay_state_reference_{};
 
         struct cached_instruction
         {

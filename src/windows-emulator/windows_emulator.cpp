@@ -2474,6 +2474,14 @@ namespace sogen
             this->ui_backend_->pump_events();
             this->debugger_.run_pending_tasks(vcpu.cpu.index());
             lock.lock();
+            if (this->between_instructions_callback_)
+            {
+                this->between_instructions_callback_();
+            }
+            if (this->should_stop)
+            {
+                break;
+            }
 
             if (vcpu.switch_thread || !vcpu.thread().is_thread_ready(*this))
             {

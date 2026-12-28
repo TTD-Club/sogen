@@ -155,6 +155,10 @@ namespace sogen
                 {
                     return process_memory_result{.error = process_error::unavailable};
                 }
+                if (!data.empty())
+                {
+                    this->emulator_.note_external_memory_write();
+                }
                 return process_memory_result{.address = address, .size = data.size()};
             });
         }

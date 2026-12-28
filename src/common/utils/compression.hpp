@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <climits>
 #include <optional>
 #include <functional>
 #include <memory>
@@ -16,7 +17,9 @@ namespace sogen
     {
         namespace zstd
         {
-            std::vector<std::byte> compress(std::span<const std::byte> data, int compression_level = 8);
+            constexpr unsigned automatic_workers = UINT_MAX;
+            std::vector<std::byte> compress(std::span<const std::byte> data, int compression_level = 8,
+                                            unsigned workers = automatic_workers);
             std::vector<std::byte> decompress(std::span<const std::byte> data);
             // The size a frame decompresses to, or nothing when the frame header does not record it.
             std::optional<size_t> decompressed_size(std::span<const std::byte> data);

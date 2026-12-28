@@ -35,9 +35,9 @@ namespace sogen
         constexpr uint32_t EPOLLET = 1U << 31U;
         constexpr uint32_t EPOLLOUT = 0x004;
 
-        constexpr int16_t POLLIN = 0x0001;
-        constexpr int16_t POLLOUT = 0x0004;
-        constexpr int16_t POLLNVAL = 0x0020;
+        constexpr int16_t LINUX_POLLIN = 0x0001;
+        constexpr int16_t LINUX_POLLOUT = 0x0004;
+        constexpr int16_t LINUX_POLLNVAL = 0x0020;
         constexpr auto INFINITE_EPOLL_POLL_INTERVAL = std::chrono::milliseconds(10);
 
 
@@ -239,19 +239,18 @@ namespace sogen
                     auto* file = c.proc.fds.get(descriptor.fd);
                     if (!file)
                     {
-                        descriptor.revents = POLLNVAL;
+                        descriptor.revents = LINUX_POLLNVAL;
                     }
                     else
                     {
                         std::vector<int> epoll_stack{};
-                        if ((descriptor.events & POLLIN) &&
-                            fd_has_readable_data(c.proc, descriptor.fd, *file, epoll_stack))
+                        if ((descriptor.events & LINUX_POLLIN) && fd_has_readable_data(c.proc, descriptor.fd, *file, epoll_stack))
                         {
-                            descriptor.revents |= POLLIN;
+                            descriptor.revents |= LINUX_POLLIN;
                         }
-                        if ((descriptor.events & POLLOUT) && fd_accepts_write_ready(*file))
+                        if ((descriptor.events & LINUX_POLLOUT) && fd_accepts_write_ready(*file))
                         {
-                            descriptor.revents |= POLLOUT;
+                            descriptor.revents |= LINUX_POLLOUT;
                         }
                     }
                 }
@@ -445,7 +444,7 @@ namespace sogen
                 }
 
                 linux_epoll_event out_ev{};
-                out_ev.events = deliverable_events;
+                out_ev.events = static_cast<uint32_t>(deliverable_events);
                 out_ev.data = entry.data;
                 c.emu.write_memory(events_addr + static_cast<uint64_t>(ready_count) * sizeof(linux_epoll_event), &out_ev,
                                    sizeof(out_ev));
@@ -518,9 +517,11 @@ namespace sogen
             write_linux_syscall_result(c, -LINUX_EINVAL);
             return;
         }
-        const auto timeout = timeout_ms < 0
-                                 ? std::optional<std::chrono::nanoseconds>{}
-                                 : std::optional<std::chrono::nanoseconds>{std::chrono::milliseconds(timeout_ms)};
+        std::optional<std::chrono::nanoseconds> timeout{};
+        if (timeout_ms >= 0)
+        {
+            timeout.emplace(std::chrono::milliseconds(timeout_ms));
+        }
         write_linux_syscall_result(
             c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
     }

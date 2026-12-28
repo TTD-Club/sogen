@@ -711,12 +711,12 @@ namespace sogen
 
             const auto processor_count = c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.ActiveProcessorCount; });
 
-            const auto system_processes = c.win_emu.system_process_inventory();
+            const auto inventory = c.win_emu.system_process_inventory();
             std::vector<listed_process> processes{};
-            processes.reserve(system_processes.size() + 1);
+            processes.reserve(inventory.size() + 1);
 
             auto next_thread_id = uint64_t{system_thread_id_base};
-            for (const auto& process : system_processes)
+            for (const auto& process : inventory)
             {
                 const auto is_idle = process.id == 0;
                 const auto thread_count = is_idle ? processor_count : process.thread_count;

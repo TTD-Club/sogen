@@ -325,6 +325,8 @@ namespace sogen
 
         void initialize_process_manager();
         std::function<void()> external_state_change_callback_{};
+        std::function<void()> external_memory_write_callback_{};
+        std::function<void()> between_instructions_callback_{};
 
         // Host threads owned by the process, such as audio streams, signal the guest through these, so they have to
         // outlive it.
@@ -746,6 +748,25 @@ namespace sogen
             {
                 this->external_state_change_callback_();
             }
+        }
+
+        void set_external_memory_write_callback(std::function<void()> callback)
+        {
+            this->external_memory_write_callback_ = std::move(callback);
+        }
+
+        void note_external_memory_write()
+        {
+            if (this->external_memory_write_callback_)
+            {
+                this->external_memory_write_callback_();
+            }
+        }
+
+        // Runs under the kernel lock after queued process-manager/debugger tasks and before selecting the next thread.
+        void set_between_instructions_callback(std::function<void()> callback)
+        {
+            this->between_instructions_callback_ = std::move(callback);
         }
 
         void wake_idle_vcpu();

@@ -646,7 +646,7 @@ namespace sogen
         buffer.read(this->current_instruction_address_);
         buffer.read(this->last_stop_reason_);
         buffer.read(this->last_stop_detail_);
-        const auto should_stop = buffer.read<bool>();
+        const auto stopped = buffer.read<bool>();
         this->process.deserialize(buffer, false);
         this->mod_manager.deserialize(buffer);
         this->signals.deserialize(buffer);
@@ -657,7 +657,7 @@ namespace sogen
         {
             this->system_->last_process_id = last_process_id;
         }
-        this->should_stop = should_stop;
+        this->should_stop = stopped;
         this->after_syscall_ = {};
     }
 
