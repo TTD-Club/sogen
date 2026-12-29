@@ -1416,7 +1416,9 @@ namespace sogen
                                                     .ui = std::move(ui),
                                                     .processes = manager.get(),
                                                 });
+#ifndef OS_EMSCRIPTEN
             running_emulator = win_emu.get();
+#endif
             const auto network_reporter = options.network_report_path.empty()
                                               ? std::shared_ptr<network::native_network_reporter>{}
                                               : std::make_shared<network::native_network_reporter>(options.network_report_path);
