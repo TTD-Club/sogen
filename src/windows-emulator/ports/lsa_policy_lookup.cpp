@@ -1,5 +1,6 @@
 #include "../std_include.hpp"
 #include "lsa_policy_lookup.hpp"
+#include "ndr_cursor.hpp"
 
 #include "binary_writer.hpp"
 #include "../registry/registry_utils.hpp"
@@ -11,10 +12,9 @@ namespace sogen
     namespace
     {
         constexpr NTSTATUS k_status_none_mapped = static_cast<NTSTATUS>(0xC0000073);
+        constexpr NTSTATUS k_status_some_not_mapped = static_cast<NTSTATUS>(0x00000107);
         constexpr ULONG k_open_policy_reply_size_32 = 0x40;
         constexpr ULONG k_open_policy_reply_size_64 = 0x44;
-        constexpr ULONG k_lookup_sids_min_success_reply_size_32 = 0xCC;
-        constexpr ULONG k_lookup_sids_min_success_reply_size_64 = 0x10C;
         constexpr ULONG k_close_policy_reply_size_32 = 0x40;
         constexpr ULONG k_close_policy_reply_size_64 = 0x44;
         constexpr ULONG k_lookup_account_reply_size_32 = 0xDC;
@@ -24,6 +24,7 @@ namespace sogen
 
         constexpr uint32_t k_lsa_max_referenced_domains = 0x20;
         constexpr uint32_t k_sid_type_user = 1;
+        constexpr uint32_t k_sid_type_group = 2;
         constexpr uint32_t k_policy_lookup_account_procedure = 3;
         constexpr uint32_t k_sspi_get_user_name_procedure = 15;
         constexpr std::array<uint8_t, 16> k_policy_context_uuid = {
@@ -129,20 +130,6 @@ namespace sogen
             }
         }
 
-        bool request_contains_sid(windows_emulator& win_emu, const lpc_request_context& c, const std::span<const uint8_t> sid)
-        {
-            if (sid.empty() || c.send_buffer_length < sid.size())
-            {
-                return false;
-            }
-
-            std::vector<uint8_t> request(c.send_buffer_length, 0);
-            win_emu.emu().read_memory(c.send_buffer, request.data(), request.size());
-
-            const auto it = std::ranges::search(request, sid);
-            return it.begin() != request.end();
-        }
-
         bool is_domain_user_sid(const std::span<const uint8_t> sid)
         {
             if (sid.size() < 12)
@@ -181,7 +168,7 @@ namespace sogen
 
         constexpr uint32_t k_sid_type_alias = 4;
         constexpr uint32_t k_sid_type_well_known_group = 5;
-
+        constexpr uint32_t k_sid_type_unknown = 8;
         constexpr uint32_t k_sid_type_label = 10;
         constexpr uint32_t k_sid_type_logon_session = 11;
         constexpr uint8_t k_nt_authority = 5;
@@ -219,9 +206,9 @@ namespace sogen
         }
 
         // The token's groups (see NtQueryInformationToken's TokenGroups) and other common ones.
-        const std::array<well_known_sid, 17>& well_known_sids()
+        const std::array<well_known_sid, 16>& well_known_sids()
         {
-            static const std::array<well_known_sid, 17> sids = {
+            static const std::array<well_known_sid, 16> sids = {
                 authority_group(1, 0, u"Everyone"),
                 authority_group(2, 0, u"LOCAL"),
                 authority_group(2, 1, u"CONSOLE LOGON"),
@@ -234,14 +221,10 @@ namespace sogen
                 nt_authority_group(20, u"NETWORK SERVICE"),
                 nt_authority_group(113, u"Local account"),
                 {.sub_authorities = {64, 10},
+                 .domain_sub_authorities = {64},
                  .domain = u"NT AUTHORITY",
                  .name = u"NTLM Authentication",
                  .type = k_sid_type_well_known_group},
-                // The logon session's SID, S-1-5-5-0-<authentication id> (NtQueryInformationToken's token_authentication_id).
-                {.sub_authorities = {5, 0, 0x1000},
-                 .domain = u"NT AUTHORITY",
-                 .name = u"LogonSessionId_0_4096",
-                 .type = k_sid_type_logon_session},
                 {.sub_authorities = {8192},
                  .domain = u"Mandatory Label",
                  .name = u"Medium Mandatory Level",
@@ -273,52 +256,241 @@ namespace sogen
             writer.write_ndr_pointer(true);
         }
 
-        void write_lsa_translated_name(utils::aligned_binary_writer& writer, const std::u16string_view value, const uint32_t sid_type)
+        struct referenced_domain
         {
-            writer.write(sid_type);
-            writer.align_to(writer.pointer_size());
-            write_lsa_unicode_string_header(writer, value);
-            writer.write<int32_t>(0);
-            writer.write<int32_t>(0);
-            writer.align_to(writer.pointer_size());
-            writer.write_ndr_u16string(value, false);
+            std::u16string name{};
+            std::vector<uint8_t> sid{};
+        };
+
+        struct sid_translation
+        {
+            std::optional<referenced_domain> domain{};
+            std::u16string name{};
+            uint32_t type{k_sid_type_unknown};
+        };
+
+        std::u16string sid_to_string(const std::span<const uint8_t> sid)
+        {
+            uint64_t authority{};
+            for (const auto byte : sid.subspan(2, 6))
+            {
+                authority = (authority << 8) | byte;
+            }
+
+            auto text = authority > std::numeric_limits<uint32_t>::max()
+                            ? utils::string::va("S-1-0x%012llX", static_cast<unsigned long long>(authority))
+                            : "S-1-" + std::to_string(authority);
+            for (size_t offset = 8; offset < sid.size(); offset += sizeof(uint32_t))
+            {
+                uint32_t sub_authority{};
+                std::memcpy(&sub_authority, sid.data() + offset, sizeof(sub_authority));
+                text += "-" + std::to_string(sub_authority);
+            }
+            return u8_to_u16(text);
         }
 
-        void write_lookup_sids_success_reply(utils::aligned_binary_writer& writer, const std::u16string_view domain,
-                                             const std::span<const uint8_t> domain_sid, const std::u16string_view user,
-                                             const uint32_t sid_type = k_sid_type_user)
+        sid_translation translate_account_domain_sid(windows_emulator& win_emu, const std::span<const uint8_t> sid)
+        {
+            constexpr uint32_t domain_group_rid_users = 513;
+
+            sid_translation translation{
+                .domain = referenced_domain{.name = registry_utils::get_account_domain(win_emu.registry),
+                                            .sid = derive_account_domain_sid(win_emu.process.sid)},
+            };
+
+            uint32_t rid{};
+            std::memcpy(&rid, sid.last(sizeof(rid)).data(), sizeof(rid));
+            if (std::ranges::equal(sid, win_emu.process.sid))
+            {
+                translation.name = registry_utils::get_user_name(win_emu.registry);
+                translation.type = k_sid_type_user;
+            }
+            else if (rid == domain_group_rid_users)
+            {
+                translation.name = u"None";
+                translation.type = k_sid_type_group;
+            }
+
+            return translation;
+        }
+
+        std::optional<sid_translation> translate_logon_session_sid(const std::span<const uint8_t> sid)
+        {
+            constexpr uint32_t logon_ids_rid = 5;
+
+            std::array<uint32_t, 3> sub_authorities{};
+            if (sid.size() != 8 + sizeof(sub_authorities))
+            {
+                return std::nullopt;
+            }
+
+            std::memcpy(sub_authorities.data(), sid.data() + 8, sizeof(sub_authorities));
+            if (sub_authorities[0] != logon_ids_rid || !std::ranges::equal(make_sid(sub_authorities), sid))
+            {
+                return std::nullopt;
+            }
+
+            return sid_translation{
+                .domain = referenced_domain{.name = u"NT AUTHORITY", .sid = make_sid({})},
+                .name = u8_to_u16("LogonSessionId_" + std::to_string(sub_authorities[1]) + "_" + std::to_string(sub_authorities[2])),
+                .type = k_sid_type_logon_session,
+            };
+        }
+
+        sid_translation translate_sid(windows_emulator& win_emu, const std::span<const uint8_t> sid)
+        {
+            const auto& user_sid = win_emu.process.sid;
+            const auto shares_account_domain = is_domain_user_sid(user_sid) && is_domain_user_sid(sid) &&
+                                               std::ranges::equal(derive_account_domain_sid(sid), derive_account_domain_sid(user_sid));
+            if (shares_account_domain || std::ranges::equal(sid, user_sid))
+            {
+                return translate_account_domain_sid(win_emu, sid);
+            }
+
+            if (auto logon_session = translate_logon_session_sid(sid))
+            {
+                return std::move(*logon_session);
+            }
+
+            const auto& known_sids = well_known_sids();
+            const auto known = std::ranges::find_if(known_sids, [&](const well_known_sid& entry) {
+                return std::ranges::equal(make_sid(entry.sub_authorities, entry.authority), sid);
+            });
+            if (known == known_sids.end())
+            {
+                return {.name = sid_to_string(sid)};
+            }
+
+            return {
+                .domain = referenced_domain{.name = std::u16string{known->domain},
+                                            .sid = make_sid(known->domain_sub_authorities, known->authority)},
+                .name = std::u16string{known->name},
+                .type = known->type,
+            };
+        }
+
+        bool read_sid(ndr_cursor& cursor, std::vector<uint8_t>& sid)
+        {
+            constexpr size_t max_sub_authorities = 15;
+            constexpr size_t sid_header_size = 8;
+
+            size_t sub_authority_count{};
+            return cursor.read_count(sub_authority_count) && sub_authority_count <= max_sub_authorities &&
+                   cursor.align_to(sizeof(uint32_t)) &&
+                   cursor.read_bytes(sid_header_size + (sub_authority_count * sizeof(uint32_t)), sid) && sid[1] == sub_authority_count;
+        }
+
+        // The LSAPR_SID_ENUM_BUFFER that follows the policy handle (MS-LSAT 3.1.4.9).
+        bool read_lookup_sids_request(ndr_cursor& cursor, std::vector<std::vector<uint8_t>>& sids)
+        {
+            uint32_t entries{};
+            uint64_t referent{};
+            if (!cursor.skip(k_context_handle_size) || !cursor.align_to(cursor.pointer_size) || !cursor.read_u32(entries) ||
+                !cursor.read_pointer(referent))
+            {
+                return false;
+            }
+
+            if (referent == 0)
+            {
+                return entries == 0;
+            }
+
+            size_t count{};
+            if (!cursor.read_count(count) || count != entries || count > (cursor.bytes.size() - cursor.offset) / cursor.pointer_size)
+            {
+                return false;
+            }
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (!cursor.read_pointer(referent) || referent == 0)
+                {
+                    return false;
+                }
+            }
+
+            sids.resize(count);
+            return std::ranges::all_of(sids, [&](std::vector<uint8_t>& sid) { return read_sid(cursor, sid); });
+        }
+
+        void write_referenced_domains(utils::aligned_binary_writer& writer, const std::span<const referenced_domain> domains)
         {
             writer.write_ndr_pointer(true);
-
-            writer.write<uint32_t>(1);
-            writer.write_ndr_pointer(true);
+            writer.write(static_cast<uint32_t>(domains.size()));
+            writer.write_ndr_pointer(!domains.empty());
             writer.write(k_lsa_max_referenced_domains);
-
-            writer.write_pointer_sized(1);
-            write_lsa_unicode_string_header(writer, domain);
-            writer.write_ndr_pointer(true);
-            writer.write_ndr_u16string(domain, false);
-            writer.align_to(writer.pointer_size());
-
-            writer.write(static_cast<uint32_t>(domain_sid.empty() ? 0 : domain_sid[1]));
-            writer.align_to(writer.pointer_size());
-            writer.write(domain_sid.data(), domain_sid.size(), alignof(uint32_t));
-            writer.align_to(writer.pointer_size());
-
-            writer.write<uint32_t>(1);
-            writer.write_ndr_pointer(true);
-            writer.write_pointer_sized(1);
-            write_lsa_translated_name(writer, user, sid_type);
-
-            writer.write<uint32_t>(1);
-            writer.write(STATUS_SUCCESS);
-
-            const auto min_reply_size =
-                select_by_pointer_size(writer, k_lookup_sids_min_success_reply_size_32, k_lookup_sids_min_success_reply_size_64);
-
-            if (writer.offset() < min_reply_size)
+            if (domains.empty())
             {
-                writer.pad(static_cast<size_t>(min_reply_size - writer.offset()));
+                return;
+            }
+
+            writer.write_pointer_sized(domains.size());
+            for (const auto& domain : domains)
+            {
+                write_lsa_unicode_string_header(writer, domain.name);
+                writer.write_ndr_pointer(true);
+            }
+            for (const auto& domain : domains)
+            {
+                writer.write_ndr_u16string(domain.name, false);
+                writer.write_pointer_sized(domain.sid[1]);
+                writer.write(domain.sid.data(), domain.sid.size(), alignof(uint32_t));
+            }
+        }
+
+        void write_lookup_sids_reply(utils::aligned_binary_writer& writer, const std::span<const sid_translation> translations)
+        {
+            std::vector<referenced_domain> domains{};
+            std::vector<int32_t> domain_indices{};
+            for (const auto& translation : translations)
+            {
+                if (!translation.domain)
+                {
+                    domain_indices.push_back(-1);
+                    continue;
+                }
+
+                const auto known = std::ranges::find(domains, translation.domain->sid, &referenced_domain::sid);
+                domain_indices.push_back(static_cast<int32_t>(known - domains.begin()));
+                if (known == domains.end())
+                {
+                    domains.push_back(*translation.domain);
+                }
+            }
+
+            write_referenced_domains(writer, domains);
+
+            writer.align_to(writer.pointer_size());
+            writer.write(static_cast<uint32_t>(translations.size()));
+            writer.write_ndr_pointer(!translations.empty());
+            if (!translations.empty())
+            {
+                writer.write_pointer_sized(translations.size());
+            }
+            for (size_t i = 0; i < translations.size(); ++i)
+            {
+                writer.write(translations[i].type);
+                writer.align_to(writer.pointer_size());
+                write_lsa_unicode_string_header(writer, translations[i].name);
+                writer.write(domain_indices[i]);
+                writer.write<uint32_t>(0);
+            }
+            for (const auto& translation : translations)
+            {
+                writer.write_ndr_u16string(translation.name, false);
+            }
+
+            const auto mapped = static_cast<size_t>(
+                std::ranges::count_if(translations, [](const sid_translation& entry) { return entry.type != k_sid_type_unknown; }));
+            writer.write(static_cast<uint32_t>(mapped));
+            if (mapped == translations.size())
+            {
+                writer.write(STATUS_SUCCESS);
+            }
+            else
+            {
+                writer.write(mapped == 0 ? k_status_none_mapped : k_status_some_not_mapped);
             }
         }
 
@@ -638,55 +810,23 @@ namespace sogen
             static NTSTATUS handle_lookup_sids(windows_emulator& win_emu, const lpc_request_context& c,
                                                utils::aligned_binary_writer& writer)
             {
-                if (request_contains_sid(win_emu, c, win_emu.process.sid))
+                const auto request = read_rpc_request(win_emu.memory, c);
+                ndr_cursor cursor{.bytes = request, .pointer_size = writer.pointer_size()};
+
+                std::vector<std::vector<uint8_t>> sids{};
+                if (!read_lookup_sids_request(cursor, sids))
                 {
-                    const auto domain = registry_utils::get_account_domain(win_emu.registry);
-                    const auto domain_sid = derive_account_domain_sid(win_emu.process.sid);
-                    const auto user = registry_utils::get_user_name(win_emu.registry);
-
-                    write_lookup_sids_success_reply(writer, domain, domain_sid, user);
-
-                    return STATUS_SUCCESS;
+                    return STATUS_INVALID_PARAMETER;
                 }
 
-                // The account domain's "None" group (RID 513), every local user's primary group.
-                if (auto none_group = derive_account_domain_sid(win_emu.process.sid); !none_group.empty())
+                std::vector<sid_translation> translations{};
+                translations.reserve(sids.size());
+                for (const auto& sid : sids)
                 {
-                    constexpr uint32_t domain_group_rid_users = 513;
-                    constexpr uint32_t sid_type_group = 2;
-                    const auto domain_sid = none_group;
-                    none_group[1] = static_cast<uint8_t>(none_group[1] + 1);
-                    const auto* rid = reinterpret_cast<const uint8_t*>(&domain_group_rid_users);
-                    none_group.insert(none_group.end(), rid, rid + sizeof(domain_group_rid_users));
-                    if (request_contains_sid(win_emu, c, none_group))
-                    {
-                        write_lookup_sids_success_reply(writer, registry_utils::get_account_domain(win_emu.registry), domain_sid, u"None",
-                                                        sid_type_group);
-                        return STATUS_SUCCESS;
-                    }
+                    translations.push_back(translate_sid(win_emu, sid));
                 }
 
-                for (const auto& known : well_known_sids())
-                {
-                    const auto sid = make_sid(known.sub_authorities, known.authority);
-                    if (request_contains_sid(win_emu, c, sid))
-                    {
-                        const auto domain_sid = make_sid(known.domain_sub_authorities, known.authority);
-                        write_lookup_sids_success_reply(writer, known.domain, domain_sid, known.name, known.type);
-                        return STATUS_SUCCESS;
-                    }
-                }
-
-                return write_lookup_not_mapped_reply(writer);
-            }
-
-            static NTSTATUS write_lookup_not_mapped_reply(utils::aligned_binary_writer& writer)
-            {
-                writer.write_ndr_pointer(false);
-                writer.write<uint32_t>(0);
-                writer.write_ndr_pointer(false);
-                writer.write<uint32_t>(0);
-                writer.write(k_status_none_mapped);
+                write_lookup_sids_reply(writer, translations);
                 return STATUS_SUCCESS;
             }
 

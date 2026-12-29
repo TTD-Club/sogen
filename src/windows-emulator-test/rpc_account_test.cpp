@@ -1,5 +1,6 @@
 #include "std_include.hpp"
 
+#include <binary_writer.hpp>
 #include <port.hpp>
 #include <registry/registry_utils.hpp>
 
@@ -81,6 +82,21 @@ namespace sogen::test
                 }
                 std::memcpy(&value, bytes.data() + offset, sizeof(value));
                 return value;
+            }
+
+            std::vector<uint8_t> lookup_sids_request(const std::span<const uint8_t> sid, const uint32_t count = 1) const
+            {
+                std::vector<uint8_t> request{};
+                utils::aligned_binary_writer writer(request, this->emu->process.is_wow64_process ? 4 : 8);
+                writer.pad(20);
+                writer.align_to(writer.pointer_size());
+                writer.write(count);
+                writer.write_ndr_pointer(true);
+                writer.write_pointer_sized(count);
+                writer.write_ndr_pointer(true);
+                writer.write_pointer_sized(sid[1]);
+                writer.write(sid.data(), sid.size(), alignof(uint32_t));
+                return request;
             }
 
             std::unique_ptr<windows_emulator> emu{};
@@ -182,12 +198,24 @@ namespace sogen::test
         {
             this->emu->process.is_wow64_process = wow64;
             this->bind(u"\\RPC Control\\lsapolicylookup", lsa_lookup_interface);
-            const auto result = this->call(2, {});
+            constexpr std::array<uint8_t, 12> unknown_sid{1, 1, 0, 0, 0, 0, 0, 9, 42, 0, 0, 0};
+            const auto result = this->call(2, this->lookup_sids_request(unknown_sid));
             ASSERT_EQ(STATUS_SUCCESS, result.status);
             ASSERT_TRUE(result.payload.has_value());
-            const auto expected_size = wow64 ? 44u : 56u;
+            const auto expected_size = wow64 ? 108u : 160u;
             EXPECT_EQ(expected_size, result.payload->size());
             EXPECT_EQ(0xC0000073u, read<NTSTATUS>(*result.payload, expected_size - 4));
+        }
+    }
+
+    TEST_F(RpcAccountTest, SidLookupsRejectCountsBeyondTheRequest)
+    {
+        for (const bool wow64 : {false, true})
+        {
+            this->emu->process.is_wow64_process = wow64;
+            this->bind(u"\\RPC Control\\lsapolicylookup", lsa_lookup_interface);
+            constexpr std::array<uint8_t, 12> everyone{1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+            EXPECT_EQ(STATUS_INVALID_PARAMETER, this->call(2, this->lookup_sids_request(everyone, 0xFFFFFFFF)).status);
         }
     }
 

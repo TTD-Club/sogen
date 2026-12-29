@@ -404,6 +404,92 @@ namespace
         return true;
     }
 
+    bool test_lsa_lookup_sids()
+    {
+        struct account
+        {
+            const wchar_t* sid{};
+            SID_NAME_USE use{};
+        };
+
+        constexpr std::array accounts{
+            account{.sid = L"S-1-1-0", .use = SidTypeWellKnownGroup}, account{.sid = L"S-1-9-42", .use = SidTypeUnknown},
+            account{.sid = L"S-1-5-32-545", .use = SidTypeAlias},     account{.sid = L"S-1-5-4", .use = SidTypeWellKnownGroup},
+            account{.sid = L"S-1-2-0", .use = SidTypeWellKnownGroup}, account{.sid = L"S-1-5-32-544", .use = SidTypeAlias},
+        };
+
+        std::array<PSID, accounts.size()> sids{};
+        const auto free_sids = sogen::utils::finally([&] {
+            for (auto* sid : sids)
+            {
+                LocalFree(sid);
+            }
+        });
+        for (size_t i = 0; i < accounts.size(); ++i)
+        {
+            if (!ConvertStringSidToSidW(accounts[i].sid, &sids[i]))
+            {
+                puts("Converting a SID failed");
+                return false;
+            }
+        }
+
+        LSA_OBJECT_ATTRIBUTES attributes{};
+        LSA_HANDLE policy{};
+        if (LsaOpenPolicy(nullptr, &attributes, POLICY_LOOKUP_NAMES, &policy) != 0)
+        {
+            puts("LsaOpenPolicy failed");
+            return false;
+        }
+        const auto close_policy = sogen::utils::finally([&] { LsaClose(policy); });
+
+        PLSA_REFERENCED_DOMAIN_LIST domains{};
+        PLSA_TRANSLATED_NAME names{};
+        const auto status = LsaLookupSids(policy, static_cast<ULONG>(sids.size()), sids.data(), &domains, &names);
+        const auto free_results = sogen::utils::finally([&] {
+            LsaFreeMemory(domains);
+            LsaFreeMemory(names);
+        });
+
+        constexpr NTSTATUS status_some_not_mapped = 0x00000107;
+        if (status != status_some_not_mapped || !domains || !names)
+        {
+            printf("Looking up several SIDs returned %lX\n", static_cast<unsigned long>(status));
+            return false;
+        }
+
+        for (size_t i = 0; i < accounts.size(); ++i)
+        {
+            const auto& name = names[i];
+            if (name.Use != accounts[i].use || name.Name.Length == 0)
+            {
+                printf("SID %zu was translated wrongly\n", i);
+                return false;
+            }
+
+            if (name.Use == SidTypeUnknown)
+            {
+                const std::wstring_view text(name.Name.Buffer, name.Name.Length / sizeof(wchar_t));
+                if (name.DomainIndex != -1 || text != accounts[i].sid)
+                {
+                    puts("An unknown SID was not returned as text");
+                    return false;
+                }
+                continue;
+            }
+
+            --*GetSidSubAuthorityCount(sids[i]);
+            if (name.DomainIndex < 0 || static_cast<ULONG>(name.DomainIndex) >= domains->Entries ||
+                !EqualSid(domains->Domains[name.DomainIndex].Sid, sids[i]))
+            {
+                printf("SID %zu refers to the wrong domain\n", i);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // whoami's claims check: Kerberos reports Dynamic Access Control disabled outside a domain.
     bool test_lsa_authentication_packages()
     {
@@ -4535,6 +4621,7 @@ int main(const int argc, const char* argv[])
     RUN_TEST(test_token_information, "Token Information")
     RUN_TEST(test_privileges, "Privileges")
     RUN_TEST(test_lsa_policy, "LSA Policy")
+    RUN_TEST(test_lsa_lookup_sids, "LSA Lookup SIDs")
     RUN_TEST(test_lsa_authentication_packages, "LSA Authentication Packages")
     RUN_TEST(test_memory_priority, "Memory Priority")
     RUN_TEST(test_system_random, "System Random")
