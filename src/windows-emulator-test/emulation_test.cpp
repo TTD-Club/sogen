@@ -71,6 +71,9 @@ namespace sogen::test
 
     TEST(EmulationTest, EmulationWorksWhileKeepingTheKernelLock)
     {
+#if defined(OS_EMSCRIPTEN) && !defined(__EMSCRIPTEN_PTHREADS__)
+        GTEST_SKIP() << "Requires host threads";
+#endif
         auto emu = create_sample_emulator(emulator_settings{.use_relative_time = true, .keep_kernel_lock_between_instructions = true});
 
         std::atomic<bool> done{false};

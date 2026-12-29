@@ -26,6 +26,9 @@ namespace sogen::test
 
     TEST(KernelLockTest, AKeptLockStaysHeldUntilReleased)
     {
+#if defined(OS_EMSCRIPTEN) && !defined(__EMSCRIPTEN_PTHREADS__)
+        GTEST_SKIP() << "Requires host threads";
+#endif
         kernel_lock lock{};
         lock.lock_kept();
         lock.keep();
@@ -42,6 +45,9 @@ namespace sogen::test
 
     TEST(KernelLockTest, LockingTakesOverAKeptHold)
     {
+#if defined(OS_EMSCRIPTEN) && !defined(__EMSCRIPTEN_PTHREADS__)
+        GTEST_SKIP() << "Requires host threads";
+#endif
         kernel_lock lock{};
         lock.lock_kept();
         lock.keep();
@@ -57,6 +63,9 @@ namespace sogen::test
 
     TEST(KernelLockTest, AWaitingThreadGetsTheLockAtTheNextTake)
     {
+#if defined(OS_EMSCRIPTEN) && !defined(__EMSCRIPTEN_PTHREADS__)
+        GTEST_SKIP() << "Requires host threads";
+#endif
         kernel_lock lock{};
         lock.lock_kept();
         lock.keep();
