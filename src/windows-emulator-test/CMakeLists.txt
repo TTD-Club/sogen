@@ -89,6 +89,7 @@ sogen_enable_hypervisor_entitlement(windows-architecture-test)
 sogen_target_skip_clang_tidy(windows-architecture-test)
 
 add_executable(windows-emulator-test ${SRC_FILES})
+sogen_enable_long_paths(windows-emulator-test)
 
 sogen_assign_source_group(${SRC_FILES})
 
