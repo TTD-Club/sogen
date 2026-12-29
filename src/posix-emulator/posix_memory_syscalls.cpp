@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace sogen
@@ -20,7 +21,7 @@ namespace sogen
             return page_align_down(value) == value;
         }
 
-        std::optional<size_t> page_rounded_length(const uint64_t length)
+        std::optional<uint64_t> page_rounded_length(const uint64_t length)
         {
             const auto rounded = page_align_up(length);
             if (rounded < length)
@@ -28,7 +29,7 @@ namespace sogen
                 return std::nullopt;
             }
 
-            return static_cast<size_t>(rounded);
+            return rounded;
         }
 
         bool is_mappable(const posix_fd& file)
@@ -142,11 +143,12 @@ namespace sogen
             return oversized_length_error;
         }
 
-        const auto length = *rounded_length;
-        if (length > memory.get_max_mmap_end())
+        if (*rounded_length > memory.get_max_mmap_end() || !std::in_range<size_t>(*rounded_length))
         {
             return posix_errno::enomem;
         }
+
+        const auto length = static_cast<size_t>(*rounded_length);
 
         const auto mapped = map_region(memory, request, length);
         if (std::holds_alternative<posix_errno>(mapped))
@@ -168,12 +170,13 @@ namespace sogen
     posix_result posix_munmap(posix_memory_manager& memory, const uint64_t address, const uint64_t length)
     {
         const auto rounded_length = page_rounded_length(length);
-        if (length == 0 || !rounded_length || !is_page_aligned(address) || address > std::numeric_limits<uint64_t>::max() - *rounded_length)
+        if (length == 0 || !rounded_length || !std::in_range<size_t>(*rounded_length) || !is_page_aligned(address) ||
+            address > std::numeric_limits<uint64_t>::max() - *rounded_length)
         {
             return posix_errno::einval;
         }
 
-        memory.release_memory(address, *rounded_length);
+        memory.release_memory(address, static_cast<size_t>(*rounded_length));
         return uint64_t{0};
     }
 
@@ -191,7 +194,8 @@ namespace sogen
             return oversized_length_error;
         }
 
-        if (!memory.protect_memory(address, *rounded_length, posix_memory_permission(protection)))
+        if (!std::in_range<size_t>(*rounded_length) ||
+            !memory.protect_memory(address, static_cast<size_t>(*rounded_length), posix_memory_permission(protection)))
         {
             return posix_errno::enomem;
         }
