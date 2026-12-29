@@ -624,7 +624,7 @@ namespace sogen
         options.network_mode = network::parse_native_network_mode(network_mode);
         if (!dns_proxy.empty())
         {
-            options.dns_proxy.emplace(dns_proxy);
+            options.dns_proxy = network::address::resolve_address(dns_proxy);
         }
         const auto application = app.remaining();
         if (application.empty())

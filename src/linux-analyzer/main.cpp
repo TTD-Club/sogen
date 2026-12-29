@@ -675,7 +675,7 @@ namespace sogen
         opts.network_mode = network::parse_native_network_mode(network_mode);
         if (!dns_proxy.empty())
         {
-            opts.dns_proxy.emplace(dns_proxy);
+            opts.dns_proxy = network::address::resolve_address(dns_proxy);
         }
         for (const auto& [name, value] : environment)
         {

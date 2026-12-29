@@ -2030,7 +2030,7 @@ namespace sogen
                 options.ttd.network = network_name;
                 if (!dns_proxy.empty())
                 {
-                    options.dns_proxy.emplace(dns_proxy);
+                    options.dns_proxy = network::address::resolve_address(dns_proxy);
                 }
                 if (options.steam_app_tickets && options.network != network::network_mode::live)
                 {
