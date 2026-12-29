@@ -66,7 +66,6 @@ namespace sogen
         constexpr int linux_af_unix = 1;
         constexpr int linux_af_inet = 2;
         constexpr int linux_sock_stream = 1;
-        constexpr int64_t linux_eopnotsupp = 95;
         constexpr int64_t linux_enetunreach = 101;
 
         void write_guest_sockaddr_in(linux_emulator& emu, const uint64_t address, const uint16_t port, const uint32_t ipv4_address)
@@ -1000,6 +999,7 @@ namespace sogen
         emu.memory.write_memory(guest_memory_base, descriptors.data(), sizeof(descriptors));
 
 #if defined(_WIN32)
+        constexpr int64_t linux_eopnotsupp = 95;
         EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_socketpair, linux_af_unix, linux_sock_stream, 0, guest_memory_base),
                   -linux_eopnotsupp);
 #else

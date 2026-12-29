@@ -5,6 +5,7 @@
 #ifdef OS_EMSCRIPTEN
 
 #include <emscripten.h>
+#include <poll.h>
 
 #include <algorithm>
 #include <cstdlib>
