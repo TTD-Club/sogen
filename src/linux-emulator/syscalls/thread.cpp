@@ -34,8 +34,8 @@ namespace sogen
 
     namespace
     {
-        void clone_thread(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack,
-                          const uint64_t parent_tid_addr, const uint64_t child_tid_addr, const uint64_t tls)
+        void clone_thread(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack, const uint64_t parent_tid_addr,
+                          const uint64_t child_tid_addr, const uint64_t tls)
         {
             if (child_stack == 0)
             {
@@ -85,8 +85,8 @@ namespace sogen
             write_linux_syscall_result(c, static_cast<int64_t>(new_tid));
         }
 
-        void clone_process(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack,
-                           const uint64_t parent_tid_addr, const uint64_t child_tid_addr, const uint64_t tls)
+        void clone_process(const linux_syscall_context& c, const uint64_t flags, const uint64_t child_stack, const uint64_t parent_tid_addr,
+                           const uint64_t child_tid_addr, const uint64_t tls)
         {
             const auto child_pid = c.emu_ref.fork_process([&](linux_emulator& child) {
                 auto* thread = child.process.active_thread;

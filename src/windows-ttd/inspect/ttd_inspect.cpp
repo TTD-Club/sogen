@@ -17,8 +17,8 @@
 #include <string_view>
 #include <vector>
 
-
 #include <span>
+
 namespace
 {
     using sogen::ttd::is_trace_file;
@@ -173,8 +173,7 @@ namespace
             const auto executable = hex_text(image.executable);
             const auto arguments = hex_list(image.arguments);
             const auto environment = hex_list(image.environment);
-            std::printf("%-12" PRIu64 "\t%s\t%s\t%s\n", image.step, executable.c_str(), arguments.c_str(),
-                        environment.c_str());
+            std::printf("%-12" PRIu64 "\t%s\t%s\t%s\n", image.step, executable.c_str(), arguments.c_str(), environment.c_str());
         }
     }
 
@@ -188,14 +187,11 @@ namespace
             const auto remote = json_string(event.remote_address);
             const auto hostname = json_string(event.hostname);
             const auto payload = hex_bytes(event.payload);
-            std::printf(
-                "{\"schema\":1,\"pid\":%u,\"position\":%" PRIu64 ",\"socket\":%" PRIu64
-                ",\"action\":%s,\"protocol\":%s,"
-                "\"local\":%s,\"remote\":%s,\"hostname\":%s,\"bytes\":%" PRIu64 ",\"error\":%d,\"blocked\":%s,"
-                "\"payload_hex\":\"%s\"}\n",
-                event.process_id, event.step, event.socket_id, action.c_str(), protocol.c_str(), local.c_str(),
-                remote.c_str(), hostname.c_str(), event.byte_count, event.error, event.blocked ? "true" : "false",
-                payload.c_str());
+            std::printf("{\"schema\":1,\"pid\":%u,\"position\":%" PRIu64 ",\"socket\":%" PRIu64 ",\"action\":%s,\"protocol\":%s,"
+                        "\"local\":%s,\"remote\":%s,\"hostname\":%s,\"bytes\":%" PRIu64 ",\"error\":%d,\"blocked\":%s,"
+                        "\"payload_hex\":\"%s\"}\n",
+                        event.process_id, event.step, event.socket_id, action.c_str(), protocol.c_str(), local.c_str(), remote.c_str(),
+                        hostname.c_str(), event.byte_count, event.error, event.blocked ? "true" : "false", payload.c_str());
         }
     }
 
@@ -204,26 +200,24 @@ namespace
         std::printf("%-18s %-12s %-12s %s\n", "base", "size", "load", "path");
         for (const auto& module : recorded.modules())
         {
-            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " %-12" PRIu64 " %s\n", module.base, module.size,
-                        module.load_step, module.path.c_str());
+            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " %-12" PRIu64 " %s\n", module.base, module.size, module.load_step,
+                        module.path.c_str());
         }
     }
 
     void syscalls(const trace& recorded)
     {
         const auto registers = recorded.syscall_registers();
-        std::printf("%-12s %-8s %-18s %-18s %-18s %-18s %-18s %s\n", "position", "id", "result", "arg0", "arg1", "arg2",
-                    "arg3", "name");
+        std::printf("%-12s %-8s %-18s %-18s %-18s %-18s %-18s %s\n", "position", "id", "result", "arg0", "arg1", "arg2", "arg3", "name");
         for (size_t i = 0; i < recorded.syscalls().size(); ++i)
         {
             const auto& syscall = recorded.syscalls()[i];
             const auto name = recorded.syscall_name(syscall.id).value_or(std::string_view{});
             const sogen::ttd::syscall_register_entry empty{};
             const auto& entry = i < registers.size() ? registers[i] : empty;
-            std::printf("%-12" PRIu64 " %-8u 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64
-                        " 0x%016" PRIx64 " %.*s\n",
-                        syscall.step, syscall.id, syscall.result, entry.arguments[0], entry.arguments[1],
-                        entry.arguments[2], entry.arguments[3], static_cast<int>(name.size()), name.data());
+            std::printf("%-12" PRIu64 " %-8u 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " %.*s\n",
+                        syscall.step, syscall.id, syscall.result, entry.arguments[0], entry.arguments[1], entry.arguments[2],
+                        entry.arguments[3], static_cast<int>(name.size()), name.data());
         }
     }
 
@@ -234,8 +228,7 @@ namespace
         {
             const auto found = recorded.threads().names.find(entry.thread_id);
             const auto name = found == recorded.threads().names.end() ? std::string_view{} : std::string_view{found->second};
-            std::printf("%-12" PRIu64 " %-8u %.*s\n", entry.step, entry.thread_id, static_cast<int>(name.size()),
-                        name.data());
+            std::printf("%-12" PRIu64 " %-8u %.*s\n", entry.step, entry.thread_id, static_cast<int>(name.size()), name.data());
         }
     }
 
@@ -250,8 +243,8 @@ namespace
         for (uint64_t number = first; number < first + count; ++number)
         {
             const auto event = recorded.event_at(number);
-            std::printf("%-12" PRIu64 " %-12" PRIu64 " %-12s 0x%016" PRIx64 " 0x%016" PRIx64 " %-8" PRIu64 " ",
-                        number, event.step, sogen::ttd::access_kind_name(event.kind), event.ip, event.address, event.size);
+            std::printf("%-12" PRIu64 " %-12" PRIu64 " %-12s 0x%016" PRIx64 " 0x%016" PRIx64 " %-8" PRIu64 " ", number, event.step,
+                        sogen::ttd::access_kind_name(event.kind), event.ip, event.address, event.size);
             for (size_t index = 0; index < std::min<uint64_t>(event.size, event.payload.size()); ++index)
             {
                 std::printf("%02x", event.payload[index]);
@@ -281,9 +274,8 @@ namespace
         std::printf("%-12s %-12s %-12s %-18s %-8s %s\n", "call", "entry", "return", "site", "thread", "kind");
         for (const auto& call : recorded.calls_to(address))
         {
-            std::printf("%-12s %-12" PRIu64 " %-12s 0x%016" PRIx64 " %-8u %s\n", position_text(call.step).c_str(),
-                        call.entry_step, position_text(call.return_step).c_str(), call.site, call.thread_id,
-                        call.is_call ? "call" : "other");
+            std::printf("%-12s %-12" PRIu64 " %-12s 0x%016" PRIx64 " %-8u %s\n", position_text(call.step).c_str(), call.entry_step,
+                        position_text(call.return_step).c_str(), call.site, call.thread_id, call.is_call ? "call" : "other");
         }
     }
 
@@ -292,9 +284,8 @@ namespace
         std::printf("%-12s %-12s %-8s %-10s %s\n", "position", "raised", "thread", "code", "address");
         for (const auto& exception : recorded.exceptions())
         {
-            std::printf("%-12" PRIu64 " %-12s %-8u 0x%08x 0x%016" PRIx64 "\n", exception.step,
-                        position_text(exception.raise_step).c_str(), exception.thread_id, exception.code,
-                        exception.address);
+            std::printf("%-12" PRIu64 " %-12s %-8u 0x%08x 0x%016" PRIx64 "\n", exception.step, position_text(exception.raise_step).c_str(),
+                        exception.thread_id, exception.code, exception.address);
         }
     }
 
@@ -303,8 +294,8 @@ namespace
         std::printf("%-8s %-12s %-18s %-18s %s\n", "thread", "position", "teb", "stack limit", "stack base");
         for (const auto& stack : recorded.thread_stacks())
         {
-            std::printf("%-8u %-12" PRIu64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n",
-                        stack.thread_id, stack.step, stack.teb, stack.stack_limit, stack.stack_base);
+            std::printf("%-8u %-12" PRIu64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n", stack.thread_id, stack.step, stack.teb,
+                        stack.stack_limit, stack.stack_base);
         }
     }
 
@@ -314,9 +305,8 @@ namespace
         for (const auto& region : recorded.memory_regions_at(position))
         {
             const auto name = recorded.memory_region_name(region);
-            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " 0x%016" PRIx64 " 0x%-6x 0x%-8x 0x%-8x %.*s\n",
-                        region.address, region.size, region.allocation_base, region.state, region.type,
-                        region.protection, static_cast<int>(name.size()), name.data());
+            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " 0x%016" PRIx64 " 0x%-6x 0x%-8x 0x%-8x %.*s\n", region.address, region.size,
+                        region.allocation_base, region.state, region.type, region.protection, static_cast<int>(name.size()), name.data());
         }
     }
 
@@ -326,8 +316,8 @@ namespace
         std::printf("%-18s %-18s %-10s %-12s %s\n", "site", "target", "hits", "first", "kind");
         for (const auto& branch : recorded.indirect_branches(ranges, jumps))
         {
-            std::printf("0x%016" PRIx64 " 0x%016" PRIx64 " %-10" PRIu64 " %-12" PRIu64 " %s\n", branch.site,
-                        branch.target, branch.hits, branch.first_step, branch.is_call ? "call" : "jump");
+            std::printf("0x%016" PRIx64 " 0x%016" PRIx64 " %-10" PRIu64 " %-12" PRIu64 " %s\n", branch.site, branch.target, branch.hits,
+                        branch.first_step, branch.is_call ? "call" : "jump");
         }
     }
 }
@@ -339,10 +329,9 @@ int main(const int argc, char** argv)
         const std::vector<std::string> args(argv + 1, argv + argc);
         if (args.empty())
         {
-            std::fprintf(stderr,
-                         "Usage: ttd-inspect TRACE [manifest | images | network | modules | syscalls | threads | "
-                         "events FIRST [COUNT] | memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | "
-                         "calls-to ADDRESS | branches ADDRESS SIZE [jumps]]\n");
+            std::fprintf(stderr, "Usage: ttd-inspect TRACE [manifest | images | network | modules | syscalls | threads | "
+                                 "events FIRST [COUNT] | memory POSITION ADDRESS SIZE | exceptions | stacks | regions POSITION | "
+                                 "calls-to ADDRESS | branches ADDRESS SIZE [jumps]]\n");
             return 1;
         }
         if (!is_trace_file(args[0]))

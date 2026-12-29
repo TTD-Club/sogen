@@ -161,8 +161,7 @@ namespace sogen::ttd
             manifest.emplace_back("environment_product_type", std::to_string(environment.nt_product_type));
             manifest.emplace_back("environment_physical_pages", std::to_string(environment.physical_page_count));
             manifest.emplace_back("environment_volume_sector_bytes", std::to_string(environment.volume_bytes_per_sector));
-            manifest.emplace_back("environment_volume_sectors_per_unit",
-                                  std::to_string(environment.volume_sectors_per_allocation_unit));
+            manifest.emplace_back("environment_volume_sectors_per_unit", std::to_string(environment.volume_sectors_per_allocation_unit));
             manifest.emplace_back("environment_volume_total_units", std::to_string(environment.volume_total_allocation_units));
             manifest.emplace_back("environment_volume_free_units", std::to_string(environment.volume_available_allocation_units));
             manifest.emplace_back("environment_process_count", std::to_string(environment.minimum_process_count));
@@ -198,8 +197,7 @@ namespace sogen::ttd
             environment.nt_product_type = static_cast<uint8_t>(product_type);
             read_manifest_integer(recorded, "environment_physical_pages", environment.physical_page_count);
             read_manifest_integer(recorded, "environment_volume_sector_bytes", environment.volume_bytes_per_sector);
-            read_manifest_integer(recorded, "environment_volume_sectors_per_unit",
-                                  environment.volume_sectors_per_allocation_unit);
+            read_manifest_integer(recorded, "environment_volume_sectors_per_unit", environment.volume_sectors_per_allocation_unit);
             read_manifest_integer(recorded, "environment_volume_total_units", environment.volume_total_allocation_units);
             read_manifest_integer(recorded, "environment_volume_free_units", environment.volume_available_allocation_units);
             read_manifest_integer(recorded, "environment_process_count", environment.minimum_process_count);
@@ -276,8 +274,8 @@ namespace sogen::ttd
         if (const auto rate = recorded.manifest_value("virtual_clock_rate");
             rate && *rate != std::to_string(win_emu.virtual_time_frequency()))
         {
-            throw std::runtime_error("TTD trace was recorded with a virtual clock rate of " + std::string(*rate) +
-                                     "; this emulator uses " + std::to_string(win_emu.virtual_time_frequency()));
+            throw std::runtime_error("TTD trace was recorded with a virtual clock rate of " + std::string(*rate) + "; this emulator uses " +
+                                     std::to_string(win_emu.virtual_time_frequency()));
         }
         use_recorded_fake_environment(win_emu, recorded);
         use_recorded_registry(win_emu, recorded);
@@ -545,16 +543,15 @@ namespace sogen::ttd
         }
         const auto local_end_ticks = win_emu.virtual_time_ticks();
         const auto global_end_ticks =
-            settings.virtual_clock_origin_ticks +
-            std::min(local_end_ticks, UINT64_MAX - settings.virtual_clock_origin_ticks);
+            settings.virtual_clock_origin_ticks + std::min(local_end_ticks, UINT64_MAX - settings.virtual_clock_origin_ticks);
         trace_recorder.set_manifest("virtual_clock_end_ticks", std::to_string(global_end_ticks));
         const auto elapsed_ticks = local_end_ticks - start_ticks;
         const auto frequency = win_emu.virtual_time_frequency();
         trace_recorder.set_manifest("virtual_clock_rate", std::to_string(frequency));
-        trace_recorder.set_manifest("virtual_clock_elapsed_ns",
-                                    std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 +
-                                                                   (elapsed_ticks % frequency) * 1'000'000'000 / frequency
-                                                             : 0));
+        trace_recorder.set_manifest(
+            "virtual_clock_elapsed_ns",
+            std::to_string(frequency ? (elapsed_ticks / frequency) * 1'000'000'000 + (elapsed_ticks % frequency) * 1'000'000'000 / frequency
+                                     : 0));
         trace_recorder.finish();
     }
 

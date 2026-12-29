@@ -69,12 +69,10 @@ namespace sogen
                 set_socket_error(SERR(EACCES));
             }
 
-
             struct reporting_socket_wrapper : socket_wrapper
             {
                 reporting_socket_wrapper(const int af, const int type, const int protocol,
-                                         std::function<void(const native_network_event&)>* callback,
-                                         std::optional<address> dns_proxy)
+                                         std::function<void(const native_network_event&)>* callback, std::optional<address> dns_proxy)
                     : socket_wrapper(af, type, protocol),
                       type_(type),
                       callback_(callback),
@@ -107,8 +105,8 @@ namespace sogen
                     const auto result = socket_wrapper::send(data);
                     const auto error = result >= 0 ? 0 : GET_SOCKET_ERROR();
                     const auto remote = this->guest_peer_ ? this->guest_peer_ : this->get_remote_address();
-                    this->report("send", remote ? &*remote : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0,
-                                 error, error == SERR(EACCES), data);
+                    this->report("send", remote ? &*remote : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error,
+                                 error == SERR(EACCES), data);
                     set_socket_error(error);
                     return result;
                 }
@@ -122,8 +120,8 @@ namespace sogen
                     {
                         this->guest_peer_ = destination;
                     }
-                    this->report("sendto", &destination, result > 0 ? static_cast<uint64_t>(result) : 0,
-                                 error, error == SERR(EACCES), data);
+                    this->report("sendto", &destination, result > 0 ? static_cast<uint64_t>(result) : 0, error, error == SERR(EACCES),
+                                 data);
                     set_socket_error(error);
                     return result;
                 }
@@ -134,8 +132,8 @@ namespace sogen
                     const auto error = result >= 0 ? 0 : GET_SOCKET_ERROR();
                     const auto remote = this->guest_peer_ ? this->guest_peer_ : this->get_remote_address();
                     const auto payload = result > 0 ? data.first(static_cast<size_t>(result)) : std::span<std::byte>{};
-                    this->report("receive", remote ? &*remote : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0,
-                                 error, false, payload);
+                    this->report("receive", remote ? &*remote : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error, false,
+                                 payload);
                     set_socket_error(error);
                     return result;
                 }
@@ -149,8 +147,8 @@ namespace sogen
                         source = *this->guest_peer_;
                     }
                     const auto payload = result > 0 ? data.first(static_cast<size_t>(result)) : std::span<std::byte>{};
-                    this->report("recvfrom", result >= 0 ? &source : nullptr,
-                                 result > 0 ? static_cast<uint64_t>(result) : 0, error, false, payload);
+                    this->report("recvfrom", result >= 0 ? &source : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error, false,
+                                 payload);
                     set_socket_error(error);
                     return result;
                 }
@@ -158,13 +156,11 @@ namespace sogen
               protected:
                 address route(const address& remote) const
                 {
-                    return this->type_ == SOCK_DGRAM && this->dns_proxy_ && remote.get_port() == 53
-                               ? *this->dns_proxy_
-                               : remote;
+                    return this->type_ == SOCK_DGRAM && this->dns_proxy_ && remote.get_port() == 53 ? *this->dns_proxy_ : remote;
                 }
 
-                void report(std::string action, const address* remote, const uint64_t bytes, const int error,
-                            const bool blocked, const std::span<const std::byte> payload = {})
+                void report(std::string action, const address* remote, const uint64_t bytes, const int error, const bool blocked,
+                            const std::span<const std::byte> payload = {})
                 {
                     if (!this->callback_ || !*this->callback_)
                     {
@@ -266,8 +262,7 @@ namespace sogen
             return address::get_local_addresses(family);
         }
 
-        std::unique_ptr<socket_factory> create_socket_factory(const network_mode mode,
-                                                              std::optional<address> dns_proxy)
+        std::unique_ptr<socket_factory> create_socket_factory(const network_mode mode, std::optional<address> dns_proxy)
         {
             if (mode == network_mode::live)
             {

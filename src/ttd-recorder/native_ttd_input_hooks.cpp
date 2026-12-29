@@ -90,12 +90,10 @@ namespace sogen::ttd
 
     scoped_hook hook_timestamp_inputs(x86_64_emulator& cpu, timestamp_input_callback callback)
     {
-        auto* rdtsc = cpu.hook_instruction(x86_hookable_instructions::rdtsc,
-                                           [callback](cpu_interface&, uint64_t) { return callback(false); });
+        auto* rdtsc =
+            cpu.hook_instruction(x86_hookable_instructions::rdtsc, [callback](cpu_interface&, uint64_t) { return callback(false); });
         auto* rdtscp = cpu.hook_instruction(x86_hookable_instructions::rdtscp,
-                                            [callback = std::move(callback)](cpu_interface&, uint64_t) {
-                                                return callback(true);
-                                            });
+                                            [callback = std::move(callback)](cpu_interface&, uint64_t) { return callback(true); });
         if (rdtsc == nullptr || rdtscp == nullptr)
         {
             if (rdtsc != nullptr)

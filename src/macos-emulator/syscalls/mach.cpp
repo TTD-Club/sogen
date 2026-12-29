@@ -162,8 +162,7 @@ namespace sogen
     void mach_port_destruct_trap(const macos_syscall_context& c)
     {
         const auto name = static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 1));
-        write_trap_result(c, c.emu_ref.mach_ports.destroy(name) ? macos_kern_return::KERN_SUCCESS
-                                                                : macos_kern_return::KERN_INVALID_NAME);
+        write_trap_result(c, c.emu_ref.mach_ports.destroy(name) ? macos_kern_return::KERN_SUCCESS : macos_kern_return::KERN_INVALID_NAME);
     }
 
     void mach_reply_port(const macos_syscall_context& c)
@@ -234,6 +233,7 @@ namespace sogen
                                  ? macos_kern_return::KERN_SUCCESS
                                  : macos_kern_return::KERN_INVALID_ADDRESS);
     }
+
     void mach_timebase_info_trap(const macos_syscall_context& c)
     {
         constexpr std::array<uint32_t, 2> timebase_info{1, 1};
@@ -252,8 +252,8 @@ namespace sogen
         constexpr uint64_t mach_rcv_invalid_data = 0x10004008;
         constexpr uint64_t mach_rcv_invalid_name = 0x10004002;
 
-        void handle_mach_message(const macos_syscall_context& c, const uint64_t data, const uint64_t options,
-                                 const uint32_t send_size, const uint32_t receive_size)
+        void handle_mach_message(const macos_syscall_context& c, const uint64_t data, const uint64_t options, const uint32_t send_size,
+                                 const uint32_t receive_size)
         {
             constexpr uint64_t mach_msg_success = 0;
             constexpr uint64_t mach_send_invalid_data = 0x10000002;
@@ -364,9 +364,8 @@ namespace sogen
     {
         const auto options = get_macos_syscall_argument(c.emu, 1);
         uint64_t receive_size_and_priority{};
-        if ((options & mach_rcv_msg) != 0 &&
-            !c.emu.try_read_memory(c.emu.reg(x86_register::rsp) + sizeof(uint64_t), &receive_size_and_priority,
-                                   sizeof(receive_size_and_priority)))
+        if ((options & mach_rcv_msg) != 0 && !c.emu.try_read_memory(c.emu.reg(x86_register::rsp) + sizeof(uint64_t),
+                                                                    &receive_size_and_priority, sizeof(receive_size_and_priority)))
         {
             write_trap_result(c, mach_rcv_invalid_data);
             return;

@@ -332,7 +332,6 @@ namespace sogen
         constexpr uint64_t LINUX_SYS_rseq = 334;
         constexpr uint64_t LINUX_SYS_clone3 = 435;
 
-
     } // namespace linux_syscalls
 
 } // namespace sogen

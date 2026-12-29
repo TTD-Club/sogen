@@ -14,6 +14,7 @@ namespace sogen::test
         {
             return this->guest_address_end_;
         }
+
         mutable std::function<void()> before_read{};
 
         void read_memory(const uint64_t address, void* data, const size_t size) const override

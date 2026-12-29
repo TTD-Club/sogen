@@ -821,9 +821,9 @@ namespace sogen
             }
         };
 
-        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency,
-                                                const uint64_t& instructions, const uint64_t& idle_ticks,
-                                                const utils::clock::system_time_point& relative_time_start, const bool use_relative_time)
+        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency, const uint64_t& instructions,
+                                                const uint64_t& idle_ticks, const utils::clock::system_time_point& relative_time_start,
+                                                const bool use_relative_time)
         {
             if (interfaces.clock)
             {
@@ -999,9 +999,8 @@ namespace sogen
           emu_(validate_machine(std::move(emu), settings, interfaces.clock != nullptr)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
-          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->relative_time_frequency_,
-                                                             this->executed_instructions_, this->idle_ticks_,
-                                                             this->relative_time_start_, settings.use_relative_time))),
+          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->relative_time_frequency_, this->executed_instructions_,
+                                                             this->idle_ticks_, this->relative_time_start_, settings.use_relative_time))),
           network_mode_(settings.network),
           dns_lookup_(get_dns_lookup(interfaces, settings.network)),
           socket_factory_(get_socket_factory(interfaces, settings.network)),
@@ -1140,9 +1139,8 @@ namespace sogen
         }
 
         if (!environment.number_of_processors || !environment.physical_page_count ||
-            environment.physical_page_count > std::numeric_limits<uint32_t>::max() - 0x000abea7 ||
-            !environment.volume_bytes_per_sector || !environment.volume_sectors_per_allocation_unit ||
-            !environment.volume_total_allocation_units ||
+            environment.physical_page_count > std::numeric_limits<uint32_t>::max() - 0x000abea7 || !environment.volume_bytes_per_sector ||
+            !environment.volume_sectors_per_allocation_unit || !environment.volume_total_allocation_units ||
             environment.volume_total_allocation_units > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
             environment.volume_available_allocation_units > environment.volume_total_allocation_units ||
             environment.minimum_process_count > 65536)
@@ -1152,28 +1150,25 @@ namespace sogen
 
         this->fake_env = environment;
         this->system_process_inventory_.assign(system_processes.begin(), system_processes.end());
-        const auto minimum_system_processes =
-            environment.minimum_process_count > 0 ? environment.minimum_process_count - 1 : 0;
-        const auto extra_processes =
-            minimum_system_processes > this->system_process_inventory_.size()
-                ? minimum_system_processes - this->system_process_inventory_.size()
-                : 0;
-        const auto explorer =
-            std::ranges::find(this->system_process_inventory_, u"explorer.exe", &system_process::image_name);
+        const auto minimum_system_processes = environment.minimum_process_count > 0 ? environment.minimum_process_count - 1 : 0;
+        const auto extra_processes = minimum_system_processes > this->system_process_inventory_.size()
+                                         ? minimum_system_processes - this->system_process_inventory_.size()
+                                         : 0;
+        const auto explorer = std::ranges::find(this->system_process_inventory_, u"explorer.exe", &system_process::image_name);
         auto insertion_offset = static_cast<size_t>(explorer - this->system_process_inventory_.begin());
         for (size_t index = 0; index < extra_processes; ++index)
         {
-            this->system_process_inventory_.insert(
-                this->system_process_inventory_.begin() +
-                    static_cast<std::vector<system_process>::difference_type>(insertion_offset++), {
-                .id = 0x10000u + static_cast<uint32_t>(index) * 4u,
-                .parent_id = 0x354,
-                .session_id = 0,
-                .base_priority = 8,
-                .thread_count = 1,
-                .image_name = u"svchost.exe",
-                .image_path = u"C:\\Windows\\System32\\svchost.exe",
-            });
+            this->system_process_inventory_.insert(this->system_process_inventory_.begin() +
+                                                       static_cast<std::vector<system_process>::difference_type>(insertion_offset++),
+                                                   {
+                                                       .id = 0x10000u + static_cast<uint32_t>(index) * 4u,
+                                                       .parent_id = 0x354,
+                                                       .session_id = 0,
+                                                       .base_priority = 8,
+                                                       .thread_count = 1,
+                                                       .image_name = u"svchost.exe",
+                                                       .image_path = u"C:\\Windows\\System32\\svchost.exe",
+                                                   });
         }
     }
 
@@ -1185,8 +1180,7 @@ namespace sogen
 
     const system_process* windows_emulator::find_system_process(const handle process_handle) const
     {
-        if (!process_handle.value.is_pseudo || process_handle.value.type != handle_types::process ||
-            process_handle.value.id == 0)
+        if (!process_handle.value.is_pseudo || process_handle.value.type != handle_types::process || process_handle.value.id == 0)
         {
             return nullptr;
         }
@@ -1362,9 +1356,8 @@ namespace sogen
             if (this->virtual_time_limit_ticks_)
             {
                 const auto elapsed = this->virtual_time_ticks();
-                idle_advance = elapsed >= this->virtual_time_limit_ticks_
-                                   ? 0
-                                   : std::min(idle_advance, this->virtual_time_limit_ticks_ - elapsed);
+                idle_advance =
+                    elapsed >= this->virtual_time_limit_ticks_ ? 0 : std::min(idle_advance, this->virtual_time_limit_ticks_ - elapsed);
             }
 
             ++this->idle_vcpus_;
@@ -2323,6 +2316,7 @@ namespace sogen
             }
         }
     }
+
     void windows_emulator::settle_initial_debugger_state()
     {
         this->setup_process_if_necessary();
@@ -3834,6 +3828,7 @@ namespace sogen
     {
         this->serialize_state(buffer, false, &memory_offset);
     }
+
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
                                                              const std::function<void()>& capture_memory) const
     {

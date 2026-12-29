@@ -47,8 +47,7 @@ namespace sogen::ttd::test
              .restore_state = [&state](const std::span<const std::byte> bytes) { state.assign(bytes.begin(), bytes.end()); }},
         };
 
-        EXPECT_EQ(replay.consume(native_replay_input_kind::syscall, 9, 11),
-                  instruction_hook_continuation::skip_instruction);
+        EXPECT_EQ(replay.consume(native_replay_input_kind::syscall, 9, 11), instruction_hook_continuation::skip_instruction);
         EXPECT_NO_THROW(replay.finish());
         ASSERT_EQ(effects.size(), 1);
         EXPECT_EQ(effects.front().address, 0x1000);
@@ -135,10 +134,11 @@ namespace sogen::ttd::test
             decoded,
             {.position = [&position] { return position; },
              .apply_effect = [](const native_replay_effect&) {},
-             .restore_state = [&](const std::span<const std::byte> state) {
-                 EXPECT_TRUE(std::ranges::equal(
-                     state, restored++ == 0 ? std::span<const std::byte>{first} : std::span<const std::byte>{second}));
-             }},
+             .restore_state =
+                 [&](const std::span<const std::byte> state) {
+                     EXPECT_TRUE(std::ranges::equal(state, restored++ == 0 ? std::span<const std::byte>{first}
+                                                                           : std::span<const std::byte>{second}));
+                 }},
         };
         EXPECT_EQ(instruction_hook_continuation::run_instruction, replay.consume(native_replay_input_kind::syscall, 1, 2));
         position = 4;
@@ -158,8 +158,7 @@ namespace sogen::ttd::test
     TEST(NativeTtdReplayTest, WindowsReplayInputsKeepExactProcessManagerBoundaries)
     {
         const windows_replay_inputs expected{
-            .checkpoints = {{.external_state_count = 0, .thread_id_count = 0},
-                            {.external_state_count = 2, .thread_id_count = 1}},
+            .checkpoints = {{.external_state_count = 0, .thread_id_count = 0}, {.external_state_count = 2, .thread_id_count = 1}},
             .external_states = {{.mapping_change_count = 3, .memory_region_count = 5},
                                 {.mapping_change_count = 4, .memory_region_count = 7}},
             .thread_ids = {{.step = 11, .event_number = 19, .id = 0x200C}},

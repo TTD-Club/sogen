@@ -11,8 +11,8 @@ namespace sogen::syscalls
                                         emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_parameters,
                                         emulator_object<PS_CREATE_INFO<EmulatorTraits<Emu64>>> create_info,
                                         emulator_object<PS_ATTRIBUTE_LIST<EmulatorTraits<Emu64>>> attribute_list);
-    NTSTATUS handle_NtQueueApcThread(const syscall_context& c, handle thread_handle, uint64_t apc_routine,
-                                     uint64_t apc_argument1, uint64_t apc_argument2, uint64_t apc_argument3);
+    NTSTATUS handle_NtQueueApcThread(const syscall_context& c, handle thread_handle, uint64_t apc_routine, uint64_t apc_argument1,
+                                     uint64_t apc_argument2, uint64_t apc_argument3);
     NTSTATUS handle_NtQueryInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
                                               uint64_t process_information, uint32_t process_information_length,
                                               emulator_object<uint32_t> return_length);
@@ -36,6 +36,7 @@ namespace sogen::test
             bool create_succeeds{};
             size_t resumes{};
             process_identity created{};
+
             struct apc_request
             {
                 managed_process process{};
@@ -60,10 +61,11 @@ namespace sogen::test
                     return {.error = process_error::unavailable};
                 }
                 return {
-                    .process = {
-                        .handle = managed_process{0x1234},
-                        .identity = {.process_id = 0x2000, .parent_process_id = 0x1000},
-                    },
+                    .process =
+                        {
+                            .handle = managed_process{0x1234},
+                            .identity = {.process_id = 0x2000, .parent_process_id = 0x1000},
+                        },
                     .thread_id = 0x2008,
                 };
             }
@@ -122,8 +124,7 @@ namespace sogen::test
                                          const uint64_t routine, const uint64_t argument1, const uint64_t argument2,
                                          const uint64_t argument3) override
             {
-                this->queued_apc =
-                    apc_request{process, thread_id, flags, routine, {argument1, argument2, argument3}};
+                this->queued_apc = apc_request{process, thread_id, flags, routine, {argument1, argument2, argument3}};
                 return process_error::none;
             }
         };
@@ -310,8 +311,8 @@ namespace sogen::test
                 return {.win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
             }
 
-            NTSTATUS create_process(const std::u16string_view image, const std::u16string_view command_line = {},
-                                    handle* created = nullptr, const ULONG thread_flags = 0)
+            NTSTATUS create_process(const std::u16string_view image, const std::u16string_view command_line = {}, handle* created = nullptr,
+                                    const ULONG thread_flags = 0)
             {
                 emulator_allocator allocator{this->emu->memory, this->storage, 0x10000};
                 const auto name = allocator.make_unicode_string(image);
@@ -483,12 +484,10 @@ namespace sogen::test
 
         constexpr uint64_t routine = 0x140001000;
         constexpr std::array<uint64_t, 3> arguments{0x11, 0x22, 0x33};
-        EXPECT_EQ(
-            this->emu->synchronize([&] {
-                return syscalls::handle_NtQueueApcThread(this->context(), thread, routine, arguments[0], arguments[1],
-                                                         arguments[2]);
-            }),
-            STATUS_SUCCESS);
+        EXPECT_EQ(this->emu->synchronize([&] {
+            return syscalls::handle_NtQueueApcThread(this->context(), thread, routine, arguments[0], arguments[1], arguments[2]);
+        }),
+                  STATUS_SUCCESS);
         ASSERT_TRUE(this->manager.queued_apc);
         EXPECT_EQ(this->manager.queued_apc->process.value, 0x1234u);
         EXPECT_EQ(this->manager.queued_apc->thread_id, 0x2008u);

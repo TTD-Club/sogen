@@ -144,6 +144,7 @@ namespace sogen
 
     // Synthetic threads take ids far above the ones the guest hands out, so the two never meet.
     constexpr uint32_t system_thread_id_base = 0x70000;
+
     constexpr handle make_system_process_handle(const system_process& process)
     {
         return make_pseudo_handle(process.id, handle_types::process);

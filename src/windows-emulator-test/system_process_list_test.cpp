@@ -11,8 +11,8 @@ namespace sogen::syscalls
     NTSTATUS handle_NtOpenProcess(const syscall_context& c, emulator_object<handle> process_handle, ACCESS_MASK desired_access,
                                   emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                   emulator_object<CLIENT_ID64> client_id);
-    NTSTATUS handle_NtGetNextProcess(const syscall_context& c, handle process_handle, ACCESS_MASK desired_access,
-                                     ULONG handle_attributes, ULONG flags, emulator_object<handle> new_process_handle);
+    NTSTATUS handle_NtGetNextProcess(const syscall_context& c, handle process_handle, ACCESS_MASK desired_access, ULONG handle_attributes,
+                                     ULONG flags, emulator_object<handle> new_process_handle);
 }
 
 namespace sogen::test
@@ -268,9 +268,8 @@ namespace sogen::test
         } while (current != GUEST_PROCESS_HANDLE);
 
         EXPECT_EQ(this->emu.system_process_inventory().size(), count);
-        EXPECT_EQ(STATUS_NO_MORE_ENTRIES,
-                  syscalls::handle_NtGetNextProcess(this->context(), current, process_query_limited_information, 0, 0,
-                                                    {this->emu.memory, this->buffer + 0x80}));
+        EXPECT_EQ(STATUS_NO_MORE_ENTRIES, syscalls::handle_NtGetNextProcess(this->context(), current, process_query_limited_information, 0,
+                                                                            0, {this->emu.memory, this->buffer + 0x80}));
     }
 
     TEST_F(SystemProcessListTest, RunningChildrenAreListedUnderTheGuest)

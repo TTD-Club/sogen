@@ -67,6 +67,7 @@ namespace sogen::network
             }
             return result;
         }
+
         void append_dns_u16(std::vector<std::byte>& data, const uint16_t value)
         {
             data.push_back(static_cast<std::byte>(value >> 8U));
@@ -80,6 +81,7 @@ namespace sogen::network
         }
 
     }
+
     native_dns_exchange build_native_dns_exchange(const std::string_view hostname, const std::span<const address> results)
     {
         native_dns_exchange exchange{};
@@ -100,10 +102,8 @@ namespace sogen::network
                 return {};
             }
             exchange.query.push_back(static_cast<std::byte>(length));
-            exchange.query.insert(
-                exchange.query.end(),
-                reinterpret_cast<const std::byte*>(hostname.data() + start),
-                reinterpret_cast<const std::byte*>(hostname.data() + start + length));
+            exchange.query.insert(exchange.query.end(), reinterpret_cast<const std::byte*>(hostname.data() + start),
+                                  reinterpret_cast<const std::byte*>(hostname.data() + start + length));
             if (end == std::string_view::npos)
             {
                 break;
@@ -117,9 +117,8 @@ namespace sogen::network
         exchange.response = exchange.query;
         exchange.response[2] = static_cast<std::byte>(0x81);
         exchange.response[3] = static_cast<std::byte>(results.empty() ? 0x83 : 0x80);
-        const auto answer_count = static_cast<uint16_t>(std::count_if(results.begin(), results.end(), [](const auto& result) {
-            return result.is_ipv4() || result.is_ipv6();
-        }));
+        const auto answer_count = static_cast<uint16_t>(
+            std::count_if(results.begin(), results.end(), [](const auto& result) { return result.is_ipv4() || result.is_ipv6(); }));
         exchange.response[6] = static_cast<std::byte>(answer_count >> 8U);
         exchange.response[7] = static_cast<std::byte>(answer_count & 0xFFU);
         for (const auto& result : results)
@@ -134,9 +133,8 @@ namespace sogen::network
             append_dns_u32(exchange.response, 60);
             const auto length = static_cast<uint16_t>(result.is_ipv4() ? 4 : 16);
             append_dns_u16(exchange.response, length);
-            const auto* bytes = result.is_ipv4()
-                                    ? reinterpret_cast<const std::byte*>(&result.get_in_addr().sin_addr)
-                                    : reinterpret_cast<const std::byte*>(&result.get_in6_addr().sin6_addr);
+            const auto* bytes = result.is_ipv4() ? reinterpret_cast<const std::byte*>(&result.get_in_addr().sin_addr)
+                                                 : reinterpret_cast<const std::byte*>(&result.get_in6_addr().sin6_addr);
             exchange.response.insert(exchange.response.end(), bytes, bytes + length);
         }
         return exchange;
@@ -179,7 +177,6 @@ namespace sogen::network
         }
         return {};
     }
-
 
     native_network_mode parse_native_network_mode(const std::string_view value)
     {
@@ -224,17 +221,14 @@ namespace sogen::network
     void native_network_reporter::append(const uint32_t process_id, const uint64_t position, const native_network_event& event)
     {
         const auto payload = hex_payload(event.payload);
-        const auto timestamp = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - this->started_).count();
+        const auto timestamp = std::chrono::duration<double>(std::chrono::steady_clock::now() - this->started_).count();
         const std::scoped_lock guard{this->lock_};
-        this->output_ << R"({"schema":1,"pid":)" << process_id << R"(,"position":)" << position
-                      << R"(,"timestamp":)" << timestamp << R"(,"socket":)" << event.socket_id
-                      << R"(,"action":)" << json_string(event.action) << R"(,"protocol":)" << json_string(event.protocol)
-                      << R"(,"local":)" << json_string(event.local_address) << R"(,"remote":)"
-                      << json_string(event.remote_address) << R"(,"hostname":)" << json_string(event.hostname)
-                      << R"(,"bytes":)" << event.byte_count << R"(,"error":)" << event.error
-                      << R"(,"blocked":)" << (event.blocked ? "true" : "false") << R"(,"payload_hex":)"
-                      << json_string(payload) << "}\n";
+        this->output_ << R"({"schema":1,"pid":)" << process_id << R"(,"position":)" << position << R"(,"timestamp":)" << timestamp
+                      << R"(,"socket":)" << event.socket_id << R"(,"action":)" << json_string(event.action) << R"(,"protocol":)"
+                      << json_string(event.protocol) << R"(,"local":)" << json_string(event.local_address) << R"(,"remote":)"
+                      << json_string(event.remote_address) << R"(,"hostname":)" << json_string(event.hostname) << R"(,"bytes":)"
+                      << event.byte_count << R"(,"error":)" << event.error << R"(,"blocked":)" << (event.blocked ? "true" : "false")
+                      << R"(,"payload_hex":)" << json_string(payload) << "}\n";
         this->output_.flush();
         if (!this->output_)
         {

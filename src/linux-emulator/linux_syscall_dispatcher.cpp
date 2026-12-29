@@ -102,7 +102,6 @@ namespace sogen
     void sys_fork(const linux_syscall_context& c);
     void sys_vfork(const linux_syscall_context& c);
 
-
     // Tier 3 — file operations
     void sys_rename(const linux_syscall_context& c);
     void sys_renameat2(const linux_syscall_context& c);
@@ -184,8 +183,7 @@ namespace sogen
                 return instruction_pointer + sizeof(opcode);
             }
             if (instruction_pointer >= sizeof(opcode) &&
-                emulator.memory.try_read_memory(instruction_pointer - sizeof(opcode), &opcode, sizeof(opcode)) &&
-                opcode == syscall_opcode)
+                emulator.memory.try_read_memory(instruction_pointer - sizeof(opcode), &opcode, sizeof(opcode)) && opcode == syscall_opcode)
             {
                 return instruction_pointer;
             }
@@ -239,7 +237,9 @@ namespace sogen
             return instruction_hook_continuation::skip_instruction;
         }
 
-        linux_syscall_context ctx{.emu_ref = emu_ref, .emu = e, .proc = emu_ref.process,
+        linux_syscall_context ctx{.emu_ref = emu_ref,
+                                  .emu = e,
+                                  .proc = emu_ref.process,
                                   .return_instruction_pointer = syscall_return_instruction_pointer(emu_ref)};
         entry->handler(ctx);
         returned(ctx.continuation);
@@ -334,7 +334,6 @@ namespace sogen
         this->register_handler(LINUX_SYS_clone, sys_clone, "clone");
         this->register_handler(LINUX_SYS_futex, sys_futex, "futex");
         this->register_handler(LINUX_SYS_clone3, sys_clone3, "clone3");
-
 
         // File syscalls (Tier 3)
         this->register_handler(LINUX_SYS_rename, sys_rename, "rename");

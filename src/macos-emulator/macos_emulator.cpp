@@ -603,8 +603,7 @@ namespace sogen
 
         map_macos_commpage(this->memory);
 
-        const auto stack_pointer =
-            setup_stack(this->memory, main_header, new_argv, new_envp, make_apple_strings(new_executable_path));
+        const auto stack_pointer = setup_stack(this->memory, main_header, new_argv, new_envp, make_apple_strings(new_executable_path));
 
         this->emu().reg(x86_register::rip, process_image.entry_point);
         this->emu().reg(x86_register::rsp, stack_pointer);
@@ -785,6 +784,7 @@ namespace sogen
             throw std::runtime_error("macOS TTD checkpoint has trailing data");
         }
     }
+
     void macos_emulator::start(const size_t count)
     {
         this->should_stop_ = false;

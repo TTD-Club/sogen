@@ -1420,62 +1420,62 @@ namespace sogen
 
                 try
                 {
-                switch (request)
-                {
-                case AFD_BIND:
-                    return this->ioctl_bind(win_emu, c);
-                case AFD_CONNECT:
-                    return this->ioctl_connect(win_emu, c);
-                case AFD_SUPER_CONNECT:
-                    return this->ioctl_super_connect(win_emu, c);
-                case AFD_START_LISTEN:
-                    return this->ioctl_listen(win_emu, c);
-                case AFD_WAIT_FOR_LISTEN:
-                    return this->ioctl_wait_for_listen(win_emu, c);
-                case AFD_ACCEPT:
-                    return this->ioctl_accept(win_emu, c);
-                case AFD_SEND:
-                    return this->ioctl_send(win_emu, c);
-                case AFD_RECEIVE:
-                    return this->ioctl_receive(win_emu, c);
-                case AFD_SEND_DATAGRAM:
-                    return this->ioctl_send_datagram(win_emu, c);
-                case AFD_RECEIVE_DATAGRAM:
-                    return this->ioctl_receive_datagram(win_emu, c);
-                case AFD_POLL:
-                    return this->ioctl_poll(win_emu, c);
-                case AFD_GET_ADDRESS:
-                    return this->ioctl_get_address(win_emu, c);
-                case AFD_GET_REMOTE_ADDRESS:
-                    return this->ioctl_get_remote_address(win_emu, c);
-                case AFD_GET_CONTEXT:
-                    return this->ioctl_get_context(win_emu, c);
-                case AFD_EVENT_SELECT:
-                    return this->ioctl_event_select(win_emu, c);
-                case AFD_ENUM_NETWORK_EVENTS:
-                    return this->ioctl_enum_network_events(win_emu, c);
-                case AFD_SET_CONTEXT:
-                    this->update_shared_info(win_emu, c);
-                    return STATUS_SUCCESS;
-                case AFD_SET_INFORMATION:
-                    return this->ioctl_set_information(win_emu, c);
-                case AFD_ADDRESS_LIST_QUERY:
-                    return ioctl_address_list_query(win_emu, c);
-                case AFD_GET_INFORMATION:
-                case AFD_QUERY_HANDLES:
-                case AFD_TRANSPORT_IOCTL:
-                case AFD_PARTIAL_DISCONNECT:
-                    return STATUS_SUCCESS;
-                default:
-                    win_emu.log.error("Unsupported AFD IOCTL: 0x%X (%u)\n", static_cast<uint32_t>(c.io_control_code),
-                                      static_cast<uint32_t>(request));
-                    return STATUS_NOT_SUPPORTED;
-                }
+                    switch (request)
+                    {
+                    case AFD_BIND:
+                        return this->ioctl_bind(win_emu, c);
+                    case AFD_CONNECT:
+                        return this->ioctl_connect(win_emu, c);
+                    case AFD_SUPER_CONNECT:
+                        return this->ioctl_super_connect(win_emu, c);
+                    case AFD_START_LISTEN:
+                        return this->ioctl_listen(win_emu, c);
+                    case AFD_WAIT_FOR_LISTEN:
+                        return this->ioctl_wait_for_listen(win_emu, c);
+                    case AFD_ACCEPT:
+                        return this->ioctl_accept(win_emu, c);
+                    case AFD_SEND:
+                        return this->ioctl_send(win_emu, c);
+                    case AFD_RECEIVE:
+                        return this->ioctl_receive(win_emu, c);
+                    case AFD_SEND_DATAGRAM:
+                        return this->ioctl_send_datagram(win_emu, c);
+                    case AFD_RECEIVE_DATAGRAM:
+                        return this->ioctl_receive_datagram(win_emu, c);
+                    case AFD_POLL:
+                        return this->ioctl_poll(win_emu, c);
+                    case AFD_GET_ADDRESS:
+                        return this->ioctl_get_address(win_emu, c);
+                    case AFD_GET_REMOTE_ADDRESS:
+                        return this->ioctl_get_remote_address(win_emu, c);
+                    case AFD_GET_CONTEXT:
+                        return this->ioctl_get_context(win_emu, c);
+                    case AFD_EVENT_SELECT:
+                        return this->ioctl_event_select(win_emu, c);
+                    case AFD_ENUM_NETWORK_EVENTS:
+                        return this->ioctl_enum_network_events(win_emu, c);
+                    case AFD_SET_CONTEXT:
+                        this->update_shared_info(win_emu, c);
+                        return STATUS_SUCCESS;
+                    case AFD_SET_INFORMATION:
+                        return this->ioctl_set_information(win_emu, c);
+                    case AFD_ADDRESS_LIST_QUERY:
+                        return ioctl_address_list_query(win_emu, c);
+                    case AFD_GET_INFORMATION:
+                    case AFD_QUERY_HANDLES:
+                    case AFD_TRANSPORT_IOCTL:
+                    case AFD_PARTIAL_DISCONNECT:
+                        return STATUS_SUCCESS;
+                    default:
+                        win_emu.log.error("Unsupported AFD IOCTL: 0x%X (%u)\n", static_cast<uint32_t>(c.io_control_code),
+                                          static_cast<uint32_t>(request));
+                        return STATUS_NOT_SUPPORTED;
+                    }
                 }
                 catch (const unsupported_guest_address_family& error)
                 {
-                    win_emu.log.warn("Unsupported guest address family in AFD IOCTL 0x%X: %s\n",
-                                     static_cast<uint32_t>(c.io_control_code), error.what());
+                    win_emu.log.warn("Unsupported guest address family in AFD IOCTL 0x%X: %s\n", static_cast<uint32_t>(c.io_control_code),
+                                     error.what());
                     return STATUS_NOT_SUPPORTED;
                 }
             }

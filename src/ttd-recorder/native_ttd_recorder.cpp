@@ -88,7 +88,8 @@ namespace sogen::ttd
                 ++readable;
             }
             const disassembler decoder{};
-            const auto decoded = decoder.disassemble(cpu, cpu.reg<uint16_t>(x86_register::cs), std::span(bytes).first(readable), 1, address);
+            const auto decoded =
+                decoder.disassemble(cpu, cpu.reg<uint16_t>(x86_register::cs), std::span(bytes).first(readable), 1, address);
             return decoded.empty() ? 1 : static_cast<size_t>(decoded[0].size);
         }
 
@@ -166,21 +167,19 @@ namespace sogen::ttd
 
         if (header_.access_mask & static_cast<uint64_t>(access_kind::write))
         {
-            auto* hook = cpu_.hook_memory_write_data(
-                0, UINT64_MAX,
-                [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
-                    append_data(access_kind::write, address, data);
-                });
+            auto* hook = cpu_.hook_memory_write_data(0, UINT64_MAX,
+                                                     [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                                                         append_data(access_kind::write, address, data);
+                                                     });
             write_hook_ = scoped_hook(cpu_, hook);
             cpu_.hook_reads_no_cpu_state(hook);
         }
         if (header_.access_mask & static_cast<uint64_t>(access_kind::read))
         {
-            auto* hook = cpu_.hook_memory_read_data(
-                0, UINT64_MAX,
-                [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
-                    append_data(access_kind::read, address, data);
-                });
+            auto* hook = cpu_.hook_memory_read_data(0, UINT64_MAX,
+                                                    [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                                                        append_data(access_kind::read, address, data);
+                                                    });
             read_hook_ = scoped_hook(cpu_, hook);
             cpu_.hook_reads_no_cpu_state(hook);
         }
@@ -243,8 +242,8 @@ namespace sogen::ttd
         access_event event{.step = position_, .ip = address, .address = address, .size = size, .kind = access_kind::execute};
         if (snapshots_registers_)
         {
-            const auto changed = register_snapshots_.empty() || host_changed_memory_ ||
-                                 cpu_.get_register_generation() != snapshot_register_generation_;
+            const auto changed =
+                register_snapshots_.empty() || host_changed_memory_ || cpu_.get_register_generation() != snapshot_register_generation_;
             const auto due = !register_snapshots_.empty() && position_ - 1 - register_snapshots_.back().step >= register_snapshot_interval;
             if (changed || (due && at_block_start_))
             {
@@ -528,8 +527,7 @@ namespace sogen::ttd
         checkpoints_.push_back({.step = step, .base = index - distance});
         checkpoint_compressor_.submit_job(index, [state, base = base_states_[level], between = std::move(between)] {
             const auto reference = extended_reference(*base, between);
-            return utils::compression::zstd::compress_with_reference(*state,
-                                                                      reference.empty() ? std::span(*base) : std::span(reference));
+            return utils::compression::zstd::compress_with_reference(*state, reference.empty() ? std::span(*base) : std::span(reference));
         });
         std::fill_n(base_states_.begin(), level + 1, state);
         write_compressed(false);
@@ -831,9 +829,8 @@ namespace sogen::ttd
 
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
-            section_entry{.type = section_type::checkpoint_table,
-                          .offset = append_to_file(bytes_of(checkpoints_)),
-                          .size = checkpoints_.size()},
+            section_entry{
+                .type = section_type::checkpoint_table, .offset = append_to_file(bytes_of(checkpoints_)), .size = checkpoints_.size()},
             section_entry{.type = section_type::page_index, .offset = append_to_file(bytes_of(page_blocks)), .size = page_blocks.size()},
             section_entry{.type = section_type::code_table, .offset = append_to_file(code), .size = code.size()},
             section_entry{.type = section_type::bulk_table, .offset = append_to_file(bytes_of(bulk_table_)), .size = bulk_table_.size()},
@@ -847,18 +844,13 @@ namespace sogen::ttd
             section_entry{.type = section_type::module_machines, .offset = append_to_file(machines), .size = machines.size()},
             section_entry{.type = section_type::thread_stacks, .offset = append_to_file(stacks), .size = stacks.size()},
             section_entry{.type = section_type::memory_regions, .offset = append_to_file(regions), .size = regions.size()},
-            section_entry{.type = section_type::syscall_registers,
-                          .offset = append_to_file(syscall_registers),
-                          .size = syscall_registers.size()},
-            section_entry{.type = section_type::process_images,
-                          .offset = append_to_file(process_images),
-                          .size = process_images.size()},
-            section_entry{.type = section_type::native_replay_delta_inputs,
-                          .offset = append_to_file(replay_inputs),
-                          .size = replay_inputs.size()},
-            section_entry{.type = section_type::native_network_events,
-                          .offset = append_to_file(network_events),
-                          .size = network_events.size()},
+            section_entry{
+                .type = section_type::syscall_registers, .offset = append_to_file(syscall_registers), .size = syscall_registers.size()},
+            section_entry{.type = section_type::process_images, .offset = append_to_file(process_images), .size = process_images.size()},
+            section_entry{
+                .type = section_type::native_replay_delta_inputs, .offset = append_to_file(replay_inputs), .size = replay_inputs.size()},
+            section_entry{
+                .type = section_type::native_network_events, .offset = append_to_file(network_events), .size = network_events.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

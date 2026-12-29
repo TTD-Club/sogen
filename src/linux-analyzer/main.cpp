@@ -71,10 +71,8 @@ namespace sogen
 
         uint64_t recorded_kinds(const cli_options& options)
         {
-            const auto writes = static_cast<uint64_t>(ttd::access_kind::write) |
-                                static_cast<uint64_t>(ttd::access_kind::host_write);
-            return (options.ttd_no_reads ? 0 : static_cast<uint64_t>(ttd::access_kind::read)) |
-                   (options.ttd_no_writes ? 0 : writes) |
+            const auto writes = static_cast<uint64_t>(ttd::access_kind::write) | static_cast<uint64_t>(ttd::access_kind::host_write);
+            return (options.ttd_no_reads ? 0 : static_cast<uint64_t>(ttd::access_kind::read)) | (options.ttd_no_writes ? 0 : writes) |
                    (options.ttd_no_execute ? 0 : static_cast<uint64_t>(ttd::access_kind::execute));
         }
 
@@ -150,8 +148,7 @@ namespace sogen
                 uint32_t name_size{};
                 uint64_t iovecs{};
                 uint64_t iovec_count{};
-                if (cpu.try_read_memory(message, &name, sizeof(name)) &&
-                    cpu.try_read_memory(message + 8, &name_size, sizeof(name_size)) &&
+                if (cpu.try_read_memory(message, &name, sizeof(name)) && cpu.try_read_memory(message + 8, &name_size, sizeof(name_size)) &&
                     cpu.try_read_memory(message + 16, &iovecs, sizeof(iovecs)) &&
                     cpu.try_read_memory(message + 24, &iovec_count, sizeof(iovec_count)))
                 {
@@ -165,13 +162,12 @@ namespace sogen
             }
             case LINUX_SYS_poll:
             case LINUX_SYS_ppoll:
-                hash.add_memory(cpu.reg<uint64_t>(x86_register::rdi),
-                                std::min<uint64_t>(cpu.reg<uint64_t>(x86_register::rsi), 1024) * 8);
+                hash.add_memory(cpu.reg<uint64_t>(x86_register::rdi), std::min<uint64_t>(cpu.reg<uint64_t>(x86_register::rsi), 1024) * 8);
                 break;
             case LINUX_SYS_select:
             case LINUX_SYS_pselect6:
-                for (const auto address : {cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx),
-                                           cpu.reg<uint64_t>(x86_register::r10)})
+                for (const auto address :
+                     {cpu.reg<uint64_t>(x86_register::rsi), cpu.reg<uint64_t>(x86_register::rdx), cpu.reg<uint64_t>(x86_register::r10)})
                 {
                     if (address != 0)
                     {
@@ -228,64 +224,60 @@ namespace sogen
             std::vector<native_memory_region> regions{};
             for (const auto& region : memory.get_mapped_region_infos())
             {
-                regions.push_back({.address = region.start,
-                                   .size = region.length,
-                                   .protection = protection(region.permissions)});
+                regions.push_back({.address = region.start, .size = region.length, .protection = protection(region.permissions)});
             }
             return regions;
         }
+
         std::filesystem::path process_trace_path(const std::filesystem::path& root_trace, const uint32_t process_id)
         {
             auto name = root_trace.stem().string() + ".pid-" + std::to_string(process_id) + root_trace.extension().string();
             return root_trace.parent_path() / name;
         }
 
-
         void run_recording(linux_emulator& emu, const cli_options& options, const std::filesystem::path& trace_path,
                            const std::shared_ptr<network::native_network_reporter>& network_reporter,
                            const std::shared_ptr<network::native_pcap_writer>& network_pcap)
         {
             const auto trace_start_ticks = emu.clock().ticks();
-            ttd::native_recorder recorder(
-                emu.emu(), trace_path,
-                {.access_mask = recorded_kinds(options),
-                 .manifest = {{"platform", "linux"},
-                              {"architecture", "x86_64"},
-                              {"syscall_abi", "linux-x86_64"},
-                              {"executable", emu.process.executable_path},
-                              {"emulation_root", options.emulation_root.string()},
-                              {"memory_protection", "posix-rwx-bits"},
-                              {"trace_scope", "process"},
-                              {"process_id", std::to_string(emu.process.pid)},
-                              {"parent_process_id", std::to_string(emu.process.ppid)},
-                              {"process_trace_naming", "pid-sidecar-v1"},
-                              {"process_creation", "fork-pid-sidecars"},
-                              {"process_images", "native-v1"},
-                              {"user_id", std::to_string(emu.process.uid)},
-                              {"group_id", std::to_string(emu.process.gid)},
-                              {"network", std::string(network::to_string(options.network_mode))},
-                              {"network_events", "native-network-v1"},
-                              {"input_fingerprint", "native-x64-v2"},
-                              {"replay", "deterministic-v1"},
-                              {"nondeterministic_inputs", "native-inputs-v1"},
-                              {"checkpoint_state", "linux-complete-v1"},
-                              {"clock", options.virtual_clock_rate ? "instruction-virtual-v1" : "host"},
-                              {"virtual_clock_rate", std::to_string(options.virtual_clock_rate)},
-                              {"virtual_clock_limit_seconds", std::to_string(options.max_virtual_seconds)},
-                              {"virtual_clock_start_ticks", std::to_string(trace_start_ticks)}},
-                 .save_state = [&emu] { return save_checkpoint(emu); },
-                 .current_thread =
-                     [&emu]() -> std::optional<ttd::native_thread_info> {
-                         const auto* thread = emu.current_thread();
-                         if (!thread)
-                         {
-                             return std::nullopt;
-                         }
-                         return ttd::native_thread_info{.id = thread->tid,
-                                                        .name = "tid-" + std::to_string(thread->tid),
-                                                        .stack_base = thread->stack_base + thread->stack_size,
-                                                        .stack_limit = thread->stack_base};
-                     }});
+            ttd::native_recorder recorder(emu.emu(), trace_path,
+                                          {.access_mask = recorded_kinds(options),
+                                           .manifest = {{"platform", "linux"},
+                                                        {"architecture", "x86_64"},
+                                                        {"syscall_abi", "linux-x86_64"},
+                                                        {"executable", emu.process.executable_path},
+                                                        {"emulation_root", options.emulation_root.string()},
+                                                        {"memory_protection", "posix-rwx-bits"},
+                                                        {"trace_scope", "process"},
+                                                        {"process_id", std::to_string(emu.process.pid)},
+                                                        {"parent_process_id", std::to_string(emu.process.ppid)},
+                                                        {"process_trace_naming", "pid-sidecar-v1"},
+                                                        {"process_creation", "fork-pid-sidecars"},
+                                                        {"process_images", "native-v1"},
+                                                        {"user_id", std::to_string(emu.process.uid)},
+                                                        {"group_id", std::to_string(emu.process.gid)},
+                                                        {"network", std::string(network::to_string(options.network_mode))},
+                                                        {"network_events", "native-network-v1"},
+                                                        {"input_fingerprint", "native-x64-v2"},
+                                                        {"replay", "deterministic-v1"},
+                                                        {"nondeterministic_inputs", "native-inputs-v1"},
+                                                        {"checkpoint_state", "linux-complete-v1"},
+                                                        {"clock", options.virtual_clock_rate ? "instruction-virtual-v1" : "host"},
+                                                        {"virtual_clock_rate", std::to_string(options.virtual_clock_rate)},
+                                                        {"virtual_clock_limit_seconds", std::to_string(options.max_virtual_seconds)},
+                                                        {"virtual_clock_start_ticks", std::to_string(trace_start_ticks)}},
+                                           .save_state = [&emu] { return save_checkpoint(emu); },
+                                           .current_thread = [&emu]() -> std::optional<ttd::native_thread_info> {
+                                               const auto* thread = emu.current_thread();
+                                               if (!thread)
+                                               {
+                                                   return std::nullopt;
+                                               }
+                                               return ttd::native_thread_info{.id = thread->tid,
+                                                                              .name = "tid-" + std::to_string(thread->tid),
+                                                                              .stack_base = thread->stack_base + thread->stack_size,
+                                                                              .stack_limit = thread->stack_base};
+                                           }});
 
             const auto add_process_image = [&emu, &recorder] {
                 recorder.add_process_image({
@@ -338,34 +330,32 @@ namespace sogen
                         return emu.memory.try_read_memory(address, data, size);
                     });
             }
-            const auto capture_executable_region =
-                [&emu, &recorder, &memory_artifacts](const uint64_t address, const size_t size,
-                                                    const memory_permission permissions, const std::string& trigger) {
-                    if (!memory_artifacts || !is_executable(permissions))
+            const auto capture_executable_region = [&emu, &recorder, &memory_artifacts](const uint64_t address, const size_t size,
+                                                                                        const memory_permission permissions,
+                                                                                        const std::string& trigger) {
+                if (!memory_artifacts || !is_executable(permissions))
+                {
+                    return;
+                }
+                const auto end = address + size;
+                for (const auto& region : emu.memory.get_mapped_region_infos())
+                {
+                    if (region.start >= end || address >= region.start + region.length || !is_executable(region.permissions))
                     {
-                        return;
+                        continue;
                     }
-                    const auto end = address + size;
-                    for (const auto& region : emu.memory.get_mapped_region_infos())
-                    {
-                        if (region.start >= end || address >= region.start + region.length || !is_executable(region.permissions))
-                        {
-                            continue;
-                        }
-                        memory_artifacts->capture_region(
-                            {.address = region.start,
-                             .size = region.length,
-                             .protection = protection(region.permissions)},
-                            trigger, recorder.position(), address, size);
-                    }
-                };
+                    memory_artifacts->capture_region(
+                        {.address = region.start, .size = region.length, .protection = protection(region.permissions)}, trigger,
+                        recorder.position(), address, size);
+                }
+            };
 
             for (const auto& module : emu.mod_manager.get_modules() | std::views::values)
             {
                 recorder.add_module(module_info(module));
             }
-            const auto module_callback = emu.on_module_load.add(
-                [&recorder](linux_mapped_module& module) { recorder.add_module(module_info(module)); });
+            const auto module_callback =
+                emu.on_module_load.add([&recorder](linux_mapped_module& module) { recorder.add_module(module_info(module)); });
             const auto unload_callback =
                 emu.on_module_unload.add([&recorder](linux_mapped_module& module) { recorder.remove_module(module.image_base); });
             for (const auto& region : emu.memory.get_mapped_region_infos())
@@ -373,16 +363,14 @@ namespace sogen
                 recorder.add_initial_memory_region(
                     {.address = region.start, .size = region.length, .protection = protection(region.permissions)});
             }
-            const auto allocate_callback = emu.memory.add_memory_allocate_callback(
-                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
-                                                       const memory_permission permissions, bool) {
-                    recorder.memory_changed(
-                        {.address = address, .size = size, .protection = protection(permissions), .mapped = true});
+            const auto allocate_callback =
+                emu.memory.add_memory_allocate_callback([&recorder, &capture_executable_region](const uint64_t address, const size_t size,
+                                                                                                const memory_permission permissions, bool) {
+                    recorder.memory_changed({.address = address, .size = size, .protection = protection(permissions), .mapped = true});
                     capture_executable_region(address, size, permissions, "executable_allocation");
                 });
             const auto protect_callback = emu.memory.add_memory_protect_callback(
-                [&recorder, &capture_executable_region](const uint64_t address, const size_t size,
-                                                       const memory_permission permissions) {
+                [&recorder, &capture_executable_region](const uint64_t address, const size_t size, const memory_permission permissions) {
                     recorder.memory_changed({.address = address,
                                              .size = size,
                                              .protection = protection(permissions),
@@ -390,13 +378,10 @@ namespace sogen
                                              .change = ttd::native_replay_effect_kind::protect});
                     capture_executable_region(address, size, permissions, "executable_protection");
                 });
-            const auto release_callback = emu.memory.add_memory_release_callback(
-                [&recorder](const uint64_t address, const size_t size) {
-                    recorder.memory_changed({.address = address,
-                                             .size = size,
-                                             .mapped = false,
-                                             .change = ttd::native_replay_effect_kind::unmap});
-                });
+            const auto release_callback = emu.memory.add_memory_release_callback([&recorder](const uint64_t address, const size_t size) {
+                recorder.memory_changed(
+                    {.address = address, .size = size, .mapped = false, .change = ttd::native_replay_effect_kind::unmap});
+            });
 
             std::optional<instruction_hook_continuation> deferred_input{};
             const auto finish_input = [&emu, &recorder](const instruction_hook_continuation continuation) {
@@ -414,8 +399,8 @@ namespace sogen
             emu.on_syscall_return = [&emu, &recorder](uint64_t, std::string_view) {
                 recorder.leave_syscall(emu.emu().reg<uint64_t>(x86_register::rax));
             };
-            emu.on_syscall_complete = [&emu, &deferred_input, &finish_input](
-                                          uint64_t, std::string_view, const instruction_hook_continuation continuation) {
+            emu.on_syscall_complete = [&emu, &deferred_input, &finish_input](uint64_t, std::string_view,
+                                                                             const instruction_hook_continuation continuation) {
                 if (emu.has_deferred_syscall_operation())
                 {
                     deferred_input = continuation;
@@ -433,22 +418,17 @@ namespace sogen
                 finish_input(instruction_hook_continuation::finalized_instruction_pointer);
                 deferred_input.reset();
             };
-            [[maybe_unused]] const auto timestamp_hooks =
-                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
-                    auto& cpu = emu.emu();
-                    const auto call = static_cast<uint64_t>(rdtscp);
-                    recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call,
-                                         ttd::native_input_hasher{cpu, call}.value());
-                    ttd::write_timestamp_counter(cpu, rdtscp,
-                                                 emu.clock().is_virtual() ? emu.clock().elapsed_nanoseconds()
-                                                                          : emu.clock().monotonic_nanoseconds());
-                    recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction),
-                                          save_replay_state(emu));
-                    return instruction_hook_continuation::skip_instruction;
-                });
+            [[maybe_unused]] const auto timestamp_hooks = ttd::hook_timestamp_inputs(emu.emu(), [&emu, &recorder](const bool rdtscp) {
+                auto& cpu = emu.emu();
+                const auto call = static_cast<uint64_t>(rdtscp);
+                recorder.begin_input(ttd::native_replay_input_kind::timestamp_counter, call, ttd::native_input_hasher{cpu, call}.value());
+                ttd::write_timestamp_counter(
+                    cpu, rdtscp, emu.clock().is_virtual() ? emu.clock().elapsed_nanoseconds() : emu.clock().monotonic_nanoseconds());
+                recorder.finish_input(static_cast<uint8_t>(instruction_hook_continuation::skip_instruction), save_replay_state(emu));
+                return instruction_hook_continuation::skip_instruction;
+            });
             emu.on_fork = [&options, network_reporter, network_pcap](linux_emulator& child) {
-                run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid),
-                              network_reporter, network_pcap);
+                run_recording(child, options, process_trace_path(options.ttd_record, child.process.pid), network_reporter, network_pcap);
             };
 
             if (!options.ttd_checkpoint_interval && !emu.clock().is_virtual())
@@ -504,15 +484,14 @@ namespace sogen
             const auto trace_end_ticks = emu.clock().ticks();
             const auto trace_elapsed_ticks = trace_end_ticks - trace_start_ticks;
             const auto clock_frequency = emu.clock().frequency();
-            const auto trace_elapsed_ns =
-                clock_frequency ? (trace_elapsed_ticks / clock_frequency) * 1'000'000'000 +
-                                      (trace_elapsed_ticks % clock_frequency) * 1'000'000'000 / clock_frequency
-                                : 0;
+            const auto trace_elapsed_ns = clock_frequency ? (trace_elapsed_ticks / clock_frequency) * 1'000'000'000 +
+                                                                (trace_elapsed_ticks % clock_frequency) * 1'000'000'000 / clock_frequency
+                                                          : 0;
             recorder.set_manifest("virtual_clock_end_ticks", std::to_string(trace_end_ticks));
             recorder.set_manifest("virtual_clock_elapsed_ns", std::to_string(trace_elapsed_ns));
             recorder.finish();
-            std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(),
-                        recorder.event_count(), trace_path.string().c_str());
+            std::printf("TTD recorded %" PRIu64 " instructions and %" PRIu64 " events to %s\n", recorder.position(), recorder.event_count(),
+                        trace_path.string().c_str());
             std::printf("Process %u exit status: %d\n", emu.process.pid, emu.process.exit_status.value_or(-1));
         }
 
@@ -543,8 +522,8 @@ namespace sogen
             if (!applied)
             {
                 auto detail = std::string{"Linux TTD replay could not apply recorded memory effect kind "} +
-                              std::to_string(static_cast<uint8_t>(effect.kind)) + " at " +
-                              std::to_string(effect.address) + " with size " + std::to_string(effect.size);
+                              std::to_string(static_cast<uint8_t>(effect.kind)) + " at " + std::to_string(effect.address) + " with size " +
+                              std::to_string(effect.size);
                 if (const auto mapped = emu.memory.get_region_info(effect.address))
                 {
                     detail += "; existing region starts at " + std::to_string(mapped->start) + " with size " +
@@ -571,27 +550,25 @@ namespace sogen
             emu.deserialize_ttd_checkpoint(initial_state);
 
             ttd::native_replayer replayer(
-                recorded,
-                {.position = [&emu] { return emu.get_executed_instructions(); },
-                 .apply_effect = [&emu](const ttd::native_replay_effect& effect) { apply_replay_effect(emu, effect); },
-                 .restore_state =
-                     [&emu](const std::span<const std::byte> state) {
-                         utils::buffer_deserializer input_state{state};
-                         emu.deserialize_ttd_replay_state(input_state);
-                         if (input_state.get_remaining_size() != 0)
-                         {
-                             throw std::runtime_error("Linux TTD replay input has trailing state");
-                         }
-                     }});
+                recorded, {.position = [&emu] { return emu.get_executed_instructions(); },
+                           .apply_effect = [&emu](const ttd::native_replay_effect& effect) { apply_replay_effect(emu, effect); },
+                           .restore_state =
+                               [&emu](const std::span<const std::byte> state) {
+                                   utils::buffer_deserializer input_state{state};
+                                   emu.deserialize_ttd_replay_state(input_state);
+                                   if (input_state.get_remaining_size() != 0)
+                                   {
+                                       throw std::runtime_error("Linux TTD replay input has trailing state");
+                                   }
+                               }});
             emu.on_syscall = [&emu, &replayer](const uint64_t id, std::string_view) {
                 return replayer.consume(ttd::native_replay_input_kind::syscall, id, input_fingerprint(emu, id));
             };
-            [[maybe_unused]] const auto timestamp_hooks =
-                ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
-                    const auto call = static_cast<uint64_t>(rdtscp);
-                    return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
-                                            ttd::native_input_hasher{emu.emu(), call}.value());
-                });
+            [[maybe_unused]] const auto timestamp_hooks = ttd::hook_timestamp_inputs(emu.emu(), [&emu, &replayer](const bool rdtscp) {
+                const auto call = static_cast<uint64_t>(rdtscp);
+                return replayer.consume(ttd::native_replay_input_kind::timestamp_counter, call,
+                                        ttd::native_input_hasher{emu.emu(), call}.value());
+            });
             emu.on_fork = [](linux_emulator&) { throw std::runtime_error("Linux TTD replay executed an unrecorded fork"); };
 
             for (const auto& checkpoint : recorded.checkpoints())
@@ -646,10 +623,8 @@ namespace sogen
         app.add_option("--ttd-replay", opts.ttd_replay, "Deterministically replay a native Sogen TTD trace");
         app.add_option("--ttd-checkpoint-interval", opts.ttd_checkpoint_interval, "Instructions between TTD checkpoints");
         app.add_option("--ttd-max-instructions", opts.ttd_max_instructions, "Stop TTD recording after this many instructions");
-        app.add_option("--virtual-clock-rate", opts.virtual_clock_rate,
-                       "Guest instructions per virtual second; zero uses host clocks");
-        app.add_option("--ttd-max-virtual-seconds", opts.max_virtual_seconds,
-                       "Stop TTD recording at this virtual process-tree time");
+        app.add_option("--virtual-clock-rate", opts.virtual_clock_rate, "Guest instructions per virtual second; zero uses host clocks");
+        app.add_option("--ttd-max-virtual-seconds", opts.max_virtual_seconds, "Stop TTD recording at this virtual process-tree time");
         app.add_flag("--ttd-no-read-trace", opts.ttd_no_reads, "Do not record memory reads");
         app.add_flag("--ttd-no-write-trace", opts.ttd_no_writes, "Do not record memory writes");
         app.add_flag("--ttd-no-execute-trace", opts.ttd_no_execute, "Do not record instruction execution");
@@ -657,8 +632,7 @@ namespace sogen
         app.add_option("--memory-dump-max-bytes", opts.memory_dump_max_bytes, "Maximum bytes in one allocation capture");
         app.add_option("--memory-dump-process-max-bytes", opts.memory_dump_process_max_bytes,
                        "Maximum bytes in one process-memory capture");
-        app.add_option("--memory-dump-total-max-bytes", opts.memory_dump_total_max_bytes,
-                       "Maximum memory-capture bytes for one process");
+        app.add_option("--memory-dump-total-max-bytes", opts.memory_dump_total_max_bytes, "Maximum memory-capture bytes for one process");
         app.add_flag("--process-memory-dump", opts.process_memory_dump, "Capture mapped process memory at analysis end");
         std::string network_mode{network::to_string(opts.network_mode)};
         std::string dns_proxy{};
@@ -768,7 +742,6 @@ namespace sogen
             utils::interupt_handler interrupt_guard{[&] { linux_emu.stop(); }};
 #endif
 
-
             if (opts.use_gdb)
             {
                 const auto address = network::address{"127.0.0.1", 28960};
@@ -788,16 +761,15 @@ namespace sogen
                     const auto network_reporter = opts.network_report.empty()
                                                       ? std::shared_ptr<network::native_network_reporter>{}
                                                       : std::make_shared<network::native_network_reporter>(opts.network_report);
-                    const auto network_pcap = opts.network_pcap.empty()
-                                                  ? std::shared_ptr<network::native_pcap_writer>{}
-                                                  : std::make_shared<network::native_pcap_writer>(opts.network_pcap);
+                    const auto network_pcap = opts.network_pcap.empty() ? std::shared_ptr<network::native_pcap_writer>{}
+                                                                        : std::make_shared<network::native_pcap_writer>(opts.network_pcap);
                     run_recording(linux_emu, opts, opts.ttd_record, network_reporter, network_pcap);
                 }
                 catch (...)
                 {
                     std::fprintf(stderr, "Emulation stopped at RIP 0x%" PRIx64 " on TID %u (%s)\n",
-                                 linux_emu.emu().reg<uint64_t>(x86_register::rip),
-                                 linux_emu.current_thread_id().value_or(0), linux_emu.last_stop_detail().c_str());
+                                 linux_emu.emu().reg<uint64_t>(x86_register::rip), linux_emu.current_thread_id().value_or(0),
+                                 linux_emu.last_stop_detail().c_str());
                     throw;
                 }
             }

@@ -47,11 +47,10 @@ namespace sogen
             {
                 return false;
             }
-            return std::all_of(entry.file_suffix.begin(), entry.file_suffix.begin() + static_cast<ptrdiff_t>(length),
-                               [](const char value) {
-                                   return value == '.' || value == '_' || value == '-' || (value >= '0' && value <= '9') ||
-                                          (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
-                               });
+            return std::all_of(entry.file_suffix.begin(), entry.file_suffix.begin() + static_cast<ptrdiff_t>(length), [](const char value) {
+                return value == '.' || value == '_' || value == '-' || (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
+                       (value >= 'a' && value <= 'z');
+            });
         }
 
         std::vector<uint16_t> read_u16_array(std::ifstream& file, const uint64_t offset, const size_t count)
@@ -110,11 +109,8 @@ namespace sogen
                                         ? read_value<uint32_t>(main_file, dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET)
                                         : 0;
         const auto has_dynamic_region = header_size >= dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET + sizeof(uint64_t);
-        const auto dynamic_data_offset =
-            has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_OFFSET_OFFSET) : 0;
-        const auto dynamic_data_size =
-            has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET) : 0;
-
+        const auto dynamic_data_offset = has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_OFFSET_OFFSET) : 0;
+        const auto dynamic_data_size = has_dynamic_region ? read_value<uint64_t>(main_file, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET) : 0;
 
         bool has_suffixes = false;
         if (subcache_count != 0)
@@ -127,15 +123,14 @@ namespace sogen
             std::string suffix{};
             if (has_suffixes)
             {
-                const auto entry =
-                    read_value<dyld_cache::subcache_entry>(this->files_.front(),
-                                                           subcache_offset + (i * sizeof(dyld_cache::subcache_entry)));
+                const auto entry = read_value<dyld_cache::subcache_entry>(this->files_.front(),
+                                                                          subcache_offset + (i * sizeof(dyld_cache::subcache_entry)));
                 suffix.assign(entry.file_suffix.data(), strnlen(entry.file_suffix.data(), entry.file_suffix.size()));
             }
             else
             {
-                (void)read_value<dyld_cache::legacy_subcache_entry>(
-                    this->files_.front(), subcache_offset + (i * sizeof(dyld_cache::legacy_subcache_entry)));
+                (void)read_value<dyld_cache::legacy_subcache_entry>(this->files_.front(),
+                                                                    subcache_offset + (i * sizeof(dyld_cache::legacy_subcache_entry)));
                 suffix = "." + std::to_string(i + 1);
             }
 

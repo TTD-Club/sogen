@@ -9,6 +9,7 @@
 #include <span>
 
 #include <vector>
+
 namespace sogen::ttd
 {
     struct native_replayer_settings

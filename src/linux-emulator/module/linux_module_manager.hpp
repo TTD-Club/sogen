@@ -28,7 +28,6 @@ namespace sogen
         utils::callback_list<void(linux_mapped_module&)> on_module_load{};
         utils::callback_list<void(linux_mapped_module&)> on_module_unload{};
 
-
         // IRELATIVE relocations collected during ELF loading, to be resolved by running
         // each resolver function in the emulator before starting execution.
         std::vector<elf_irelative_entry> irelative_entries{};
@@ -38,7 +37,6 @@ namespace sogen
         linux_mapped_module* record_runtime_module_mapping(const std::filesystem::path& path, uint64_t mapped_address,
                                                            uint64_t file_offset);
         void clear();
-
 
         // Load all DT_NEEDED dependencies of already-loaded modules recursively.
         // Uses DT_RPATH, DT_RUNPATH, configured library paths, and emulation root standard directories.

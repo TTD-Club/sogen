@@ -733,8 +733,8 @@ namespace sogen
         {
             this->setup_completed_ = true;
             this->initialize_process_manager();
-
         }
+
         // Process-manager/debugger requests can mutate registers and kernel objects outside guest execution. A recorder
         // installs this callback to preserve those inputs for standalone replay.
         void set_external_state_change_callback(std::function<void()> callback)
@@ -785,6 +785,7 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+
         uint64_t virtual_time_ticks() const
         {
             return this->executed_instructions_ + this->idle_ticks_;
@@ -799,7 +800,6 @@ namespace sogen
         {
             this->virtual_time_limit_ticks_ = ticks;
         }
-
 
         bool uses_instruction_precision() const
         {
@@ -900,8 +900,7 @@ namespace sogen
         // Also tells where in the buffer the memory manager's state (serialize_memory_state) begins.
         void serialize(utils::buffer_serializer& buffer, size_t& memory_offset) const;
         // Also reports the half-open range holding committed-memory contents, for deriving the exact state without them.
-        void serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
-                       std::pair<size_t, size_t>& memory_contents_range) const;
+        void serialize(utils::buffer_serializer& buffer, size_t& memory_offset, std::pair<size_t, size_t>& memory_contents_range) const;
         void deserialize(utils::buffer_deserializer& buffer);
 
         // The same state without the contents of committed guest memory, which a restore takes from `pages`.

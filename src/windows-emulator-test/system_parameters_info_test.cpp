@@ -1346,10 +1346,9 @@ namespace sogen::test
                 this->emu.memory.set_memory(this->out, 0, size);
                 this->emu.memory.write_memory(this->out, size);
                 EXPECT_TRUE(this->query(action, param, this->out)) << action;
-                const auto meaningful_size =
-                    action == spi_get_soundsentry
-                        ? offsetof(EMU_SOUNDSENTRY, iWindowsEffectOrdinal) + sizeof(EMU_SOUNDSENTRY::iWindowsEffectOrdinal)
-                        : size;
+                const auto meaningful_size = action == spi_get_soundsentry ? offsetof(EMU_SOUNDSENTRY, iWindowsEffectOrdinal) +
+                                                                                 sizeof(EMU_SOUNDSENTRY::iWindowsEffectOrdinal)
+                                                                           : size;
                 append(this->out, meaningful_size);
             }
 

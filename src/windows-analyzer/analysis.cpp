@@ -360,8 +360,7 @@ namespace sogen
         }
 
         void handle_process_create(const analysis_context& c, const uint32_t process_id, const uint32_t thread_id,
-                                   const std::string_view image_path, const std::string_view command_line,
-                                   const bool suspended)
+                                   const std::string_view image_path, const std::string_view command_line, const bool suspended)
         {
             c.emit_observation<process_create_event>([&](auto& event) {
                 event.created_process_id = process_id;
@@ -942,8 +941,7 @@ namespace sogen
                     }
 
                     const auto sym = watched_module->imports.find(address);
-                    if (sym == watched_module->imports.end() ||
-                        sym->second.module_index >= watched_module->imported_modules.size())
+                    if (sym == watched_module->imports.end() || sym->second.module_index >= watched_module->imported_modules.size())
                     {
                         return;
                     }
@@ -978,8 +976,7 @@ namespace sogen
                     }
 
                     const auto sym = watched_module->imports.find(address);
-                    if (sym == watched_module->imports.end() ||
-                        sym->second.module_index >= watched_module->imported_modules.size())
+                    if (sym == watched_module->imports.end() || sym->second.module_index >= watched_module->imported_modules.size())
                     {
                         return;
                     }

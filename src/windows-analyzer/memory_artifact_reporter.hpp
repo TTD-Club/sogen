@@ -20,6 +20,5 @@ namespace sogen
         bool capture_process{};
     };
 
-    std::unique_ptr<analysis_reporter> create_memory_artifact_reporter(
-        windows_emulator& emu, memory_artifact_reporter_options options);
+    std::unique_ptr<analysis_reporter> create_memory_artifact_reporter(windows_emulator& emu, memory_artifact_reporter_options options);
 } // namespace sogen

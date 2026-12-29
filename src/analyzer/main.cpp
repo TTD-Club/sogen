@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include <string_view>
+
 namespace sogen
 {
     int windows_main(int argc, char** argv);

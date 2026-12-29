@@ -1805,10 +1805,8 @@ namespace sogen::ttd
     }
 
     std::vector<std::byte> encode_page_checkpoint(const std::span<const std::byte> objects, const std::span<const uint64_t> pages,
-                                                  const std::span<const std::byte> contents,
-                                                  const std::span<const std::byte> base_objects,
-                                                  const std::span<const std::byte> bulk_reference, const int level,
-                                                  const unsigned workers)
+                                                  const std::span<const std::byte> contents, const std::span<const std::byte> base_objects,
+                                                  const std::span<const std::byte> bulk_reference, const int level, const unsigned workers)
     {
         constexpr size_t checkpoint_page_size = 4096;
         if (contents.size() != pages.size() * checkpoint_page_size)
@@ -2419,8 +2417,7 @@ namespace sogen::ttd
         {
             const auto external_delta = reader.varint();
             const auto thread_delta = reader.varint();
-            if (external_delta > UINT64_MAX - checkpoint.external_state_count ||
-                thread_delta > UINT64_MAX - checkpoint.thread_id_count)
+            if (external_delta > UINT64_MAX - checkpoint.external_state_count || thread_delta > UINT64_MAX - checkpoint.thread_id_count)
             {
                 throw std::runtime_error("Invalid TTD Windows replay checkpoint input");
             }
@@ -2440,8 +2437,7 @@ namespace sogen::ttd
         {
             const auto mapping_delta = reader.varint();
             const auto region_delta = reader.varint();
-            if (mapping_delta > UINT64_MAX - state.mapping_change_count ||
-                region_delta > UINT64_MAX - state.memory_region_count)
+            if (mapping_delta > UINT64_MAX - state.mapping_change_count || region_delta > UINT64_MAX - state.memory_region_count)
             {
                 throw std::runtime_error("Invalid TTD Windows replay external-state boundary");
             }

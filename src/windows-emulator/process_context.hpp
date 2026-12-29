@@ -288,7 +288,8 @@ namespace sogen
             utils::optional_function<void(emulator_thread& current_thread, emulator_thread& new_thread)> on_thread_switch{};
             utils::optional_function<void(emulator_thread& current_thread)> on_thread_set_name{};
             utils::optional_function<void(uint32_t process_id, uint32_t thread_id, std::string_view image_path,
-                                          std::string_view command_line, bool suspended)> on_process_create{};
+                                          std::string_view command_line, bool suspended)>
+                on_process_create{};
         };
 
         struct atom_entry
@@ -398,6 +399,7 @@ namespace sogen
         {
             this->thread_id_observer_ = std::move(callback);
         }
+
         void terminate_thread(windows_emulator& win_emu, emulator_thread& thread, NTSTATUS thread_exit_status);
         bool reply_to_sent_message(sent_window_message& message, uint64_t result);
 

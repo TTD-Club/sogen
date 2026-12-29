@@ -28,7 +28,6 @@ namespace sogen
         constexpr uint32_t pthread_priority_overcommit = 0x80000000;
         constexpr uint32_t thread_qos_legacy = 4;
 
-
         uint32_t priority_qos(const uint32_t priority)
         {
             const auto qos_bits = (priority >> 8) & 0xFF;
@@ -47,10 +46,9 @@ namespace sogen
         void clear_worker_registers(x86_64_emulator& emu)
         {
             constexpr std::array registers{
-                x86_register::rax, x86_register::rbx, x86_register::rcx, x86_register::rdx, x86_register::rsi,
-                x86_register::rdi, x86_register::rbp, x86_register::r8,  x86_register::r9,  x86_register::r10,
-                x86_register::r11, x86_register::r12, x86_register::r13, x86_register::r14, x86_register::r15,
-                x86_register::fs_base, x86_register::gs_base,
+                x86_register::rax, x86_register::rbx, x86_register::rcx, x86_register::rdx,     x86_register::rsi,     x86_register::rdi,
+                x86_register::rbp, x86_register::r8,  x86_register::r9,  x86_register::r10,     x86_register::r11,     x86_register::r12,
+                x86_register::r13, x86_register::r14, x86_register::r15, x86_register::fs_base, x86_register::gs_base,
             };
             for (const auto reg : registers)
             {
@@ -60,8 +58,8 @@ namespace sogen
     }
 
     bool macos_emulator::register_pthreads(const uint64_t thread_entry_point, const uint64_t workqueue_entry_point,
-                                           const uint64_t pthread_size, const uint32_t tsd_offset,
-                                           const uint32_t mach_thread_self_offset, const uint64_t stack_hint)
+                                           const uint64_t pthread_size, const uint32_t tsd_offset, const uint32_t mach_thread_self_offset,
+                                           const uint64_t stack_hint)
     {
         if (workqueue_entry_point == 0 || pthread_size == 0 || pthread_size > 64 * 1024 || tsd_offset >= pthread_size)
         {
@@ -140,8 +138,8 @@ namespace sogen
     {
         const auto pthread_size = page_align_up(this->workqueue_.pthread_size);
         const auto allocation_size = page_size + worker_stack_size + pthread_size;
-        const auto allocation = this->memory.allocate_memory(static_cast<size_t>(allocation_size), memory_permission::read_write,
-                                                             this->workqueue_.stack_hint);
+        const auto allocation =
+            this->memory.allocate_memory(static_cast<size_t>(allocation_size), memory_permission::read_write, this->workqueue_.stack_hint);
         if (allocation == 0 || !this->memory.protect_memory(allocation, page_size, memory_permission::none))
         {
             throw std::runtime_error("Unable to allocate macOS workqueue stack");
@@ -180,8 +178,7 @@ namespace sogen
 
         uint64_t event_list{};
         uint64_t stack_pointer = worker.pthread_self;
-        uint32_t flags = wq_flag_thread_newspi | wq_flag_thread_tsd_base_set | wq_flag_thread_prio_qos |
-                         priority_qos(request.priority);
+        uint32_t flags = wq_flag_thread_newspi | wq_flag_thread_tsd_base_set | wq_flag_thread_prio_qos | priority_qos(request.priority);
         int32_t event_count{};
         if (worker.initialized)
         {
@@ -226,8 +223,8 @@ namespace sogen
     {
         constexpr uint32_t pthread_start_custom = 0x01000000;
         constexpr uint32_t pthread_start_suspended = 0x20000000;
-        if (this->workqueue_.pthread_entry_point == 0 || (flags & pthread_start_custom) == 0 ||
-            (flags & pthread_start_suspended) != 0 || this->workqueue_.pthread_running || this->workqueue_.worker_running)
+        if (this->workqueue_.pthread_entry_point == 0 || (flags & pthread_start_custom) == 0 || (flags & pthread_start_suspended) != 0 ||
+            this->workqueue_.pthread_running || this->workqueue_.worker_running)
         {
             return std::nullopt;
         }
@@ -245,8 +242,9 @@ namespace sogen
         }
 
         this->workqueue_.pthread_thread = macos_pthread_thread{.id = id, .port = port, .pthread_self = pthread_self};
-        this->after_syscall(
-            [this, function, argument, stack, pthread_self, flags] { this->configure_pthread(function, argument, stack, pthread_self, flags); });
+        this->after_syscall([this, function, argument, stack, pthread_self, flags] {
+            this->configure_pthread(function, argument, stack, pthread_self, flags);
+        });
         return pthread_self;
     }
 
@@ -373,8 +371,7 @@ namespace sogen
         {
             return this->process_name;
         }
-        return (this->workqueue_.pthread_running ? "pthread-" : "workqueue-") +
-               std::to_string(this->workqueue_.current_thread_id);
+        return (this->workqueue_.pthread_running ? "pthread-" : "workqueue-") + std::to_string(this->workqueue_.current_thread_id);
     }
 
     void macos_emulator::reset_workqueue()

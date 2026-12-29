@@ -178,8 +178,7 @@ namespace sogen
             if (process_id != static_cast<int32_t>(c.emu_ref.identity.process_id))
             {
                 const uint64_t empty_size = 0;
-                if (old_length_pointer == 0 ||
-                    !c.emu.try_write_memory(old_length_pointer, &empty_size, sizeof(empty_size)))
+                if (old_length_pointer == 0 || !c.emu.try_write_memory(old_length_pointer, &empty_size, sizeof(empty_size)))
                 {
                     write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
                     return;
@@ -267,7 +266,6 @@ namespace sogen
                         get_macos_syscall_argument(c.emu, 3));
             return;
         }
-
 
         const auto& sysctls = named_sysctls();
         const auto entry = std::ranges::find(sysctls, mib, &named_sysctl::oid);

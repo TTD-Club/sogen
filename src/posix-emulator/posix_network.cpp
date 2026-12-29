@@ -113,16 +113,15 @@ namespace sogen
 #endif
     }
 
-    void posix_network::report(const posix_socket_state& socket, std::string action, const network::address* remote,
-                               const uint64_t bytes, const int error, const bool blocked,
-                               const std::span<const std::byte> payload) const
+    void posix_network::report(const posix_socket_state& socket, std::string action, const network::address* remote, const uint64_t bytes,
+                               const int error, const bool blocked, const std::span<const std::byte> payload) const
     {
         if (!this->on_event)
         {
             return;
         }
-        const auto dns_port = remote != nullptr ? remote->get_port() : static_cast<uint16_t>(
-            (socket.peer_port >> 8U) | (socket.peer_port << 8U));
+        const auto dns_port =
+            remote != nullptr ? remote->get_port() : static_cast<uint16_t>((socket.peer_port >> 8U) | (socket.peer_port << 8U));
         const auto hostname = (action == "send" || action == "sendto") && (dns_port == 53 || dns_port == 5353)
                                   ? network::dns_query_hostname(payload)
                                   : std::string{};
@@ -140,8 +139,8 @@ namespace sogen
         });
     }
 
-    int posix_network::connect(posix_socket_state& socket, const network::address& remote,
-                               const network::address* reported_remote, const bool allow_offline)
+    int posix_network::connect(posix_socket_state& socket, const network::address& remote, const network::address* reported_remote,
+                               const bool allow_offline)
     {
         const auto& intent = reported_remote != nullptr ? *reported_remote : remote;
         this->intended_remotes_.insert_or_assign(&socket, intent);
@@ -342,8 +341,7 @@ namespace sogen
 #endif
         const auto result = ::send(socket.host_socket, data.data(), data.size(), host_flags);
         const auto error = result < 0 ? errno : 0;
-        this->report(socket, "send", nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error,
-                     error == EACCES, data);
+        this->report(socket, "send", nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error, error == EACCES, data);
         errno = error;
         return result;
 #endif
@@ -373,8 +371,8 @@ namespace sogen
 #endif
     }
 
-    int64_t posix_network::send_to(posix_socket_state& socket, const network::address& remote,
-                                   const std::span<const std::byte> data, const int flags)
+    int64_t posix_network::send_to(posix_socket_state& socket, const network::address& remote, const std::span<const std::byte> data,
+                                   const int flags)
     {
         if (this->settings_.mode == network::native_network_mode::offline)
         {
@@ -400,18 +398,16 @@ namespace sogen
 #if defined(MSG_NOSIGNAL)
         host_flags |= MSG_NOSIGNAL;
 #endif
-        const auto result = ::sendto(socket.host_socket, data.data(), data.size(), host_flags,
-                                     &target.get_addr(), target.get_size());
+        const auto result = ::sendto(socket.host_socket, data.data(), data.size(), host_flags, &target.get_addr(), target.get_size());
         const auto error = result < 0 ? errno : 0;
-        this->report(socket, "sendto", &remote, result > 0 ? static_cast<uint64_t>(result) : 0, error,
-                     error == EACCES, data);
+        this->report(socket, "sendto", &remote, result > 0 ? static_cast<uint64_t>(result) : 0, error, error == EACCES, data);
         errno = error;
         return result;
 #endif
     }
 
-    int64_t posix_network::receive_from(posix_socket_state& socket, network::address& remote,
-                                        const std::span<std::byte> data, const int flags)
+    int64_t posix_network::receive_from(posix_socket_state& socket, network::address& remote, const std::span<std::byte> data,
+                                        const int flags)
     {
         const auto offline = this->is_offline(socket);
         if (offline || socket.host_socket < 0)
@@ -448,8 +444,8 @@ namespace sogen
             }
         }
         const auto received = result > 0 ? data.first(static_cast<size_t>(result)) : std::span<std::byte>{};
-        this->report(socket, "recvfrom", have_remote ? &remote : nullptr,
-                     result > 0 ? static_cast<uint64_t>(result) : 0, error, false, received);
+        this->report(socket, "recvfrom", have_remote ? &remote : nullptr, result > 0 ? static_cast<uint64_t>(result) : 0, error, false,
+                     received);
         errno = error;
         return result;
 #endif

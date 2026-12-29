@@ -16,8 +16,8 @@ namespace sogen
             linux_emulator make_process_emulator(const std::filesystem::path& executable)
             {
                 auto create_backend = [] { return create_x86_64_emulator(); };
-                return linux_emulator(create_backend, get_linux_emulation_root(), executable,
-                                      {executable.generic_string()}, default_envp());
+                return linux_emulator(create_backend, get_linux_emulation_root(), executable, {executable.generic_string()},
+                                      default_envp());
             }
         }
 
@@ -135,7 +135,9 @@ namespace sogen
             emulator.emu().reg(x86_register::rsi, static_cast<uint64_t>(sizeof(args)));
 
             constexpr uint64_t return_instruction_pointer = 0x12345678;
-            linux_syscall_context context{.emu_ref = emulator, .emu = emulator.emu(), .proc = emulator.process,
+            linux_syscall_context context{.emu_ref = emulator,
+                                          .emu = emulator.emu(),
+                                          .proc = emulator.process,
                                           .return_instruction_pointer = return_instruction_pointer};
             sys_clone3(context);
 

@@ -312,18 +312,16 @@ namespace sogen
         {
             return;
         }
-        const auto has_query_system_time = std::ranges::any_of(
-            exports, [](const exported_symbol& symbol) { return symbol.name == "NtQuerySystemTime"; });
+        const auto has_query_system_time =
+            std::ranges::any_of(exports, [](const exported_symbol& symbol) { return symbol.name == "NtQuerySystemTime"; });
         if (!has_query_system_time)
         {
             return;
         }
 
-        const auto before = std::ranges::find_if(syscalls, [](const auto& entry) {
-            return entry.second == "NtAccessCheckByTypeAndAuditAlarm";
-        });
-        const auto after =
-            std::ranges::find_if(syscalls, [](const auto& entry) { return entry.second == "NtWaitForMultipleObjects"; });
+        const auto before =
+            std::ranges::find_if(syscalls, [](const auto& entry) { return entry.second == "NtAccessCheckByTypeAndAuditAlarm"; });
+        const auto after = std::ranges::find_if(syscalls, [](const auto& entry) { return entry.second == "NtWaitForMultipleObjects"; });
         if (before == syscalls.end() || after == syscalls.end() || after->first != before->first + 2)
         {
             return;

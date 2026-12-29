@@ -273,8 +273,7 @@ namespace sogen
             }
             const auto value = time->QuadPart - WINDOWS_EPOCH_DIFFERENCE;
             return timespec{.tv_sec = static_cast<time_t>(value / HUNDRED_NANOSECONDS_IN_ONE_SECOND),
-                            .tv_nsec =
-                                static_cast<decltype(timespec::tv_nsec)>((value % HUNDRED_NANOSECONDS_IN_ONE_SECOND) * 100)};
+                            .tv_nsec = static_cast<decltype(timespec::tv_nsec)>((value % HUNDRED_NANOSECONDS_IN_ONE_SECOND) * 100)};
         };
         const std::array<timespec, 2> times{to_timespec(access_time), to_timespec(write_time)};
         return utimensat(AT_FDCWD, file_name.string().c_str(), times.data(), 0) == 0;

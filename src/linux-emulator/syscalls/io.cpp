@@ -40,7 +40,6 @@ namespace sogen
         constexpr int16_t LINUX_POLLNVAL = 0x0020;
         constexpr auto INFINITE_EPOLL_POLL_INTERVAL = std::chrono::milliseconds(10);
 
-
         void create_pipe(const linux_syscall_context& c, const uint64_t pipefd_addr, const int flags)
         {
             constexpr int LINUX_O_CLOEXEC = 02000000;
@@ -173,9 +172,8 @@ namespace sogen
 
         bool fd_accepts_write_ready(const posix_fd& fd)
         {
-            return (fd.type == fd_type::socket && fd.socket_state && posix_socket_writable(*fd.socket_state)) ||
-                   fd.type == fd_type::file || fd.type == fd_type::pipe_write ||
-                   (fd.type == fd_type::eventfd && fd.eventfd_counter < EVENTFD_COUNTER_MAX);
+            return (fd.type == fd_type::socket && fd.socket_state && posix_socket_writable(*fd.socket_state)) || fd.type == fd_type::file ||
+                   fd.type == fd_type::pipe_write || (fd.type == fd_type::eventfd && fd.eventfd_counter < EVENTFD_COUNTER_MAX);
         }
 
         uint32_t ready_events_for_entry(linux_process_context& proc, const posix_epoll_entry& entry, std::vector<int>& epoll_stack)
@@ -206,6 +204,7 @@ namespace sogen
                 return ready_events_for_entry(proc, entry, epoll_stack) != 0;
             });
         }
+
         bool has_other_ready_thread(const linux_process_context& process, const uint64_t now_ns)
         {
             const auto current_tid = process.active_thread ? process.active_thread->tid : 0;
@@ -216,12 +215,14 @@ namespace sogen
         }
 
 #pragma pack(push, 1)
+
         struct linux_pollfd
         {
             int32_t fd{};
             int16_t events{};
             int16_t revents{};
         };
+
 #pragma pack(pop)
         static_assert(sizeof(linux_pollfd) == 8);
 
@@ -267,9 +268,8 @@ namespace sogen
             const auto start = c.emu_ref.clock().monotonic_nanoseconds();
             const auto timeout_ns = timeout ? static_cast<uint64_t>(timeout->count()) : UINT64_MAX;
             const auto deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
-            while (ready == 0 && (!timeout || *timeout != std::chrono::nanoseconds::zero()) &&
-                   !c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() &&
-                   c.emu_ref.clock().monotonic_nanoseconds() < deadline)
+            while (ready == 0 && (!timeout || *timeout != std::chrono::nanoseconds::zero()) && !c.emu_ref.stop_requested() &&
+                   !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
             {
                 c.emu_ref.clock().wait_for(INFINITE_EPOLL_POLL_INTERVAL);
                 ready = scan_poll_descriptors(c, address, count);
@@ -370,9 +370,8 @@ namespace sogen
         switch (op)
         {
         case EPOLL_CTL_ADD: {
-            const auto duplicate = std::ranges::find_if(
-                epoll_fd->epoll_entries,
-                [fd](const posix_epoll_entry& entry) { return entry.fd == fd; });
+            const auto duplicate =
+                std::ranges::find_if(epoll_fd->epoll_entries, [fd](const posix_epoll_entry& entry) { return entry.fd == fd; });
             if (duplicate != epoll_fd->epoll_entries.end())
             {
                 write_linux_syscall_result(c, -LINUX_EEXIST);
@@ -414,8 +413,6 @@ namespace sogen
         const auto maxevents = static_cast<int>(get_linux_syscall_argument(c.emu, 2));
         const auto timeout = static_cast<int>(get_linux_syscall_argument(c.emu, 3));
 
-
-
         auto* epoll_fd = c.proc.fds.get(epfd);
         if (!epoll_fd || epoll_fd->type != fd_type::epoll)
         {
@@ -435,9 +432,7 @@ namespace sogen
 
                 const auto ready_events = ready_events_for_entry(c.proc, entry, epoll_stack);
                 const auto deliverable_events =
-                    (entry.events & EPOLLET) != 0
-                        ? ready_events & ~std::exchange(entry.last_ready_events, ready_events)
-                        : ready_events;
+                    (entry.events & EPOLLET) != 0 ? ready_events & ~std::exchange(entry.last_ready_events, ready_events) : ready_events;
                 if (deliverable_events == 0)
                 {
                     continue;
@@ -446,8 +441,7 @@ namespace sogen
                 linux_epoll_event out_ev{};
                 out_ev.events = static_cast<uint32_t>(deliverable_events);
                 out_ev.data = entry.data;
-                c.emu.write_memory(events_addr + static_cast<uint64_t>(ready_count) * sizeof(linux_epoll_event), &out_ev,
-                                   sizeof(out_ev));
+                c.emu.write_memory(events_addr + static_cast<uint64_t>(ready_count) * sizeof(linux_epoll_event), &out_ev, sizeof(out_ev));
                 ++ready_count;
             }
             return ready_count;
@@ -460,8 +454,7 @@ namespace sogen
             if (timeout > 0 && has_other_ready_thread(c.proc, now_ns) && c.proc.active_thread)
             {
                 c.proc.active_thread->wait_state = thread_wait_state::sleeping;
-                c.proc.active_thread->sleep_deadline_ns =
-                    now_ns + static_cast<uint64_t>(timeout) * 1'000'000ULL;
+                c.proc.active_thread->sleep_deadline_ns = now_ns + static_cast<uint64_t>(timeout) * 1'000'000ULL;
                 auto& emulator = c.emu_ref;
                 emulator.after_syscall([&emulator] { (void)emulator.perform_thread_switch(); });
             }
@@ -475,8 +468,8 @@ namespace sogen
                 {
                     c.proc.active_thread->wait_state = thread_wait_state::sleeping;
                     c.proc.active_thread->sleep_deadline_ns =
-                        now_ns + static_cast<uint64_t>(
-                                     std::chrono::duration_cast<std::chrono::nanoseconds>(INFINITE_EPOLL_POLL_INTERVAL).count());
+                        now_ns +
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(INFINITE_EPOLL_POLL_INTERVAL).count());
                     auto& emulator = c.emu_ref;
                     emulator.after_syscall([&emulator] { (void)emulator.perform_thread_switch(); });
                 }
@@ -522,8 +515,7 @@ namespace sogen
         {
             timeout.emplace(std::chrono::milliseconds(timeout_ms));
         }
-        write_linux_syscall_result(
-            c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
+        write_linux_syscall_result(c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
     }
 
     void sys_ppoll(const linux_syscall_context& c)
@@ -540,16 +532,14 @@ namespace sogen
         {
             std::array<int64_t, 2> value{};
             c.emu.read_memory(timeout_pointer, value.data(), sizeof(value));
-            if (value[0] < 0 || value[1] < 0 || value[1] >= 1'000'000'000 ||
-                value[0] > (INT64_MAX - value[1]) / 1'000'000'000)
+            if (value[0] < 0 || value[1] < 0 || value[1] >= 1'000'000'000 || value[0] > (INT64_MAX - value[1]) / 1'000'000'000)
             {
                 write_linux_syscall_result(c, -LINUX_EINVAL);
                 return;
             }
             timeout = std::chrono::seconds(value[0]) + std::chrono::nanoseconds(value[1]);
         }
-        write_linux_syscall_result(
-            c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
+        write_linux_syscall_result(c, wait_for_poll(c, get_linux_syscall_argument(c.emu, 0), count, timeout));
     }
 
     void sys_select(const linux_syscall_context& c)

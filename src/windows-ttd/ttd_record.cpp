@@ -1049,8 +1049,7 @@ namespace sogen::ttd
         }
     }
 
-    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset,
-                                                               const std::function<void()>& capture_memory) const
+    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory) const
     {
         utils::buffer_serializer serializer{};
         emu_.serialize_without_memory_contents(serializer, memory_offset, capture_memory);
@@ -1198,8 +1197,7 @@ namespace sogen::ttd
             objects->reserve(owned->size() - (contents_end - contents_begin));
             objects->insert(objects->end(), owned->begin(), owned->begin() + static_cast<ptrdiff_t>(contents_begin));
             objects->insert(objects->end(), owned->begin() + static_cast<ptrdiff_t>(contents_end), owned->end());
-            initial_page_base = {
-                .objects = std::move(objects), .pages = pages_.size(), .mapping_changes = mapping_changes_.size()};
+            initial_page_base = {.objects = std::move(objects), .pages = pages_.size(), .mapping_changes = mapping_changes_.size()};
         }
         checkpoint_memory_offsets_.push_back(memory_offset);
         const std::shared_ptr<const std::vector<std::byte>> state(owned.release(), [pool = state_pool_](std::vector<std::byte>* released) {
@@ -1214,8 +1212,8 @@ namespace sogen::ttd
         if (!index)
         {
             checkpoints_.push_back({.step = step});
-            checkpoint_compressor_.submit_job(index,
-                                              [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level, 0); });
+            checkpoint_compressor_.submit_job(
+                index, [state] { return utils::compression::zstd::compress(*state, checkpoint_compression_level, 0); });
             if (page_checkpoints_)
             {
                 if (!initial_page_base)
@@ -1429,18 +1427,15 @@ namespace sogen::ttd
             section_entry{.type = section_type::checkpoint_memory, .offset = append_to_file(memory_offsets), .size = memory_offsets.size()},
             section_entry{.type = section_type::registry_hives, .offset = append_to_file(hives), .size = hives.size()},
             section_entry{.type = section_type::network_inputs, .offset = append_to_file(network), .size = network.size()},
-            section_entry{.type = section_type::native_network_events,
-                          .offset = append_to_file(network_events),
-                          .size = network_events.size()},
+            section_entry{
+                .type = section_type::native_network_events, .offset = append_to_file(network_events), .size = network_events.size()},
             section_entry{
                 .type = section_type::page_checkpoints, .offset = append_to_file(page_checkpoints), .size = page_checkpoints.size()},
             section_entry{
                 .type = section_type::syscall_registers, .offset = append_to_file(syscall_registers), .size = syscall_registers.size()},
+            section_entry{.type = section_type::external_states, .offset = append_to_file(external_states), .size = external_states.size()},
             section_entry{
-                .type = section_type::external_states, .offset = append_to_file(external_states), .size = external_states.size()},
-            section_entry{.type = section_type::external_write_events,
-                          .offset = append_to_file(external_writes),
-                          .size = external_writes.size()},
+                .type = section_type::external_write_events, .offset = append_to_file(external_writes), .size = external_writes.size()},
             section_entry{
                 .type = section_type::windows_replay_inputs, .offset = append_to_file(windows_inputs), .size = windows_inputs.size()},
         };
@@ -1473,8 +1468,8 @@ namespace sogen::ttd
         }
         else
         {
-            pending_mapping_changes_ = changes.subspan(static_cast<size_t>(
-                std::ranges::upper_bound(changes, first_number_, {}, &mapping_change::event_number) - changes.begin()));
+            pending_mapping_changes_ = changes.subspan(
+                static_cast<size_t>(std::ranges::upper_bound(changes, first_number_, {}, &mapping_change::event_number) - changes.begin()));
             pending_memory_regions_ = std::span(regions).subspan(
                 static_cast<size_t>(std::ranges::upper_bound(regions, from_step, {}, &memory_region::step) - regions.begin()));
         }
@@ -1487,23 +1482,18 @@ namespace sogen::ttd
         }
         else
         {
-            const auto first_external = recorded.recorded_windows_inputs()
-                                            ? std::ranges::upper_bound(
-                                                  external_states, std::pair(from_step, first_number_), {},
-                                                  [](const external_state_entry& entry) {
-                                                      return std::pair(entry.step, entry.event_number);
-                                                  })
-                                            : std::ranges::lower_bound(
-                                                  external_states, std::pair(from_step, first_number_), {},
-                                                  [](const external_state_entry& entry) {
-                                                      return std::pair(entry.step, entry.event_number);
-                                                  });
+            const auto first_external =
+                recorded.recorded_windows_inputs()
+                    ? std::ranges::upper_bound(external_states, std::pair(from_step, first_number_), {},
+                                               [](const external_state_entry& entry) { return std::pair(entry.step, entry.event_number); })
+                    : std::ranges::lower_bound(external_states, std::pair(from_step, first_number_), {},
+                                               [](const external_state_entry& entry) { return std::pair(entry.step, entry.event_number); });
             pending_external_states_ = external_states.subspan(static_cast<size_t>(first_external - external_states.begin()));
             if (const auto& inputs = recorded.recorded_windows_inputs())
             {
-                const auto first_thread = std::ranges::upper_bound(
-                    inputs->thread_ids, std::pair(from_step, first_number_), {},
-                    [](const thread_id_input& input) { return std::pair(input.step, input.event_number); });
+                const auto first_thread =
+                    std::ranges::upper_bound(inputs->thread_ids, std::pair(from_step, first_number_), {},
+                                             [](const thread_id_input& input) { return std::pair(input.step, input.event_number); });
                 next_thread_id_input_ = static_cast<size_t>(first_thread - inputs->thread_ids.begin());
             }
         }
@@ -1838,8 +1828,7 @@ namespace sogen::ttd
             if (!info.is_reserved)
             {
                 if (cursor != region.allocation_base ||
-                    !emu_.memory.allocate_memory(region.allocation_base, end - region.allocation_base, desired_initial, true,
-                                                 desired_kind))
+                    !emu_.memory.allocate_memory(region.allocation_base, end - region.allocation_base, desired_initial, true, desired_kind))
                 {
                     diverge("TTD replay cannot apply a recorded memory reservation");
                     return false;
@@ -1913,8 +1902,7 @@ namespace sogen::ttd
         }
         catch (const std::exception& e)
         {
-            diverge("TTD replay cannot apply recorded external host write at event " + std::to_string(event_number) + ": " +
-                    e.what());
+            diverge("TTD replay cannot apply recorded external host write at event " + std::to_string(event_number) + ": " + e.what());
             return false;
         }
         ++substituted_inputs_;
@@ -2266,8 +2254,7 @@ namespace sogen::ttd
                 throw divergence_error("TTD replay reached a checkpoint without a recorded thread-ID allocation");
             }
         }
-        else if (const auto& inputs = trace_.recorded_windows_inputs();
-                 inputs && next_thread_id_input_ < inputs->thread_ids.size())
+        else if (const auto& inputs = trace_.recorded_windows_inputs(); inputs && next_thread_id_input_ < inputs->thread_ids.size())
         {
             const auto& missed_thread = inputs->thread_ids[next_thread_id_input_];
             if (missed_thread.step < position || (missed_thread.step == position && missed_thread.event_number < boundary))
@@ -2277,8 +2264,7 @@ namespace sogen::ttd
         }
         auto missed = reader_.next(access_mask_);
         while (!strict_ && missed && reader_.last_number() < boundary && missed->kind == access_kind::host_write &&
-               (missed->step < position || (exact_boundary && missed->step == position)) &&
-               is_external_write(reader_.last_number()))
+               (missed->step < position || (exact_boundary && missed->step == position)) && is_external_write(reader_.last_number()))
         {
             if (!apply_external_write(reader_.last_number()))
             {

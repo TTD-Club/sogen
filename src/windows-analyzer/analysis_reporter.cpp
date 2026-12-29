@@ -446,7 +446,6 @@ namespace sogen
                 object.field("address", event.address);
             }
 
-
             static void write_fields(json_object_builder& object, const process_create_event& event)
             {
                 object.field("createdPid", event.created_process_id);
@@ -455,6 +454,7 @@ namespace sogen
                 object.field("commandLine", event.command_line);
                 object.field("suspended", event.suspended);
             }
+
             static void write_fields(json_object_builder& object, const thread_create_event& event)
             {
                 object.field("createdTid", event.created_thread_id);

@@ -16,12 +16,12 @@ namespace sogen
         uint64_t type{};
         uint64_t value{};
     };
+
     struct linux_resource_limit
     {
         uint64_t current{};
         uint64_t maximum{};
     };
-
 
     struct linux_process_context
     {
@@ -38,7 +38,6 @@ namespace sogen
         uint32_t process_group_id{1};
         uint32_t session_id{1};
 
-
         uint32_t uid{1000};
         uint32_t gid{1000};
         uint32_t euid{1000};
@@ -48,7 +47,6 @@ namespace sogen
             {7, {.current = 1024, .maximum = 1ULL << 20}},
             {8, {.current = 8ULL << 20, .maximum = 8ULL << 20}},
         };
-
 
         std::optional<int> exit_status{};
 

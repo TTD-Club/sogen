@@ -620,8 +620,8 @@ namespace sogen
             case ProcessProtocol::MessagePayload_QueueUserApcRequest: {
                 const auto& request = *message->payload.AsQueueUserApcRequest();
                 ProcessProtocol::ProcessErrorResponseT response{};
-                response.error = encode_error(target.queue_user_apc(request.thread_id, request.flags, request.routine,
-                                                                    request.argument1, request.argument2, request.argument3));
+                response.error = encode_error(target.queue_user_apc(request.thread_id, request.flags, request.routine, request.argument1,
+                                                                    request.argument2, request.argument3));
                 if (!this->send(response))
                 {
                     return false;
@@ -1340,9 +1340,8 @@ namespace sogen
         return {.previous_count = result.previous_count, .error = decode_error(result.error)};
     }
 
-    process_error subprocess_process_manager::queue_user_apc(const managed_process process, const uint32_t thread_id,
-                                                             const uint32_t flags, const uint64_t routine,
-                                                             const uint64_t argument1, const uint64_t argument2,
+    process_error subprocess_process_manager::queue_user_apc(const managed_process process, const uint32_t thread_id, const uint32_t flags,
+                                                             const uint64_t routine, const uint64_t argument1, const uint64_t argument2,
                                                              const uint64_t argument3)
     {
         ProcessProtocol::QueueUserApcRequestT request{};

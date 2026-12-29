@@ -24,6 +24,7 @@ namespace sogen::network
 
     native_network_mode parse_native_network_mode(std::string_view value);
     std::string_view to_string(native_network_mode mode);
+
     struct native_dns_exchange
     {
         std::vector<std::byte> query{};
@@ -33,8 +34,6 @@ namespace sogen::network
     native_dns_exchange build_native_dns_exchange(std::string_view hostname, std::span<const address> results);
     // Returns the first uncompressed question name from a DNS query, or an empty string for malformed/non-query data.
     std::string dns_query_hostname(std::span<const std::byte> payload);
-
-
 
     struct native_network_event
     {

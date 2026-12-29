@@ -112,6 +112,7 @@ namespace sogen
         }
 
 #pragma pack(push, 1)
+
         struct macos_sockaddr_in
         {
             uint8_t length{sizeof(macos_sockaddr_in)};
@@ -120,8 +121,10 @@ namespace sogen
             uint32_t address{};
             std::array<uint8_t, 8> zero{};
         };
+
 #pragma pack(pop)
 #pragma pack(push, 1)
+
         struct macos_sockaddr_in6
         {
             uint8_t length{28};
@@ -131,6 +134,7 @@ namespace sogen
             std::array<uint8_t, 16> address{};
             uint32_t scope_id{};
         };
+
 #pragma pack(pop)
         static_assert(sizeof(macos_sockaddr_in6) == 28);
         static_assert(sizeof(macos_sockaddr_in) == 16);
@@ -194,8 +198,7 @@ namespace sogen
             return guest;
         }
 
-        std::optional<network::address> read_guest_address(const macos_syscall_context& c, const uint64_t pointer,
-                                                           const uint64_t length)
+        std::optional<network::address> read_guest_address(const macos_syscall_context& c, const uint64_t pointer, const uint64_t length)
         {
             std::array<uint8_t, 2> header{};
             if (length < header.size() || !c.emu.try_read_memory(pointer, header.data(), header.size()))
@@ -229,8 +232,8 @@ namespace sogen
             return std::nullopt;
         }
 
-        bool write_guest_address(const macos_syscall_context& c, const network::address& host,
-                                 const uint64_t address_pointer, const uint64_t length_pointer)
+        bool write_guest_address(const macos_syscall_context& c, const network::address& host, const uint64_t address_pointer,
+                                 const uint64_t length_pointer)
         {
             if (address_pointer == 0 || length_pointer == 0)
             {
@@ -270,6 +273,7 @@ namespace sogen
         }
 
 #pragma pack(push, 1)
+
         struct macos_iovec
         {
             uint64_t base{};
@@ -288,13 +292,14 @@ namespace sogen
             uint32_t control_size{};
             int32_t flags{};
         };
+
 #pragma pack(pop)
         static_assert(sizeof(macos_iovec) == 16);
         static_assert(sizeof(macos_msghdr) == 48);
         constexpr uint64_t macos_socket_payload_limit = 16ULL << 20;
 
-        bool read_iovecs(const macos_syscall_context& c, const macos_msghdr& message,
-                         std::vector<macos_iovec>& iovecs, std::vector<std::byte>& payload, const bool read_payload)
+        bool read_iovecs(const macos_syscall_context& c, const macos_msghdr& message, std::vector<macos_iovec>& iovecs,
+                         std::vector<std::byte>& payload, const bool read_payload)
         {
             if (message.iovec_count < 0 || message.iovec_count > 1024)
             {
@@ -320,8 +325,7 @@ namespace sogen
                 size_t offset{};
                 for (const auto& iovec : iovecs)
                 {
-                    if (iovec.size != 0 &&
-                        !c.emu.try_read_memory(iovec.base, payload.data() + offset, static_cast<size_t>(iovec.size)))
+                    if (iovec.size != 0 && !c.emu.try_read_memory(iovec.base, payload.data() + offset, static_cast<size_t>(iovec.size)))
                     {
                         return false;
                     }
@@ -439,8 +443,7 @@ namespace sogen
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
         }
-        open_guest_path(c, c.emu_ref.resolve_guest_path(*requested_path),
-                        static_cast<int>(get_macos_syscall_argument(c.emu, 1)),
+        open_guest_path(c, c.emu_ref.resolve_guest_path(*requested_path), static_cast<int>(get_macos_syscall_argument(c.emu, 1)),
                         static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 2)));
     }
 
@@ -642,8 +645,7 @@ namespace sogen
         const auto domain = static_cast<int>(get_macos_syscall_argument(c.emu, 0));
         const auto type = static_cast<int>(get_macos_syscall_argument(c.emu, 1));
         [[maybe_unused]] const auto protocol = static_cast<int>(get_macos_syscall_argument(c.emu, 2));
-        if ((domain != af_unix && domain != af_inet && domain != af_inet6) ||
-            (type != sock_stream && type != sock_dgram))
+        if ((domain != af_unix && domain != af_inet && domain != af_inet6) || (type != sock_stream && type != sock_dgram))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
             return;
@@ -666,8 +668,7 @@ namespace sogen
             write_macos_syscall_error(c, macos_errno::MACOS_ENOENT);
             return;
         }
-        const auto remote = read_guest_address(c, get_macos_syscall_argument(c.emu, 1),
-                                               get_macos_syscall_argument(c.emu, 2));
+        const auto remote = read_guest_address(c, get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2));
         if (!remote || remote->get_family() != (socket->domain == 2 ? AF_INET : AF_INET6))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
@@ -698,8 +699,7 @@ namespace sogen
             write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
             return;
         }
-        const auto local = read_guest_address(c, get_macos_syscall_argument(c.emu, 1),
-                                              get_macos_syscall_argument(c.emu, 2));
+        const auto local = read_guest_address(c, get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2));
         if (!local || local->get_family() != (socket->domain == 2 ? AF_INET : AF_INET6))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
@@ -760,8 +760,7 @@ namespace sogen
         descriptor.flags = MACOS_O_RDWR;
         descriptor.socket_state = std::move(accepted);
         const auto result = c.emu_ref.fds.allocate(std::move(descriptor));
-        if (!write_guest_address(c, remote, get_macos_syscall_argument(c.emu, 1),
-                                 get_macos_syscall_argument(c.emu, 2)))
+        if (!write_guest_address(c, remote, get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2)))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
@@ -779,8 +778,7 @@ namespace sogen
             return;
         }
         const auto local = posix_network::local_endpoint(*socket);
-        if (!local || !write_guest_address(c, *local, get_macos_syscall_argument(c.emu, 1),
-                                            get_macos_syscall_argument(c.emu, 2)))
+        if (!local || !write_guest_address(c, *local, get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2)))
         {
             write_macos_syscall_error(c, local ? macos_errno::MACOS_EFAULT : macos_errno::MACOS_EINVAL);
             return;
@@ -941,8 +939,7 @@ namespace sogen
         const auto value_address = get_macos_syscall_argument(c.emu, 3);
         const auto value_size = get_macos_syscall_argument(c.emu, 4);
         int value{};
-        if (level != sol_socket || value_size != sizeof(value) ||
-            !c.emu.try_read_memory(value_address, &value, sizeof(value)))
+        if (level != sol_socket || value_size != sizeof(value) || !c.emu.try_read_memory(value_address, &value, sizeof(value)))
         {
             write_macos_syscall_error(c, level == sol_socket ? macos_errno::MACOS_EFAULT : macos_errno::MACOS_ENOPROTOOPT);
             return;
@@ -1084,8 +1081,7 @@ namespace sogen
                 write_macos_syscall_error(c, macos_errno::MACOS_EAFNOSUPPORT);
                 return;
             }
-            result = c.emu_ref.network.send_to(*socket, *remote, payload,
-                                               static_cast<int>(get_macos_syscall_argument(c.emu, 2)));
+            result = c.emu_ref.network.send_to(*socket, *remote, payload, static_cast<int>(get_macos_syscall_argument(c.emu, 2)));
             if (result >= 0 && remote->is_ipv4())
             {
                 socket->peer_port = remote->get_in_addr().sin_port;
@@ -1125,8 +1121,8 @@ namespace sogen
         }
         network::address remote{};
         errno = 0;
-        const auto result = c.emu_ref.network.receive_from(
-            *socket, remote, payload, static_cast<int>(get_macos_syscall_argument(c.emu, 2)));
+        const auto result =
+            c.emu_ref.network.receive_from(*socket, remote, payload, static_cast<int>(get_macos_syscall_argument(c.emu, 2)));
         if (result < 0)
         {
             write_macos_syscall_error(c, macos_socket_errno(errno));
@@ -1149,8 +1145,7 @@ namespace sogen
                 break;
             }
         }
-        if (message.name != 0 &&
-            !write_guest_address(c, remote, message.name, message_pointer + 8))
+        if (message.name != 0 && !write_guest_address(c, remote, message.name, message_pointer + 8))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
@@ -1201,12 +1196,14 @@ namespace sogen
     void sys_poll(const macos_syscall_context& c)
     {
 #pragma pack(push, 1)
+
         struct macos_pollfd
         {
             int32_t fd{};
             int16_t events{};
             int16_t revents{};
         };
+
 #pragma pack(pop)
         static_assert(sizeof(macos_pollfd) == 8);
         constexpr int16_t pollin = 0x0001;
@@ -1267,8 +1264,8 @@ namespace sogen
         const auto timeout_ns = timeout < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout) * 1'000'000ULL;
         const auto deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
         auto ready = scan();
-        while (ready && *ready == 0 && timeout != 0 && !c.emu_ref.stop_requested() &&
-               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
+        while (ready && *ready == 0 && timeout != 0 && !c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() &&
+               c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
             c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = scan();
@@ -1321,9 +1318,8 @@ namespace sogen
         if (timeout_pointer != 0)
         {
             std::array<int64_t, 2> timeout{};
-            if (!c.emu.try_read_memory(timeout_pointer, timeout.data(), sizeof(timeout)) ||
-                timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1'000'000 ||
-                timeout[0] > (INT64_MAX - timeout[1]) / 1'000'000)
+            if (!c.emu.try_read_memory(timeout_pointer, timeout.data(), sizeof(timeout)) || timeout[0] < 0 || timeout[1] < 0 ||
+                timeout[1] >= 1'000'000 || timeout[0] > (INT64_MAX - timeout[1]) / 1'000'000)
             {
                 write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
                 return;
@@ -1345,15 +1341,13 @@ namespace sogen
                 }
                 bool descriptor_ready{};
                 if ((requested_read[index] & mask) != 0 &&
-                    (file->type != fd_type::socket ||
-                     (file->socket_state && posix_socket_readable(*file->socket_state))))
+                    (file->type != fd_type::socket || (file->socket_state && posix_socket_readable(*file->socket_state))))
                 {
                     ready_read[index] |= mask;
                     descriptor_ready = true;
                 }
                 if ((requested_write[index] & mask) != 0 &&
-                    (file->type != fd_type::socket ||
-                     (file->socket_state && posix_socket_writable(*file->socket_state))))
+                    (file->type != fd_type::socket || (file->socket_state && posix_socket_writable(*file->socket_state))))
                 {
                     ready_write[index] |= mask;
                     descriptor_ready = true;
@@ -1379,8 +1373,8 @@ namespace sogen
         const auto wait_ns = timeout_us < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout_us) * 1'000ULL;
         const auto deadline = wait_ns == UINT64_MAX || wait_ns > UINT64_MAX - start ? UINT64_MAX : start + wait_ns;
         auto ready = scan();
-        while (ready && *ready == 0 && timeout_us != 0 && !c.emu_ref.stop_requested() &&
-               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
+        while (ready && *ready == 0 && timeout_us != 0 && !c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() &&
+               c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
             c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = scan();
@@ -1416,17 +1410,18 @@ namespace sogen
             fallback.sin_addr.s_addr = socket->peer_addr;
             peer = network::address{fallback};
         }
-        if (!peer || !write_guest_address(c, *peer, get_macos_syscall_argument(c.emu, 1),
-                                          get_macos_syscall_argument(c.emu, 2)))
+        if (!peer || !write_guest_address(c, *peer, get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2)))
         {
             write_macos_syscall_error(c, peer ? macos_errno::MACOS_EFAULT : macos_errno::MACOS_ENOTCONN);
             return;
         }
         write_macos_syscall_success(c, 0);
     }
+
     namespace
     {
 #pragma pack(push, 1)
+
         struct macos_kevent
         {
             uint64_t ident{};
@@ -1436,6 +1431,7 @@ namespace sogen
             int64_t data{};
             uint64_t udata{};
         };
+
 #pragma pack(pop)
         static_assert(sizeof(macos_kevent) == 32);
         constexpr int16_t evfilt_read = -1;
@@ -1480,8 +1476,7 @@ namespace sogen
             return;
         }
         std::vector<macos_kevent> changes(static_cast<size_t>(change_count));
-        if (change_count != 0 &&
-            !c.emu.try_read_memory(changes_address, changes.data(), changes.size() * sizeof(macos_kevent)))
+        if (change_count != 0 && !c.emu.try_read_memory(changes_address, changes.data(), changes.size() * sizeof(macos_kevent)))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;
@@ -1524,8 +1519,8 @@ namespace sogen
                 }
                 continue;
             }
-            const auto stored_event = event | ((change.flags & ev_clear) != 0 ? kqueue_clear : 0) |
-                                      ((change.flags & ev_oneshot) != 0 ? kqueue_oneshot : 0);
+            const auto stored_event =
+                event | ((change.flags & ev_clear) != 0 ? kqueue_clear : 0) | ((change.flags & ev_oneshot) != 0 ? kqueue_oneshot : 0);
             if (found == queue->epoll_entries.end())
             {
                 queue->epoll_entries.push_back({.fd = fd, .events = stored_event, .data = change.udata});
@@ -1544,9 +1539,8 @@ namespace sogen
         if (timeout_address != 0)
         {
             std::array<int64_t, 2> timeout{};
-            if (!c.emu.try_read_memory(timeout_address, timeout.data(), sizeof(timeout)) ||
-                timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1'000'000'000 ||
-                timeout[0] > (INT64_MAX - timeout[1]) / 1'000'000'000)
+            if (!c.emu.try_read_memory(timeout_address, timeout.data(), sizeof(timeout)) || timeout[0] < 0 || timeout[1] < 0 ||
+                timeout[1] >= 1'000'000'000 || timeout[0] > (INT64_MAX - timeout[1]) / 1'000'000'000)
             {
                 write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
                 return;
@@ -1613,8 +1607,8 @@ namespace sogen
         const auto wait_ns = timeout_ns < 0 ? UINT64_MAX : static_cast<uint64_t>(timeout_ns);
         const auto deadline = wait_ns == UINT64_MAX || wait_ns > UINT64_MAX - start ? UINT64_MAX : start + wait_ns;
         auto ready = collect();
-        while (ready && *ready == 0 && timeout_ns != 0 && !c.emu_ref.stop_requested() &&
-               !c.emu_ref.clock().expired() && c.emu_ref.clock().monotonic_nanoseconds() < deadline)
+        while (ready && *ready == 0 && timeout_ns != 0 && !c.emu_ref.stop_requested() && !c.emu_ref.clock().expired() &&
+               c.emu_ref.clock().monotonic_nanoseconds() < deadline)
         {
             c.emu_ref.clock().wait_for(std::chrono::milliseconds(1));
             ready = collect();
@@ -1626,8 +1620,6 @@ namespace sogen
         }
         write_macos_syscall_success(c, *ready);
     }
-
-
 
     namespace
     {
@@ -1666,8 +1658,7 @@ namespace sogen
         }
 
         std::vector<macos_kevent_qos> changes(static_cast<size_t>(change_count));
-        if (change_count != 0 &&
-            !c.emu.try_read_memory(change_list, changes.data(), changes.size() * sizeof(macos_kevent_qos)))
+        if (change_count != 0 && !c.emu.try_read_memory(change_list, changes.data(), changes.size() * sizeof(macos_kevent_qos)))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;

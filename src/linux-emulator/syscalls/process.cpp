@@ -7,7 +7,6 @@
 #include <cstring>
 #include <fstream>
 
-
 namespace sogen
 {
 
@@ -117,11 +116,11 @@ namespace sogen
 
             c.emu_ref.signals.deliver_signal(c.emu_ref, sig, 0, linux_signals::LINUX_SI_USER);
         }
+
         constexpr size_t LINUX_ARG_MAX = 2 * 1024 * 1024;
         constexpr size_t LINUX_PATH_MAX = 4096;
 
-        int64_t read_exec_string(x86_64_emulator& emu, const uint64_t address, size_t& remaining,
-                                 std::string& result)
+        int64_t read_exec_string(x86_64_emulator& emu, const uint64_t address, size_t& remaining, std::string& result)
         {
             if (address == 0)
             {
@@ -147,8 +146,7 @@ namespace sogen
             }
         }
 
-        int64_t read_exec_strings(x86_64_emulator& emu, const uint64_t array, size_t& remaining,
-                                  std::vector<std::string>& strings)
+        int64_t read_exec_strings(x86_64_emulator& emu, const uint64_t array, size_t& remaining, std::vector<std::string>& strings)
         {
             if (array == 0)
             {
@@ -173,8 +171,7 @@ namespace sogen
             }
         }
 
-        int64_t check_linux_executable(const std::filesystem::path& path, std::array<char, 4096>& prefix,
-                                       size_t& prefix_size)
+        int64_t check_linux_executable(const std::filesystem::path& path, std::array<char, 4096>& prefix, size_t& prefix_size)
         {
             constexpr auto any_execute =
                 std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
@@ -205,11 +202,10 @@ namespace sogen
             std::vector<std::string> argv{};
         };
 
-        int64_t prepare_linux_exec(const linux_syscall_context& c, const std::string& filename,
-                                   std::vector<std::string> argv, linux_exec_request& request)
+        int64_t prepare_linux_exec(const linux_syscall_context& c, const std::string& filename, std::vector<std::string> argv,
+                                   linux_exec_request& request)
         {
-            const auto guest_path =
-                posix_file_system::resolve_guest_path_string(c.proc.current_working_directory, filename);
+            const auto guest_path = posix_file_system::resolve_guest_path_string(c.proc.current_working_directory, filename);
             auto host_path = c.emu_ref.file_sys.translate(guest_path);
             std::array<char, 4096> prefix{};
             size_t prefix_size{};
@@ -218,8 +214,7 @@ namespace sogen
                 return error;
             }
 
-            const auto is_elf = prefix_size >= 4 && prefix[0] == '\x7f' && prefix[1] == 'E' &&
-                                prefix[2] == 'L' && prefix[3] == 'F';
+            const auto is_elf = prefix_size >= 4 && prefix[0] == '\x7f' && prefix[1] == 'E' && prefix[2] == 'L' && prefix[3] == 'F';
             if (is_elf)
             {
                 request = {.host_path = std::move(host_path), .argv = std::move(argv)};
@@ -251,8 +246,8 @@ namespace sogen
             {
                 return error;
             }
-            if (interpreter_size < 4 || interpreter_prefix[0] != '\x7f' || interpreter_prefix[1] != 'E' ||
-                interpreter_prefix[2] != 'L' || interpreter_prefix[3] != 'F')
+            if (interpreter_size < 4 || interpreter_prefix[0] != '\x7f' || interpreter_prefix[1] != 'E' || interpreter_prefix[2] != 'L' ||
+                interpreter_prefix[3] != 'F')
             {
                 return LINUX_ENOEXEC;
             }
@@ -393,11 +388,8 @@ namespace sogen
             return;
         }
 
-        const auto existing = c.proc.resource_limits.contains(resource)
-                                  ? c.proc.resource_limits.at(resource)
-                                  : unlimited;
-        if (old_limit_address != 0 &&
-            !c.emu_ref.memory.try_write_memory(old_limit_address, &existing, sizeof(existing)))
+        const auto existing = c.proc.resource_limits.contains(resource) ? c.proc.resource_limits.at(resource) : unlimited;
+        if (old_limit_address != 0 && !c.emu_ref.memory.try_write_memory(old_limit_address, &existing, sizeof(existing)))
         {
             write_linux_syscall_result(c, -LINUX_EFAULT);
             return;
@@ -891,8 +883,7 @@ namespace sogen
         std::vector<std::string> argv{};
         std::vector<std::string> envp{};
         for (const auto& [address, strings] :
-             {std::pair{get_linux_syscall_argument(c.emu, 1), &argv},
-              std::pair{get_linux_syscall_argument(c.emu, 2), &envp}})
+             {std::pair{get_linux_syscall_argument(c.emu, 1), &argv}, std::pair{get_linux_syscall_argument(c.emu, 2), &envp}})
         {
             if (const auto error = read_exec_strings(c.emu, address, remaining, *strings))
             {

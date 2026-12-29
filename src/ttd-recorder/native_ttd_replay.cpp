@@ -21,7 +21,8 @@ namespace sogen::ttd
     }
 
     native_replayer::native_replayer(const native_replay_inputs& recorded, native_replayer_settings settings)
-        : recorded_(recorded), settings_(std::move(settings))
+        : recorded_(recorded),
+          settings_(std::move(settings))
     {
         if (!settings_.position || !settings_.apply_effect || !settings_.restore_state)
         {
@@ -30,7 +31,7 @@ namespace sogen::ttd
     }
 
     instruction_hook_continuation native_replayer::consume(const native_replay_input_kind kind, const uint64_t call,
-                                                            const uint64_t argument)
+                                                           const uint64_t argument)
     {
         if (next_ >= recorded_.inputs.size())
         {
@@ -40,15 +41,14 @@ namespace sogen::ttd
         const auto position = settings_.position();
         if (input.step != position)
         {
-            throw divergence(next_, "recorded position " + std::to_string(input.step) + ", replay position " +
-                                        std::to_string(position));
+            throw divergence(next_, "recorded position " + std::to_string(input.step) + ", replay position " + std::to_string(position));
         }
         if (input.kind != kind || input.call != call || input.argument != argument)
         {
             std::ostringstream message{};
-            message << "recorded kind/call/argument " << static_cast<unsigned>(input.kind) << "/" << input.call << "/0x"
-                    << std::hex << input.argument << ", replay requested " << static_cast<unsigned>(kind) << "/" << std::dec << call
-                    << "/0x" << std::hex << argument;
+            message << "recorded kind/call/argument " << static_cast<unsigned>(input.kind) << "/" << input.call << "/0x" << std::hex
+                    << input.argument << ", replay requested " << static_cast<unsigned>(kind) << "/" << std::dec << call << "/0x"
+                    << std::hex << argument;
             throw divergence(next_, message.str());
         }
         for (size_t effect_index = 0; effect_index < input.effects.size(); ++effect_index)

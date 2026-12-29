@@ -116,8 +116,7 @@ namespace sogen
             return fd_entry->socket_state.get();
         }
 
-        std::optional<network::address> read_linux_address(const linux_syscall_context& c, const uint64_t pointer,
-                                                           const uint32_t length)
+        std::optional<network::address> read_linux_address(const linux_syscall_context& c, const uint64_t pointer, const uint32_t length)
         {
             uint16_t family{};
             if (pointer == 0 || length < sizeof(family))
@@ -150,8 +149,8 @@ namespace sogen
             return std::nullopt;
         }
 
-        void write_linux_address(const linux_syscall_context& c, const network::address& host,
-                                 const uint64_t pointer, const uint64_t length_pointer)
+        void write_linux_address(const linux_syscall_context& c, const network::address& host, const uint64_t pointer,
+                                 const uint64_t length_pointer)
         {
             if (pointer == 0 || length_pointer == 0)
             {
@@ -489,8 +488,8 @@ namespace sogen
             write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-        const auto intended = read_linux_address(c, get_linux_syscall_argument(c.emu, 1),
-                                                 static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
+        const auto intended =
+            read_linux_address(c, get_linux_syscall_argument(c.emu, 1), static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
         if (!intended || intended->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
         {
             write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);
@@ -560,8 +559,7 @@ namespace sogen
         descriptor.type = fd_type::socket;
         descriptor.socket_state = std::move(accepted);
         const auto result = c.proc.fds.allocate(std::move(descriptor));
-        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1),
-                            get_linux_syscall_argument(c.emu, 2));
+        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1), get_linux_syscall_argument(c.emu, 2));
         write_linux_syscall_result(c, result);
     }
 
@@ -595,8 +593,7 @@ namespace sogen
         descriptor.socket_state = std::move(accepted);
         const auto result = c.proc.fds.allocate(std::move(descriptor), (flags & LINUX_SOCK_CLOEXEC) != 0);
         apply_host_socket_flags(*c.proc.fds.get(result)->socket_state, *c.proc.fds.get(result));
-        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1),
-                            get_linux_syscall_argument(c.emu, 2));
+        write_linux_address(c, remote, get_linux_syscall_argument(c.emu, 1), get_linux_syscall_argument(c.emu, 2));
         write_linux_syscall_result(c, result);
     }
 
@@ -794,9 +791,8 @@ namespace sogen
         network::address source{};
         apply_host_socket_flags(*state, *fd_entry);
         errno = 0;
-        const auto result = state->type == LINUX_SOCK_DGRAM
-                                ? c.emu_ref.network.receive_from(*state, source, payload, flags)
-                                : c.emu_ref.network.receive(*state, payload, flags);
+        const auto result = state->type == LINUX_SOCK_DGRAM ? c.emu_ref.network.receive_from(*state, source, payload, flags)
+                                                            : c.emu_ref.network.receive(*state, payload, flags);
         if (result < 0)
         {
             write_linux_syscall_result(c, -map_socket_errno_to_linux(errno));
@@ -854,8 +850,8 @@ namespace sogen
             write_linux_syscall_result(c, fd_entry ? -LINUX_ENOTSOCK : -LINUX_EBADF);
             return;
         }
-        const auto local = read_linux_address(c, get_linux_syscall_argument(c.emu, 1),
-                                              static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
+        const auto local =
+            read_linux_address(c, get_linux_syscall_argument(c.emu, 1), static_cast<uint32_t>(get_linux_syscall_argument(c.emu, 2)));
         if (!local || local->get_family() != (state->domain == LINUX_AF_INET ? AF_INET : AF_INET6))
         {
             write_linux_syscall_result(c, -LINUX_EAFNOSUPPORT);

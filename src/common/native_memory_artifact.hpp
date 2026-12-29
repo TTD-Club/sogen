@@ -37,8 +37,8 @@ namespace sogen
 
         native_memory_artifact_writer(native_memory_artifact_options options, read_callback read);
 
-        bool capture_region(const native_memory_region& region, const std::string& trigger, uint64_t position,
-                            uint64_t trigger_address, uint64_t trigger_size);
+        bool capture_region(const native_memory_region& region, const std::string& trigger, uint64_t position, uint64_t trigger_address,
+                            uint64_t trigger_size);
         bool capture_process(std::span<const native_memory_region> regions, const std::string& trigger, uint64_t position);
 
         uint64_t captured_bytes() const
@@ -74,8 +74,7 @@ namespace sogen
         static bool same_content(const std::filesystem::path& path, std::span<const std::byte> data);
         static bool write_reservation(const budget_reservation& reservation, std::span<const std::byte> data);
         static bool write_atomic(const std::filesystem::path& path, std::span<const std::byte> data);
-        void write_region_metadata(const std::filesystem::path& binary, const native_memory_region& region,
-                                   const std::string& trigger, uint64_t position, uint64_t trigger_address,
-                                   uint64_t trigger_size, uint64_t original_size) const;
+        void write_region_metadata(const std::filesystem::path& binary, const native_memory_region& region, const std::string& trigger,
+                                   uint64_t position, uint64_t trigger_address, uint64_t trigger_size, uint64_t original_size) const;
     };
 } // namespace sogen

@@ -7,8 +7,7 @@ namespace sogen::syscalls
                                              uint32_t system_information_length, emulator_object<uint32_t> return_length);
     NTSTATUS handle_NtQueryVolumeInformationFile(const syscall_context& c, handle file_handle,
                                                  emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
-                                                 uint64_t fs_information, ULONG length,
-                                                 FS_INFORMATION_CLASS fs_information_class);
+                                                 uint64_t fs_information, ULONG length, FS_INFORMATION_CLASS fs_information_class);
 }
 
 namespace sogen::test
@@ -39,8 +38,7 @@ namespace sogen::test
                 return {.win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
             }
 
-            windows_emulator emu = create_sample_emulator(
-                emulator_settings{.use_relative_time = true, .fake_env = captured_environment});
+            windows_emulator emu = create_sample_emulator(emulator_settings{.use_relative_time = true, .fake_env = captured_environment});
             uint64_t buffer{};
         };
     }
@@ -60,9 +58,8 @@ namespace sogen::test
     TEST_F(FakeEnvironmentTest, ReportsCapturedProcessorAndMemoryGeometry)
     {
         using info_type = SYSTEM_BASIC_INFORMATION64;
-        EXPECT_EQ(STATUS_SUCCESS,
-                  syscalls::handle_NtQuerySystemInformation(this->context(), SystemBasicInformation, this->buffer,
-                                                            sizeof(info_type), {this->emu.memory, this->buffer + 0x100}));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtQuerySystemInformation(this->context(), SystemBasicInformation, this->buffer,
+                                                                            sizeof(info_type), {this->emu.memory, this->buffer + 0x100}));
         const auto info = this->emu.memory.read_memory<info_type>(this->buffer);
         EXPECT_EQ(captured_environment.number_of_processors, info.NumberOfProcessors);
         EXPECT_EQ(captured_environment.physical_page_count, info.NumberOfPhysicalPages);
@@ -75,9 +72,8 @@ namespace sogen::test
         const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status{this->emu.memory, this->buffer};
         const auto output = this->buffer + 0x100;
 
-        EXPECT_EQ(STATUS_SUCCESS,
-                  syscalls::handle_NtQueryVolumeInformationFile(this->context(), NUL_HANDLE, io_status, output,
-                                                                sizeof(FILE_FS_SIZE_INFORMATION), FileFsSizeInformation));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtQueryVolumeInformationFile(this->context(), NUL_HANDLE, io_status, output,
+                                                                                sizeof(FILE_FS_SIZE_INFORMATION), FileFsSizeInformation));
         const auto size = this->emu.memory.read_memory<FILE_FS_SIZE_INFORMATION>(output);
         EXPECT_EQ(captured_environment.volume_bytes_per_sector, size.BytesPerSector);
         EXPECT_EQ(captured_environment.volume_sectors_per_allocation_unit, size.SectorsPerAllocationUnit);
@@ -86,8 +82,7 @@ namespace sogen::test
 
         EXPECT_EQ(STATUS_SUCCESS,
                   syscalls::handle_NtQueryVolumeInformationFile(this->context(), NUL_HANDLE, io_status, output,
-                                                                sizeof(FILE_FS_FULL_SIZE_INFORMATION),
-                                                                FileFsFullSizeInformation));
+                                                                sizeof(FILE_FS_FULL_SIZE_INFORMATION), FileFsFullSizeInformation));
         const auto full = this->emu.memory.read_memory<FILE_FS_FULL_SIZE_INFORMATION>(output);
         EXPECT_EQ(size.TotalAllocationUnits.QuadPart, full.TotalAllocationUnits.QuadPart);
         EXPECT_EQ(size.AvailableAllocationUnits.QuadPart, full.CallerAvailableAllocationUnits.QuadPart);
@@ -98,9 +93,8 @@ namespace sogen::test
     {
         using info_type = SYSTEM_PROCESS_INFORMATION<EmulatorTraits<Emu64>>;
         const auto output = this->buffer + 0x100;
-        EXPECT_EQ(STATUS_SUCCESS,
-                  syscalls::handle_NtQuerySystemInformation(this->context(), SystemProcessInformation, output, 0x10000,
-                                                            {this->emu.memory, this->buffer}));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtQuerySystemInformation(this->context(), SystemProcessInformation, output, 0x10000,
+                                                                            {this->emu.memory, this->buffer}));
 
         uint32_t count = 0;
         auto address = output;

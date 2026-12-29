@@ -78,8 +78,7 @@ namespace sogen
             const auto whole = nanoseconds / nanoseconds_per_second;
             const auto fraction = nanoseconds % nanoseconds_per_second;
             auto addition = saturating_multiply(whole, frequency_);
-            const auto fractional_ticks =
-                (fraction * frequency_ + nanoseconds_per_second - 1) / nanoseconds_per_second;
+            const auto fractional_ticks = (fraction * frequency_ + nanoseconds_per_second - 1) / nanoseconds_per_second;
             addition = saturating_add(addition, fractional_ticks);
             const auto target = saturating_add(ticks_, addition);
             ticks_ = limit_ticks_ == 0 ? target : std::min(target, limit_ticks_);
@@ -93,16 +92,14 @@ namespace sogen
             }
             const auto whole = ticks_ / frequency_;
             const auto fraction = ticks_ % frequency_;
-            return saturating_add(saturating_multiply(whole, nanoseconds_per_second),
-                                  (fraction * nanoseconds_per_second) / frequency_);
+            return saturating_add(saturating_multiply(whole, nanoseconds_per_second), (fraction * nanoseconds_per_second) / frequency_);
         }
 
         uint64_t realtime_nanoseconds() const
         {
             if (is_virtual())
             {
-                return saturating_add(saturating_multiply(virtual_realtime_epoch_seconds, nanoseconds_per_second),
-                                      elapsed_nanoseconds());
+                return saturating_add(saturating_multiply(virtual_realtime_epoch_seconds, nanoseconds_per_second), elapsed_nanoseconds());
             }
             const auto now = std::chrono::system_clock::now().time_since_epoch();
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
@@ -140,9 +137,7 @@ namespace sogen
 
         static uint64_t saturating_multiply(const uint64_t left, const uint64_t right)
         {
-            return left != 0 && right > std::numeric_limits<uint64_t>::max() / left
-                       ? std::numeric_limits<uint64_t>::max()
-                       : left * right;
+            return left != 0 && right > std::numeric_limits<uint64_t>::max() / left ? std::numeric_limits<uint64_t>::max() : left * right;
         }
     };
 }

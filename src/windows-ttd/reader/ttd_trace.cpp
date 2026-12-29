@@ -694,8 +694,7 @@ namespace sogen::ttd
         }
         if (!std::ranges::is_sorted(external_write_events_.events) ||
             std::ranges::adjacent_find(external_write_events_.events) != external_write_events_.events.end() ||
-            std::ranges::any_of(external_write_events_.events,
-                                [&](const uint64_t event) { return event >= metadata_.event_count; }))
+            std::ranges::any_of(external_write_events_.events, [&](const uint64_t event) { return event >= metadata_.event_count; }))
         {
             throw std::runtime_error("Invalid TTD external write events");
         }
@@ -713,8 +712,7 @@ namespace sogen::ttd
             const auto invalid_thread_id = [&](const thread_id_input& input) {
                 return !input.id || input.step > metadata_.instruction_count || input.event_number > metadata_.event_count;
             };
-            if (inputs.checkpoints.size() != checkpoints_.size() ||
-                inputs.external_states.size() != external_states_.entries.size() ||
+            if (inputs.checkpoints.size() != checkpoints_.size() || inputs.external_states.size() != external_states_.entries.size() ||
                 std::ranges::any_of(inputs.checkpoints, invalid_checkpoint) ||
                 std::ranges::any_of(inputs.external_states, invalid_external_state) ||
                 std::ranges::any_of(inputs.thread_ids, invalid_thread_id) ||
@@ -722,9 +720,8 @@ namespace sogen::ttd
                 !std::ranges::is_sorted(inputs.checkpoints, {}, &windows_checkpoint_input_boundary::thread_id_count) ||
                 !std::ranges::is_sorted(inputs.external_states, {}, &external_state_boundary::mapping_change_count) ||
                 !std::ranges::is_sorted(inputs.external_states, {}, &external_state_boundary::memory_region_count) ||
-                !std::ranges::is_sorted(inputs.thread_ids, {}, [](const thread_id_input& input) {
-                    return std::pair(input.step, input.event_number);
-                }))
+                !std::ranges::is_sorted(inputs.thread_ids, {},
+                                        [](const thread_id_input& input) { return std::pair(input.step, input.event_number); }))
             {
                 throw std::runtime_error("Invalid TTD Windows replay inputs");
             }

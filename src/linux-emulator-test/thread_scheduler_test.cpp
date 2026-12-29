@@ -61,8 +61,7 @@ namespace sogen
             ASSERT_NE(exit_entry, nullptr);
             ASSERT_NE(exit_entry->handler, nullptr);
             linux_emu.emu().reg(x86_register::rdi, 7);
-            linux_syscall_context child_exit_context{
-                .emu_ref = linux_emu, .emu = linux_emu.emu(), .proc = linux_emu.process};
+            linux_syscall_context child_exit_context{.emu_ref = linux_emu, .emu = linux_emu.emu(), .proc = linux_emu.process};
             exit_entry->handler(child_exit_context);
 
             ASSERT_EQ(terminated_threads, std::vector<uint32_t>{child_tid});

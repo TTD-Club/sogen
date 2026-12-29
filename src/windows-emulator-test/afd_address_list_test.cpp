@@ -195,8 +195,8 @@ namespace sogen::test
         endpoint_creation_data creation{};
         creation.address_family = 1;
         this->emu->memory.write_memory(this->storage + creation_offset, &creation, sizeof(creation));
-        this->endpoint = this->emu->process.devices.store(io_device_container{
-            u"Afd\\Endpoint", *this->emu, {.buffer = this->storage + creation_offset, .length = sizeof(creation)}});
+        this->endpoint = this->emu->process.devices.store(
+            io_device_container{u"Afd\\Endpoint", *this->emu, {.buffer = this->storage + creation_offset, .length = sizeof(creation)}});
 
         EXPECT_EQ(STATUS_NOT_SUPPORTED, this->query(win_af_inet, 0x400));
     }

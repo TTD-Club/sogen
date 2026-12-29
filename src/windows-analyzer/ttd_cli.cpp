@@ -66,8 +66,8 @@ namespace sogen::ttd
 
         void print_hit(const self_modifying_hit& hit)
         {
-            printf("address=%" PRIx64 " size=%" PRIu64 " write=%" PRIx64 ":0 write_ip=%" PRIx64
-                   " execute=%" PRIx64 ":0 execute_ip=%" PRIx64,
+            printf("address=%" PRIx64 " size=%" PRIu64 " write=%" PRIx64 ":0 write_ip=%" PRIx64 " execute=%" PRIx64
+                   ":0 execute_ip=%" PRIx64,
                    hit.address, hit.size, hit.write_step, hit.write_ip, hit.execute_step, hit.execute_ip);
         }
 
@@ -141,9 +141,8 @@ namespace sogen::ttd
             for (const auto& event : events)
             {
                 const auto print_kind = options.access != "write" || event.kind != access_kind::write;
-                printf("%" PRIx64 ":0 ip=%" PRIx64 " address=%" PRIx64 " size=%" PRIu64 "%s%s", event.step,
-                       event.ip, event.address, event.size, print_kind ? " kind=" : "",
-                       print_kind ? access_kind_name(event.kind) : "");
+                printf("%" PRIx64 ":0 ip=%" PRIx64 " address=%" PRIx64 " size=%" PRIu64 "%s%s", event.step, event.ip, event.address,
+                       event.size, print_kind ? " kind=" : "", print_kind ? access_kind_name(event.kind) : "");
                 if (recorded.has_instruction_bytes() && event.kind == access_kind::execute && event.size < inline_data_limit)
                 {
                     printf(" bytes=%s", to_hex(std::as_bytes(std::span(event.payload)).first(static_cast<size_t>(event.size))).c_str());
@@ -194,10 +193,8 @@ namespace sogen::ttd
                 {
                     current += byte ? to_hex(std::span(&*byte, 1)) : "??";
                 }
-                printf("%" PRIx64 ":0 ip=%" PRIx64 " kind=%s address=%" PRIx64 " size=%" PRIu64
-                       " data=%s value=%s\n",
-                       event.step, event.ip, access_kind_name(event.kind), event.address, event.size,
-                       to_hex(data, 32).c_str(), current.c_str());
+                printf("%" PRIx64 ":0 ip=%" PRIx64 " kind=%s address=%" PRIx64 " size=%" PRIu64 " data=%s value=%s\n", event.step, event.ip,
+                       access_kind_name(event.kind), event.address, event.size, to_hex(data, 32).c_str(), current.c_str());
             }
             return 0;
         }
@@ -268,8 +265,7 @@ namespace sogen::ttd
             }
             scanner->finish();
             scanner->save(options.buffers);
-            printf("TTD buffer scan verified %" PRIu64 " writes; recovered %zu candidates to %s; skipped %" PRIu64
-                   " unreadable bytes\n",
+            printf("TTD buffer scan verified %" PRIu64 " writes; recovered %zu candidates to %s; skipped %" PRIu64 " unreadable bytes\n",
                    scanner->verified_writes(), scanner->count(), options.buffers.string().c_str(), scanner->skipped_bytes());
             return {};
         }
@@ -400,8 +396,8 @@ namespace sogen::ttd
                 }
                 ++mismatches;
                 const auto offset = static_cast<size_t>(observed_end - observed.begin());
-                printf("TTD checkpoint %" PRIx64 ":0 differs at state offset %zx (replayed %zu bytes, recorded %zu bytes)%s\n",
-                       target.step, offset, observed.size(), expected.size(), describe_state_offset(win_emu, offset).c_str());
+                printf("TTD checkpoint %" PRIx64 ":0 differs at state offset %zx (replayed %zu bytes, recorded %zu bytes)%s\n", target.step,
+                       offset, observed.size(), expected.size(), describe_state_offset(win_emu, offset).c_str());
             }
             if (mismatches)
             {
@@ -491,10 +487,8 @@ namespace sogen::ttd
         app.add_option("--ttd-checkpoint-interval", options.checkpoint_interval, "Instructions between recording checkpoints")
             ->capture_default_str();
         app.add_option("--ttd-max-instructions", options.max_instructions, "Stop recording after this many instructions");
-        app.add_option("--virtual-clock-rate", options.virtual_clock_rate,
-                       "Guest instructions per virtual second")->capture_default_str();
-        app.add_option("--ttd-max-virtual-seconds", options.max_virtual_seconds,
-                       "Stop recording at this virtual time");
+        app.add_option("--virtual-clock-rate", options.virtual_clock_rate, "Guest instructions per virtual second")->capture_default_str();
+        app.add_option("--ttd-max-virtual-seconds", options.max_virtual_seconds, "Stop recording at this virtual time");
         app.add_option("--ttd-virtual-deadline-ticks", options.virtual_deadline_ticks,
                        "Internal local virtual-clock deadline inherited by a managed child");
         app.add_option("--ttd-virtual-clock-origin-ticks", options.virtual_clock_origin_ticks,
@@ -706,8 +700,7 @@ namespace sogen::ttd
         }
         const auto local_start_ticks = win_emu.virtual_time_ticks();
         const auto global_start_ticks =
-            options.virtual_clock_origin_ticks +
-            std::min(local_start_ticks, UINT64_MAX - options.virtual_clock_origin_ticks);
+            options.virtual_clock_origin_ticks + std::min(local_start_ticks, UINT64_MAX - options.virtual_clock_origin_ticks);
         ttd::record(win_emu,
                     {
                         .path = options.record,

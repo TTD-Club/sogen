@@ -32,17 +32,18 @@ namespace sogen
             memory_artifact_reporter(windows_emulator& emu, memory_artifact_reporter_options options)
                 : emu_(emu),
                   capture_process_(options.capture_process),
-                  writer_(native_memory_artifact_options{
-                              .output_directory = std::move(options.output_directory),
-                              .platform = "windows",
-                              .process_id = emu.process.process_id,
-                              .max_dump_bytes = options.max_dump_bytes,
-                              .max_process_bytes = options.max_process_bytes,
-                              .max_total_bytes = options.max_total_bytes,
-                          },
-                          [&emu](const uint64_t address, void* data, const size_t size) {
-                              return emu.memory.try_read_memory(address, data, size);
-                          })
+                  writer_(
+                      native_memory_artifact_options{
+                          .output_directory = std::move(options.output_directory),
+                          .platform = "windows",
+                          .process_id = emu.process.process_id,
+                          .max_dump_bytes = options.max_dump_bytes,
+                          .max_process_bytes = options.max_process_bytes,
+                          .max_total_bytes = options.max_total_bytes,
+                      },
+                      [&emu](const uint64_t address, void* data, const size_t size) {
+                          return emu.memory.try_read_memory(address, data, size);
+                      })
             {
             }
 
@@ -70,8 +71,7 @@ namespace sogen
                             this->capture_allocation(record.start_address, "thread_start", record.header.instruction_count,
                                                      record.start_address, 1, true);
                         }
-                        else if constexpr (std::is_same_v<event_type, run_finished_event> ||
-                                           std::is_same_v<event_type, run_failed_event>)
+                        else if constexpr (std::is_same_v<event_type, run_finished_event> || std::is_same_v<event_type, run_failed_event>)
                         {
                             this->capture_end(record.header.instruction_count);
                         }
@@ -95,17 +95,15 @@ namespace sogen
                     return;
                 }
                 const auto regions = this->emu_.memory.get_committed_regions(allocation.allocation_base);
-                if (require_executable && std::ranges::none_of(regions, [](const auto& region) {
-                        return executable(region.permissions);
-                    }))
+                if (require_executable && std::ranges::none_of(regions, [](const auto& region) { return executable(region.permissions); }))
                 {
                     return;
                 }
                 for (const auto& region : regions)
                 {
                     this->writer_.capture_region(
-                        {.address = region.start, .size = region.length, .protection = protection(region.permissions)},
-                        trigger, position, trigger_address, trigger_size);
+                        {.address = region.start, .size = region.length, .protection = protection(region.permissions)}, trigger, position,
+                        trigger_address, trigger_size);
                 }
             }
 
@@ -143,14 +141,11 @@ namespace sogen
                         }
                         prioritized.push_back(
                             {.priority = priority,
-                             .region = {.address = address,
-                                        .size = region.length,
-                                        .protection = protection(region.permissions)}});
+                             .region = {.address = address, .size = region.length, .protection = protection(region.permissions)}});
                     }
                 }
-                std::ranges::sort(prioritized, {}, [](const prioritized_region& item) {
-                    return std::pair{item.priority, item.region.address};
-                });
+                std::ranges::sort(prioritized, {},
+                                  [](const prioritized_region& item) { return std::pair{item.priority, item.region.address}; });
 
                 std::vector<native_memory_region> regions{};
                 regions.reserve(prioritized.size());
@@ -181,8 +176,7 @@ namespace sogen
         };
     } // namespace
 
-    std::unique_ptr<analysis_reporter> create_memory_artifact_reporter(windows_emulator& emu,
-                                                                        memory_artifact_reporter_options options)
+    std::unique_ptr<analysis_reporter> create_memory_artifact_reporter(windows_emulator& emu, memory_artifact_reporter_options options)
     {
         return std::make_unique<memory_artifact_reporter>(emu, std::move(options));
     }

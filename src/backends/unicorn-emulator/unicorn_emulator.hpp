@@ -329,24 +329,24 @@ namespace sogen::unicorn
         };
     }
 
-        inline uint32_t unicorn_tcg_buffer_size()
+    inline uint32_t unicorn_tcg_buffer_size()
+    {
+        constexpr uint32_t default_size = sizeof(void*) >= 8 ? (2u << 30) : (256u << 20);
+        const auto* setting = std::getenv("EMULATOR_UNICORN_TCG_BUFFER_MB");
+        if (setting == nullptr)
         {
-            constexpr uint32_t default_size = sizeof(void*) >= 8 ? (2u << 30) : (256u << 20);
-            const auto* setting = std::getenv("EMULATOR_UNICORN_TCG_BUFFER_MB");
-            if (setting == nullptr)
-            {
-                return default_size;
-            }
-
-            uint32_t megabytes{};
-            const auto length = std::strlen(setting);
-            const auto [end, error] = std::from_chars(setting, setting + length, megabytes);
-            if (error != std::errc{} || end != setting + length || megabytes == 0 || megabytes > 4095)
-            {
-                throw std::invalid_argument("EMULATOR_UNICORN_TCG_BUFFER_MB must be an integer from 1 through 4095");
-            }
-            return megabytes << 20;
+            return default_size;
         }
+
+        uint32_t megabytes{};
+        const auto length = std::strlen(setting);
+        const auto [end, error] = std::from_chars(setting, setting + length, megabytes);
+        if (error != std::errc{} || end != setting + length || megabytes == 0 || megabytes > 4095)
+        {
+            throw std::invalid_argument("EMULATOR_UNICORN_TCG_BUFFER_MB must be an integer from 1 through 4095");
+        }
+        return megabytes << 20;
+    }
 
     // Memory, hooks, context and lifecycle shared by every Unicorn guest architecture. Instruction
     // hooks, segmentation and system-register behavior belong to the architecture adapters.

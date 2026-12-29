@@ -11,6 +11,7 @@
 namespace sogen::ttd
 {
     using timestamp_input_callback = std::function<instruction_hook_continuation(bool rdtscp)>;
+
     class native_input_hasher
     {
       public:
@@ -26,7 +27,6 @@ namespace sogen::ttd
         x86_64_emulator& cpu_;
         uint64_t hash_{1469598103934665603ULL};
     };
-
 
     // RDTSC/RDTSCP are host inputs on hardware-backed engines. Native deterministic recording must intercept both;
     // engines without both hooks fail closed instead of silently producing a non-replayable trace.

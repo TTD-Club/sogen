@@ -730,9 +730,8 @@ namespace sogen
 
             if (c.win_emu.callbacks.on_process_create)
             {
-                c.win_emu.callbacks.on_process_create(
-                    process_id, thread_id, child_application, child_command_line,
-                    (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0);
+                c.win_emu.callbacks.on_process_create(process_id, thread_id, child_application, child_command_line,
+                                                      (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0);
             }
 
             return STATUS_SUCCESS;
@@ -1805,9 +1804,9 @@ namespace sogen
             return STATUS_NOT_SUPPORTED;
         }
 
-        NTSTATUS handle_NtGetNextProcess(const syscall_context& c, const handle process_handle,
-                                         const ACCESS_MASK /*desired_access*/, const ULONG /*handle_attributes*/,
-                                         const ULONG flags, const emulator_object<handle> new_process_handle)
+        NTSTATUS handle_NtGetNextProcess(const syscall_context& c, const handle process_handle, const ACCESS_MASK /*desired_access*/,
+                                         const ULONG /*handle_attributes*/, const ULONG flags,
+                                         const emulator_object<handle> new_process_handle)
         {
             if (!new_process_handle.try_write(NULL_HANDLE))
             {
@@ -1829,8 +1828,7 @@ namespace sogen
                 const auto* current = c.win_emu.find_system_process(process_handle);
                 if (!current)
                 {
-                    return process_handle.value.type == handle_types::process ? STATUS_INVALID_HANDLE
-                                                                             : STATUS_OBJECT_TYPE_MISMATCH;
+                    return process_handle.value.type == handle_types::process ? STATUS_INVALID_HANDLE : STATUS_OBJECT_TYPE_MISMATCH;
                 }
                 next_index = static_cast<size_t>(current - processes.data()) + 1;
             }

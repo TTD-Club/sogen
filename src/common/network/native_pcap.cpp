@@ -42,8 +42,7 @@ namespace sogen::network
             size_t offset{};
             while (offset + 1 < data.size())
             {
-                sum += (std::to_integer<uint8_t>(data[offset]) << 8U) |
-                       std::to_integer<uint8_t>(data[offset + 1]);
+                sum += (std::to_integer<uint8_t>(data[offset]) << 8U) | std::to_integer<uint8_t>(data[offset + 1]);
                 offset += 2;
             }
             if (offset < data.size())
@@ -62,8 +61,7 @@ namespace sogen::network
             return static_cast<uint16_t>(~sum);
         }
 
-        uint16_t transport_checksum(const native_pcap_writer::endpoint& source,
-                                    const native_pcap_writer::endpoint& destination,
+        uint16_t transport_checksum(const native_pcap_writer::endpoint& source, const native_pcap_writer::endpoint& destination,
                                     const uint8_t protocol, const std::span<const std::byte> transport)
         {
             std::vector<std::byte> pseudo{};
@@ -198,8 +196,7 @@ namespace sogen::network
         return result;
     }
 
-    native_pcap_writer::tcp_flow* native_pcap_writer::ensure_tcp_flow(const native_network_event& event,
-                                                                       const bool establish)
+    native_pcap_writer::tcp_flow* native_pcap_writer::ensure_tcp_flow(const native_network_event& event, const bool establish)
     {
         auto existing = this->tcp_flows_.find(event.socket_id);
         if (existing == this->tcp_flows_.end())
@@ -263,8 +260,7 @@ namespace sogen::network
             }
             const auto outbound = event.action == "send" || event.action == "sendto";
             const auto inbound = event.action == "receive" || event.action == "recvfrom";
-            if ((!outbound && !inbound) ||
-                (event.byte_count == 0 && (!event.blocked || event.payload.empty())) ||
+            if ((!outbound && !inbound) || (event.byte_count == 0 && (!event.blocked || event.payload.empty())) ||
                 (event.error != 0 && !event.blocked))
             {
                 return;
@@ -274,9 +270,7 @@ namespace sogen::network
             {
                 return;
             }
-            const auto captured_size = event.blocked
-                                           ? event.payload.size()
-                                           : std::min<uint64_t>(event.payload.size(), event.byte_count);
+            const auto captured_size = event.blocked ? event.payload.size() : std::min<uint64_t>(event.payload.size(), event.byte_count);
             const auto captured = event.payload.first(static_cast<size_t>(captured_size));
             size_t offset{};
             while (offset < captured.size())
@@ -296,8 +290,7 @@ namespace sogen::network
             return;
         }
         if (event.protocol == "udp" && (event.action == "sendto" || event.action == "recvfrom") &&
-            (event.byte_count != 0 || (event.blocked && !event.payload.empty())) &&
-            (event.error == 0 || event.blocked))
+            (event.byte_count != 0 || (event.blocked && !event.payload.empty())) && (event.error == 0 || event.blocked))
         {
             const auto remote = parse_endpoint(event.remote_address);
             if (!remote)
@@ -313,16 +306,13 @@ namespace sogen::network
             {
                 return;
             }
-            const auto captured_size = event.blocked
-                                           ? event.payload.size()
-                                           : std::min<uint64_t>(event.payload.size(), event.byte_count);
+            const auto captured_size = event.blocked ? event.payload.size() : std::min<uint64_t>(event.payload.size(), event.byte_count);
             const auto captured = event.payload.first(static_cast<size_t>(captured_size));
             this->write_udp(local, *remote, event.action == "sendto", captured);
         }
     }
 
-    void native_pcap_writer::write_tcp(tcp_flow& flow, const bool outbound, const uint8_t flags,
-                                        const std::span<const std::byte> payload)
+    void native_pcap_writer::write_tcp(tcp_flow& flow, const bool outbound, const uint8_t flags, const std::span<const std::byte> payload)
     {
         const auto& source = outbound ? flow.local : flow.remote;
         const auto& destination = outbound ? flow.remote : flow.local;
@@ -345,7 +335,7 @@ namespace sogen::network
     }
 
     void native_pcap_writer::write_udp(const endpoint& local, const endpoint& remote, const bool outbound,
-                                        const std::span<const std::byte> payload)
+                                       const std::span<const std::byte> payload)
     {
         const auto& source = outbound ? local : remote;
         const auto& destination = outbound ? remote : local;
@@ -370,7 +360,7 @@ namespace sogen::network
     }
 
     void native_pcap_writer::write_ip_packet(const endpoint& source, const endpoint& destination, const uint8_t protocol,
-                                               std::vector<std::byte> transport)
+                                             std::vector<std::byte> transport)
     {
         std::vector<std::byte> packet{};
         if (source.family == AF_INET)

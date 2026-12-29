@@ -191,6 +191,7 @@ namespace sogen::ttd
             std::array<uint8_t, inline_data_limit> bytes{};
             uint64_t code_id{};
         };
+
         flat_map instruction_cache_{};
         std::vector<cached_instruction> cached_instructions_{};
         flat_map cached_instructions_by_page_{};

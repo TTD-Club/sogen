@@ -97,6 +97,7 @@ namespace sogen
             uint64_t file_actions_size;
             uint64_t file_actions;
         };
+
         struct spawn_attributes
         {
             uint16_t flags;
@@ -105,6 +106,7 @@ namespace sogen
             uint32_t signal_mask;
             int32_t process_group;
         };
+
         constexpr uint16_t supported_flags = 0x000C; // POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
 
         const auto pid_address = get_macos_syscall_argument(c.emu, 0);
@@ -716,6 +718,7 @@ namespace sogen
 
         write_macos_syscall_success(c, supported_features);
     }
+
     void sys_disable_threadsignal(const macos_syscall_context& c)
     {
         // XNU marks the current uthread as unable to receive signals or cancellation; this scheduler never delivers
@@ -723,12 +726,11 @@ namespace sogen
         write_macos_syscall_success(c, 0);
     }
 
-
     void sys_bsdthread_create(const macos_syscall_context& c)
     {
-        const auto thread = c.emu_ref.create_pthread(
-            get_macos_syscall_argument(c.emu, 0), get_macos_syscall_argument(c.emu, 1), get_macos_syscall_argument(c.emu, 2),
-            get_macos_syscall_argument(c.emu, 3), static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 4)));
+        const auto thread = c.emu_ref.create_pthread(get_macos_syscall_argument(c.emu, 0), get_macos_syscall_argument(c.emu, 1),
+                                                     get_macos_syscall_argument(c.emu, 2), get_macos_syscall_argument(c.emu, 3),
+                                                     static_cast<uint32_t>(get_macos_syscall_argument(c.emu, 4)));
         if (!thread)
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EINVAL);
@@ -764,6 +766,7 @@ namespace sogen
         constexpr uint64_t thread_workloop_return = 0x100;
         constexpr uint64_t should_narrow = 0x200;
         constexpr uint64_t setup_dispatch = 0x400;
+
         struct workq_dispatch_config
         {
             uint32_t version;
@@ -814,8 +817,7 @@ namespace sogen
         const auto config_size =
             static_cast<size_t>(std::min<uint64_t>(get_macos_syscall_argument(c.emu, 2), sizeof(workq_dispatch_config)));
         workq_dispatch_config config{};
-        if (config_size < 2 * sizeof(uint32_t) ||
-            !c.emu.try_read_memory(get_macos_syscall_argument(c.emu, 1), &config, config_size))
+        if (config_size < 2 * sizeof(uint32_t) || !c.emu.try_read_memory(get_macos_syscall_argument(c.emu, 1), &config, config_size))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);
             return;

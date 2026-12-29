@@ -219,7 +219,6 @@ namespace sogen
         static void sigreturn(linux_emulator& emu);
         void reset_on_exec();
 
-
         void serialize(utils::buffer_serializer& buffer) const;
         void deserialize(utils::buffer_deserializer& buffer);
 

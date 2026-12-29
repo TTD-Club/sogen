@@ -64,12 +64,12 @@ namespace sogen
         std::map<uint16_t, uint16_t> emulator_to_host_{};
         std::map<uint16_t, uint16_t> host_to_emulator_{};
     };
+
     struct linux_system
     {
         std::function<std::unique_ptr<x86_64_emulator>()> create_backend{};
         uint32_t last_process_id{1};
     };
-
 
     class linux_emulator
     {
@@ -81,6 +81,7 @@ namespace sogen
         std::shared_ptr<posix_emulation_clock> clock_{std::make_shared<posix_emulation_clock>()};
         uint64_t executed_instructions_{0};
         std::unique_ptr<x86_64_emulator> emu_{};
+
       public:
         std::filesystem::path emulation_root{};
         logger log{};
@@ -96,15 +97,12 @@ namespace sogen
         posix_network network{};
         posix_child_processes children{};
 
-
         linux_emulator(std::unique_ptr<x86_64_emulator> emu, const std::filesystem::path& emulation_root);
         linux_emulator(std::unique_ptr<x86_64_emulator> emu, const std::filesystem::path& emulation_root,
                        const std::filesystem::path& executable, std::vector<std::string> argv, const std::vector<std::string>& envp);
-        linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
-                       const std::filesystem::path& emulation_root);
-        linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
-                       const std::filesystem::path& emulation_root, const std::filesystem::path& executable,
-                       std::vector<std::string> argv, const std::vector<std::string>& envp);
+        linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend, const std::filesystem::path& emulation_root);
+        linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend, const std::filesystem::path& emulation_root,
+                       const std::filesystem::path& executable, std::vector<std::string> argv, const std::vector<std::string>& envp);
 
         linux_emulator(const linux_emulator&) = delete;
         linux_emulator& operator=(const linux_emulator&) = delete;
@@ -139,7 +137,6 @@ namespace sogen
         std::function<void(linux_emulator& child)> on_fork{};
         utils::callback_list<void()> on_exec{};
 
-
         // Callback invoked periodically during emulation (every 0x20000 instructions).
         // Used by the web debugger for ASYNCIFY yield and event handling.
         std::function<void()> on_periodic_event{};
@@ -163,6 +160,7 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+
         uint64_t current_instruction_address() const
         {
             return this->current_instruction_address_;
@@ -188,7 +186,6 @@ namespace sogen
             return this->should_stop;
         }
 
-
         stop_reason last_stop_reason() const
         {
             return this->last_stop_reason_;
@@ -201,16 +198,15 @@ namespace sogen
 
         void record_stop(stop_reason reason, std::string detail = {});
         void load_application(const std::filesystem::path& executable, std::vector<std::string> argv, const std::vector<std::string>& envp);
-        void exec_image(const std::filesystem::path& executable, std::vector<std::string> argv,
-                        const std::vector<std::string>& envp);
+        void exec_image(const std::filesystem::path& executable, std::vector<std::string> argv, const std::vector<std::string>& envp);
         uint32_t fork_process(const std::function<void(linux_emulator& child)>& prepare_child = {});
         int wait_status() const;
         void after_syscall(std::function<void()> operation);
+
         bool has_deferred_syscall_operation() const
         {
             return static_cast<bool>(after_syscall_);
         }
-
 
         uint64_t add_memory_violation_observer(
             std::function<memory_violation_continuation(uint64_t, size_t, memory_operation, memory_violation_type)> observer);
@@ -239,7 +235,6 @@ namespace sogen
         void on_instruction_execution(uint64_t address);
         void resolve_irelative_relocations();
         linux_emulator(forked_tag, linux_emulator& parent);
-
     };
 
 } // namespace sogen

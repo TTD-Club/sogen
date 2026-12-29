@@ -114,7 +114,6 @@ namespace sogen
             return std::nullopt;
         }
 
-
         constexpr uint8_t X86_INT3_OPCODE = 0xCC;
 
         struct int3_signal_location
@@ -227,22 +226,22 @@ namespace sogen
         this->initialize_cpu_and_filesystem();
         this->load_application(executable, std::move(argv), envp);
     }
+
     linux_emulator::linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
                                    const std::filesystem::path& emulation_root)
         : linux_emulator(create_backend(), emulation_root)
     {
-        this->system_ = std::make_shared<linux_system>(
-            linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
+        this->system_ =
+            std::make_shared<linux_system>(linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
     }
 
     linux_emulator::linux_emulator(std::function<std::unique_ptr<x86_64_emulator>()> create_backend,
-                                   const std::filesystem::path& emulation_root,
-                                   const std::filesystem::path& executable, std::vector<std::string> argv,
-                                   const std::vector<std::string>& envp)
+                                   const std::filesystem::path& emulation_root, const std::filesystem::path& executable,
+                                   std::vector<std::string> argv, const std::vector<std::string>& envp)
         : linux_emulator(create_backend(), emulation_root, executable, std::move(argv), envp)
     {
-        this->system_ = std::make_shared<linux_system>(
-            linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
+        this->system_ =
+            std::make_shared<linux_system>(linux_system{.create_backend = std::move(create_backend), .last_process_id = this->process.pid});
     }
 
     linux_emulator::linux_emulator(forked_tag, linux_emulator& parent)
@@ -902,7 +901,6 @@ namespace sogen
         {
             ++this->process.active_thread->executed_instructions;
         }
-
 
         if (this->on_periodic_event && (this->executed_instructions_ % 0x20000) == 0)
         {

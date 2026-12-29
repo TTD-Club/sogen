@@ -38,8 +38,7 @@ namespace sogen
             });
         }
 
-        void sleep_thread(const linux_syscall_context& c, const uint64_t request_address, const bool absolute,
-                          const int clock_id)
+        void sleep_thread(const linux_syscall_context& c, const uint64_t request_address, const bool absolute, const int clock_id)
         {
             linux_timespec request{};
             if (!c.emu_ref.memory.try_read_memory(request_address, &request, sizeof(request)))
@@ -53,8 +52,7 @@ namespace sogen
                 return;
             }
 
-            const auto requested_ns =
-                static_cast<uint64_t>(request.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(request.tv_nsec);
+            const auto requested_ns = static_cast<uint64_t>(request.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(request.tv_nsec);
             const auto wall_now = c.emu_ref.clock().realtime_nanoseconds();
             const auto clock_now = clock_id == 0 ? wall_now : c.emu_ref.clock().monotonic_nanoseconds();
             auto remaining = requested_ns;
@@ -81,15 +79,13 @@ namespace sogen
         }
     }
 
-
     void sys_clock_gettime(const linux_syscall_context& c)
     {
         const auto clock_id = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
         const auto tp_addr = get_linux_syscall_argument(c.emu, 1);
 
-        const auto nanoseconds = clock_id == 1 || clock_id == 4
-                                     ? c.emu_ref.clock().monotonic_nanoseconds()
-                                     : c.emu_ref.clock().realtime_nanoseconds();
+        const auto nanoseconds =
+            clock_id == 1 || clock_id == 4 ? c.emu_ref.clock().monotonic_nanoseconds() : c.emu_ref.clock().realtime_nanoseconds();
 
         linux_timespec ts{};
         ts.tv_sec = static_cast<int64_t>(nanoseconds / 1'000'000'000ULL);

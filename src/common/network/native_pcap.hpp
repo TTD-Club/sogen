@@ -54,8 +54,7 @@ namespace sogen::network
         tcp_flow* ensure_tcp_flow(const native_network_event& event, bool establish);
         void write_tcp(tcp_flow& flow, bool outbound, uint8_t flags, std::span<const std::byte> payload = {});
         void write_udp(const endpoint& local, const endpoint& remote, bool outbound, std::span<const std::byte> payload);
-        void write_ip_packet(const endpoint& source, const endpoint& destination, uint8_t protocol,
-                             std::vector<std::byte> transport);
+        void write_ip_packet(const endpoint& source, const endpoint& destination, uint8_t protocol, std::vector<std::byte> transport);
         void write_packet(std::span<const std::byte> packet);
     };
 }

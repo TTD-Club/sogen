@@ -380,8 +380,7 @@ namespace sogen
         }
 
         std::vector<std::string> create_analyzer_arguments(const analysis_options& options, const uint16_t port, const std::string& token,
-                                                           const uint64_t child_id,
-                                                           const std::optional<uint64_t> virtual_deadline_ticks,
+                                                           const uint64_t child_id, const std::optional<uint64_t> virtual_deadline_ticks,
                                                            const uint64_t virtual_clock_origin_ticks)
         {
             auto arguments = create_sandbox_arguments(options, port, token);
@@ -430,8 +429,7 @@ namespace sogen
                 add_output("--network-pcap", options.network_pcap_path);
                 add_output("--stdout", options.stdout_path);
                 add_output("--ttd-record", options.ttd.record);
-                arguments.insert(arguments.end(), {"--report-format", options.report_format,
-                                                   "--ttd-checkpoint-interval",
+                arguments.insert(arguments.end(), {"--report-format", options.report_format, "--ttd-checkpoint-interval",
                                                    std::to_string(options.ttd.checkpoint_interval)});
                 if (options.ttd.max_instructions)
                 {
@@ -440,18 +438,15 @@ namespace sogen
                 arguments.insert(arguments.end(), {"--virtual-clock-rate", std::to_string(options.ttd.virtual_clock_rate)});
                 if (options.ttd.max_virtual_seconds)
                 {
-                    arguments.insert(arguments.end(),
-                                     {"--ttd-max-virtual-seconds", std::to_string(options.ttd.max_virtual_seconds)});
+                    arguments.insert(arguments.end(), {"--ttd-max-virtual-seconds", std::to_string(options.ttd.max_virtual_seconds)});
                 }
                 if (virtual_deadline_ticks.has_value())
                 {
-                    arguments.insert(arguments.end(),
-                                     {"--ttd-virtual-deadline-ticks", std::to_string(*virtual_deadline_ticks)});
+                    arguments.insert(arguments.end(), {"--ttd-virtual-deadline-ticks", std::to_string(*virtual_deadline_ticks)});
                 }
                 if (virtual_clock_origin_ticks)
                 {
-                    arguments.insert(arguments.end(),
-                                     {"--ttd-virtual-clock-origin-ticks", std::to_string(virtual_clock_origin_ticks)});
+                    arguments.insert(arguments.end(), {"--ttd-virtual-clock-origin-ticks", std::to_string(virtual_clock_origin_ticks)});
                 }
                 add_flag("--ttd-no-read-trace", options.ttd.no_read_trace);
                 add_flag("--ttd-no-write-trace", options.ttd.no_write_trace);
@@ -459,10 +454,10 @@ namespace sogen
                 if (!options.memory_dump_directory.empty())
                 {
                     arguments.insert(arguments.end(),
-                                     {"--memory-dump-dir", options.memory_dump_directory.string(),
-                                      "--memory-dump-max-bytes", std::to_string(options.memory_dump_max_bytes),
-                                      "--memory-dump-process-max-bytes", std::to_string(options.memory_dump_process_max_bytes),
-                                      "--memory-dump-total-max-bytes", std::to_string(options.memory_dump_total_max_bytes)});
+                                     {"--memory-dump-dir", options.memory_dump_directory.string(), "--memory-dump-max-bytes",
+                                      std::to_string(options.memory_dump_max_bytes), "--memory-dump-process-max-bytes",
+                                      std::to_string(options.memory_dump_process_max_bytes), "--memory-dump-total-max-bytes",
+                                      std::to_string(options.memory_dump_total_max_bytes)});
                     add_flag("--process-memory-dump", options.process_memory_dump);
                 }
                 for (const auto& module : options.modules)
@@ -969,13 +964,11 @@ namespace sogen
             exit_status = win_emu.process.exit_status;
             if (!exit_status.has_value())
             {
-                const auto virtual_limit = options.ttd.virtual_deadline_ticks.value_or(
-                    options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate);
-                const auto has_virtual_limit =
-                    options.ttd.virtual_deadline_ticks.has_value() || options.ttd.max_virtual_seconds;
+                const auto virtual_limit =
+                    options.ttd.virtual_deadline_ticks.value_or(options.ttd.max_virtual_seconds * options.ttd.virtual_clock_rate);
+                const auto has_virtual_limit = options.ttd.virtual_deadline_ticks.has_value() || options.ttd.max_virtual_seconds;
                 if (options.ttd.records() &&
-                    ((options.ttd.max_instructions &&
-                      win_emu.get_executed_instructions() >= options.ttd.max_instructions) ||
+                    ((options.ttd.max_instructions && win_emu.get_executed_instructions() >= options.ttd.max_instructions) ||
                      (has_virtual_limit && win_emu.virtual_time_ticks() >= virtual_limit)))
                 {
                     do_post_emulation_work(c);
@@ -1371,14 +1364,11 @@ namespace sogen
                         if (local_deadline_ticks.has_value())
                         {
                             const auto current_ticks = running_emulator->virtual_time_ticks();
-                            child_deadline_ticks =
-                                current_ticks >= *local_deadline_ticks ? 0 : *local_deadline_ticks - current_ticks;
-                            child_origin_ticks +=
-                                std::min(current_ticks, UINT64_MAX - child_origin_ticks);
+                            child_deadline_ticks = current_ticks >= *local_deadline_ticks ? 0 : *local_deadline_ticks - current_ticks;
+                            child_origin_ticks += std::min(current_ticks, UINT64_MAX - child_origin_ticks);
                         }
                     }
-                    return create_analyzer_arguments(options, port, token, ++child_counter, child_deadline_ticks,
-                                                     child_origin_ticks);
+                    return create_analyzer_arguments(options, port, token, ++child_counter, child_deadline_ticks, child_origin_ticks);
                 },
                 create_subprocess_launcher(),
                 options.managed_process ? options.managed_process->request().session : process_session_endpoint{});
@@ -1419,14 +1409,13 @@ namespace sogen
             {
                 ui = std::make_unique<ttd::recordable_ui_backend>(std::make_unique<null_ui_backend>());
             }
-            const auto win_emu = setup_emulator(
-                options, args,
-                emulator_interfaces{
-                    .dns_lookup = network::create_dns_lookup(options.network, options.dns_proxy),
-                    .socket_factory = network::create_socket_factory(options.network, options.dns_proxy),
-                    .ui = std::move(ui),
-                    .processes = manager.get(),
-                });
+            const auto win_emu = setup_emulator(options, args,
+                                                emulator_interfaces{
+                                                    .dns_lookup = network::create_dns_lookup(options.network, options.dns_proxy),
+                                                    .socket_factory = network::create_socket_factory(options.network, options.dns_proxy),
+                                                    .ui = std::move(ui),
+                                                    .processes = manager.get(),
+                                                });
             running_emulator = win_emu.get();
             const auto network_reporter = options.network_report_path.empty()
                                               ? std::shared_ptr<network::native_network_reporter>{}
@@ -1434,64 +1423,63 @@ namespace sogen
             const auto network_pcap = options.network_pcap_path.empty()
                                           ? std::shared_ptr<network::native_pcap_writer>{}
                                           : std::make_shared<network::native_pcap_writer>(options.network_pcap_path);
-            const auto emit_network =
-                [emulator = win_emu.get(), network_reporter, network_pcap](const network::native_network_event& event) {
-                    ttd::record_network_event(*emulator, event);
-                    if (network_reporter)
-                    {
-                        network_reporter->append(emulator->process.process_id, emulator->get_executed_instructions(), event);
-                    }
-                    if (network_pcap)
-                    {
-                        network_pcap->append(event);
-                    }
-                };
+            const auto emit_network = [emulator = win_emu.get(), network_reporter,
+                                       network_pcap](const network::native_network_event& event) {
+                ttd::record_network_event(*emulator, event);
+                if (network_reporter)
+                {
+                    network_reporter->append(emulator->process.process_id, emulator->get_executed_instructions(), event);
+                }
+                if (network_pcap)
+                {
+                    network_pcap->append(event);
+                }
+            };
             win_emu->socket_factory().on_event = emit_network;
             const auto offline = options.network == network::network_mode::offline;
-            win_emu->dns_lookup().on_query =
-                [emit_network, offline](const std::string_view hostname, const std::optional<int> /*family*/) {
-                    const auto exchange = network::build_native_dns_exchange(hostname, {});
-                    if (exchange.query.empty())
-                    {
-                        return;
-                    }
-                    const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
-                    emit_network({
-                        .socket_id = socket_id,
-                        .action = "sendto",
-                        .protocol = "udp",
-                        .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
-                        .remote_address = "10.0.2.3:53",
-                        .byte_count = offline ? 0U : exchange.query.size(),
-                        .error = offline ? 1 : 0,
-                        .blocked = offline,
-                        .payload = exchange.query,
-                        .hostname = std::string{hostname},
-                    });
-                };
-            win_emu->dns_lookup().on_resolution =
-                [emit_network, offline](const std::string_view hostname, const std::span<const network::address> results) {
-                    if (offline)
-                    {
-                        return;
-                    }
-                    const auto exchange = network::build_native_dns_exchange(hostname, results);
-                    if (exchange.response.empty())
-                    {
-                        return;
-                    }
-                    const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
-                    emit_network({
-                        .socket_id = socket_id,
-                        .action = "recvfrom",
-                        .protocol = "udp",
-                        .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
-                        .remote_address = "10.0.2.3:53",
-                        .byte_count = exchange.response.size(),
-                        .payload = exchange.response,
-                        .hostname = std::string{hostname},
-                    });
-                };
+            win_emu->dns_lookup().on_query = [emit_network, offline](const std::string_view hostname, const std::optional<int> /*family*/) {
+                const auto exchange = network::build_native_dns_exchange(hostname, {});
+                if (exchange.query.empty())
+                {
+                    return;
+                }
+                const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
+                emit_network({
+                    .socket_id = socket_id,
+                    .action = "sendto",
+                    .protocol = "udp",
+                    .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
+                    .remote_address = "10.0.2.3:53",
+                    .byte_count = offline ? 0U : exchange.query.size(),
+                    .error = offline ? 1 : 0,
+                    .blocked = offline,
+                    .payload = exchange.query,
+                    .hostname = std::string{hostname},
+                });
+            };
+            win_emu->dns_lookup().on_resolution = [emit_network, offline](const std::string_view hostname,
+                                                                          const std::span<const network::address> results) {
+                if (offline)
+                {
+                    return;
+                }
+                const auto exchange = network::build_native_dns_exchange(hostname, results);
+                if (exchange.response.empty())
+                {
+                    return;
+                }
+                const auto socket_id = static_cast<uint64_t>(std::hash<std::string_view>{}(hostname)) | (1ULL << 63U);
+                emit_network({
+                    .socket_id = socket_id,
+                    .action = "recvfrom",
+                    .protocol = "udp",
+                    .local_address = "10.0.2.15:" + std::to_string(49152 + (socket_id % 16384)),
+                    .remote_address = "10.0.2.3:53",
+                    .byte_count = exchange.response.size(),
+                    .payload = exchange.response,
+                    .hostname = std::string{hostname},
+                });
+            };
             const auto network_capture_guard = utils::finally([&win_emu] {
                 win_emu->socket_factory().on_event = {};
                 win_emu->dns_lookup().on_query = {};
@@ -1537,13 +1525,12 @@ namespace sogen
 
             if (!options.memory_dump_directory.empty())
             {
-                reporters.emplace_back(create_memory_artifact_reporter(
-                    *win_emu,
-                    {.output_directory = options.memory_dump_directory,
-                     .max_dump_bytes = options.memory_dump_max_bytes,
-                     .max_process_bytes = options.memory_dump_process_max_bytes,
-                     .max_total_bytes = options.memory_dump_total_max_bytes,
-                     .capture_process = options.process_memory_dump}));
+                reporters.emplace_back(
+                    create_memory_artifact_reporter(*win_emu, {.output_directory = options.memory_dump_directory,
+                                                               .max_dump_bytes = options.memory_dump_max_bytes,
+                                                               .max_process_bytes = options.memory_dump_process_max_bytes,
+                                                               .max_total_bytes = options.memory_dump_total_max_bytes,
+                                                               .capture_process = options.process_memory_dump}));
             }
 
             if (!options.report_path.empty())
@@ -1881,16 +1868,13 @@ namespace sogen
             app.add_option("--network-pcap", options.network_pcap_path, "Write synthetic guest socket frames as a raw-IP PCAP");
             app.add_option("--report-format", options.report_format, "Report format (supported: jsonl)")->capture_default_str();
             app.add_option("--stdout", options.stdout_path, "Write guest console output to a file");
-            app.add_option("--memory-dump-dir", options.memory_dump_directory,
-                           "Write live memory-capture artifacts to this directory");
-            app.add_option("--memory-dump-max-bytes", options.memory_dump_max_bytes,
-                           "Maximum bytes in one allocation capture");
+            app.add_option("--memory-dump-dir", options.memory_dump_directory, "Write live memory-capture artifacts to this directory");
+            app.add_option("--memory-dump-max-bytes", options.memory_dump_max_bytes, "Maximum bytes in one allocation capture");
             app.add_option("--memory-dump-process-max-bytes", options.memory_dump_process_max_bytes,
                            "Maximum bytes in one process-memory capture");
             app.add_option("--memory-dump-total-max-bytes", options.memory_dump_total_max_bytes,
                            "Maximum memory-capture bytes for one process");
-            app.add_flag("--process-memory-dump", options.process_memory_dump,
-                         "Capture committed process memory at analysis end");
+            app.add_flag("--process-memory-dump", options.process_memory_dump, "Capture committed process memory at analysis end");
             app.add_option("--whp-exec-hook", options.whp_execution_hook_mode, "WHP memory execution hook mode")
                 ->capture_default_str()
                 ->check(CLI::IsMember({"auto", "int3"}));

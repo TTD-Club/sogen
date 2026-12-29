@@ -133,14 +133,13 @@ namespace sogen
         std::function<void(macos_emulator& child)> on_fork{};
         utils::callback_list<void()> on_exec{};
 
-        bool register_pthreads(uint64_t thread_entry_point, uint64_t workqueue_entry_point, uint64_t pthread_size,
-                               uint32_t tsd_offset, uint32_t mach_thread_self_offset, uint64_t stack_hint);
+        bool register_pthreads(uint64_t thread_entry_point, uint64_t workqueue_entry_point, uint64_t pthread_size, uint32_t tsd_offset,
+                               uint32_t mach_thread_self_offset, uint64_t stack_hint);
         void open_workqueue();
         bool queue_workqueue_threads(uint32_t count, uint32_t priority, bool cooperative);
         bool queue_workloop(uint64_t workloop_id, const macos_kevent_qos& event);
         bool return_workqueue_thread();
-        std::optional<uint64_t> create_pthread(uint64_t function, uint64_t argument, uint64_t stack, uint64_t pthread_self,
-                                               uint32_t flags);
+        std::optional<uint64_t> create_pthread(uint64_t function, uint64_t argument, uint64_t stack, uint64_t pthread_self, uint32_t flags);
         bool terminate_pthread();
         uint64_t current_thread_id() const;
         uint32_t current_thread_port() const;
@@ -159,8 +158,8 @@ namespace sogen
         macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
                        const std::filesystem::path& executable, const std::vector<std::string>& argv, const std::vector<std::string>& envp);
         macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root,
-                       const std::filesystem::path& executable, const std::string& executable_path,
-                       const std::vector<std::string>& argv, const std::vector<std::string>& envp);
+                       const std::filesystem::path& executable, const std::string& executable_path, const std::vector<std::string>& argv,
+                       const std::vector<std::string>& envp);
         macos_emulator(x86_64_emulator_factory create_backend, std::filesystem::path emulation_root, std::span<const std::byte> image,
                        const std::string& executable_path, const std::vector<std::string>& argv, const std::vector<std::string>& envp);
 
@@ -192,6 +191,7 @@ namespace sogen
         {
             return this->executed_instructions_;
         }
+
         void configure_virtual_clock(const uint64_t ticks_per_second, const uint64_t limit_seconds)
         {
             this->clock_->configure(ticks_per_second, limit_seconds);
@@ -206,14 +206,15 @@ namespace sogen
         {
             return *this->clock_;
         }
+
         bool stop_requested() const
         {
             return this->should_stop_;
         }
 
-
         // Runs once the CPU has left the current syscall, for work that replaces or copies the running image.
         void after_syscall(std::function<void()> operation);
+
         bool has_deferred_syscall_operation() const
         {
             return static_cast<bool>(after_syscall_);

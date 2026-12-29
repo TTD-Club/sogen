@@ -1520,8 +1520,7 @@ namespace sogen
                         basic_info.PageSize = 0x1000;
                         basic_info.NumberOfPhysicalPages = c.win_emu.fake_env.physical_page_count;
                         basic_info.LowestPhysicalPageNumber = lowest_physical_page;
-                        basic_info.HighestPhysicalPageNumber =
-                            c.win_emu.fake_env.physical_page_count + physical_page_hole_count - 1;
+                        basic_info.HighestPhysicalPageNumber = c.win_emu.fake_env.physical_page_count + physical_page_hole_count - 1;
                         basic_info.AllocationGranularity = ALLOCATION_GRANULARITY;
                         basic_info.MinimumUserModeAddress = MIN_ALLOCATION_ADDRESS;
                         // WoW64 converts this for 32-bit code, whose images are all reported as large address aware.
@@ -1602,8 +1601,7 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 return handle_query<SYSTEM_BASIC_PERFORMANCE_INFORMATION64>(
-                    c.emu, system_information, system_information_length, return_length,
-                    [&](SYSTEM_BASIC_PERFORMANCE_INFORMATION64& info) {
+                    c.emu, system_information, system_information_length, return_length, [&](SYSTEM_BASIC_PERFORMANCE_INFORMATION64& info) {
                         const auto physical_pages = c.win_emu.fake_env.physical_page_count;
                         info.AvailablePages = physical_pages / 2;
                         info.CommittedPages = physical_pages / 4;

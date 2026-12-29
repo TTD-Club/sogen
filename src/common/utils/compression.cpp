@@ -243,8 +243,7 @@ namespace sogen
                 this->frame_complete_ = result == 0;
             }
 
-            std::vector<std::byte> compress(const std::span<const std::byte> data, const int compression_level,
-                                            const unsigned workers)
+            std::vector<std::byte> compress(const std::span<const std::byte> data, const int compression_level, const unsigned workers)
             {
                 const auto max_size = ZSTD_compressBound(data.size());
                 std::vector<std::byte> result(max_size);

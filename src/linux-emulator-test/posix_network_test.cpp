@@ -69,12 +69,11 @@ namespace sogen
             }
             return network::address{address};
         }
+
         uint32_t read_pcap_u32(const std::vector<uint8_t>& bytes, const size_t offset)
         {
-            return static_cast<uint32_t>(bytes.at(offset)) |
-                   (static_cast<uint32_t>(bytes.at(offset + 1)) << 8U) |
-                   (static_cast<uint32_t>(bytes.at(offset + 2)) << 16U) |
-                   (static_cast<uint32_t>(bytes.at(offset + 3)) << 24U);
+            return static_cast<uint32_t>(bytes.at(offset)) | (static_cast<uint32_t>(bytes.at(offset + 1)) << 8U) |
+                   (static_cast<uint32_t>(bytes.at(offset + 2)) << 16U) | (static_cast<uint32_t>(bytes.at(offset + 3)) << 24U);
         }
 
         size_t pcap_packet_count(const std::vector<uint8_t>& bytes)
@@ -246,10 +245,10 @@ namespace sogen
         ASSERT_EQ(static_cast<ssize_t>(query.size()), ::recv(proxy.get(), received.data(), received.size(), 0));
         EXPECT_EQ(query, std::string(received.data(), query.size()));
     }
+
     TEST(posix_network_test, native_pcap_contains_raw_ip_handshake_and_payload_frames)
     {
-        const auto path = std::filesystem::temp_directory_path() /
-                          ("sogen-native-network-" + std::to_string(::getpid()) + ".pcap");
+        const auto path = std::filesystem::temp_directory_path() / ("sogen-native-network-" + std::to_string(::getpid()) + ".pcap");
         const std::string payload{"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"};
         {
             network::native_pcap_writer writer{path};
@@ -284,20 +283,20 @@ namespace sogen
 
     TEST(posix_network_test, native_report_hex_encodes_payload_bytes)
     {
-        const auto path = std::filesystem::temp_directory_path() /
-                          ("sogen-native-network-" + std::to_string(::getpid()) + ".jsonl");
+        const auto path = std::filesystem::temp_directory_path() / ("sogen-native-network-" + std::to_string(::getpid()) + ".jsonl");
         const std::array payload{std::byte{0xAB}, std::byte{0x01}};
         {
             network::native_network_reporter reporter{path};
-            reporter.append(7, 11, {
-                .socket_id = 79,
-                .action = "sendto",
-                .protocol = "udp",
-                .local_address = "10.0.2.15:49152",
-                .remote_address = "10.0.2.3:53",
-                .byte_count = payload.size(),
-                .payload = payload,
-            });
+            reporter.append(7, 11,
+                            {
+                                .socket_id = 79,
+                                .action = "sendto",
+                                .protocol = "udp",
+                                .local_address = "10.0.2.15:49152",
+                                .remote_address = "10.0.2.3:53",
+                                .byte_count = payload.size(),
+                                .payload = payload,
+                            });
         }
         std::ifstream input{path};
         const std::string report{
@@ -310,8 +309,7 @@ namespace sogen
 
     TEST(posix_network_test, native_pcap_does_not_invent_a_handshake_for_blocked_payloads)
     {
-        const auto path = std::filesystem::temp_directory_path() /
-                          ("sogen-native-network-blocked-" + std::to_string(::getpid()) + ".pcap");
+        const auto path = std::filesystem::temp_directory_path() / ("sogen-native-network-blocked-" + std::to_string(::getpid()) + ".pcap");
         const std::string payload{"blocked-intent"};
         {
             network::native_pcap_writer writer{path};

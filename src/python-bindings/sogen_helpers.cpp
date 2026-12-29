@@ -415,16 +415,15 @@ namespace sogen::py
             throw std::invalid_argument("nt_product_type must fit in one byte");
         }
         settings.fake_env.nt_product_type = static_cast<uint8_t>(product_type);
-        settings.fake_env.physical_page_count =
-            get_kwarg<uint32_t>(kwargs, "physical_page_count", settings.fake_env.physical_page_count);
+        settings.fake_env.physical_page_count = get_kwarg<uint32_t>(kwargs, "physical_page_count", settings.fake_env.physical_page_count);
         settings.fake_env.volume_bytes_per_sector =
             get_kwarg<uint32_t>(kwargs, "volume_bytes_per_sector", settings.fake_env.volume_bytes_per_sector);
-        settings.fake_env.volume_sectors_per_allocation_unit = get_kwarg<uint32_t>(
-            kwargs, "volume_sectors_per_allocation_unit", settings.fake_env.volume_sectors_per_allocation_unit);
-        settings.fake_env.volume_total_allocation_units = get_kwarg<uint64_t>(
-            kwargs, "volume_total_allocation_units", settings.fake_env.volume_total_allocation_units);
-        settings.fake_env.volume_available_allocation_units = get_kwarg<uint64_t>(
-            kwargs, "volume_available_allocation_units", settings.fake_env.volume_available_allocation_units);
+        settings.fake_env.volume_sectors_per_allocation_unit =
+            get_kwarg<uint32_t>(kwargs, "volume_sectors_per_allocation_unit", settings.fake_env.volume_sectors_per_allocation_unit);
+        settings.fake_env.volume_total_allocation_units =
+            get_kwarg<uint64_t>(kwargs, "volume_total_allocation_units", settings.fake_env.volume_total_allocation_units);
+        settings.fake_env.volume_available_allocation_units =
+            get_kwarg<uint64_t>(kwargs, "volume_available_allocation_units", settings.fake_env.volume_available_allocation_units);
         settings.fake_env.minimum_process_count =
             get_kwarg<uint32_t>(kwargs, "minimum_process_count", settings.fake_env.minimum_process_count);
         settings.relative_time_frequency = get_kwarg<uint64_t>(kwargs, "virtual_clock_rate", settings.relative_time_frequency);

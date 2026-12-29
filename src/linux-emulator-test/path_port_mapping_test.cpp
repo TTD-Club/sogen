@@ -803,6 +803,7 @@ namespace sogen
             EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_lseek, static_cast<uint64_t>(descriptor), 0, seek_cur), -linux_espipe);
         }
     }
+
     TEST(LinuxFileDescriptorTest, EventfdTransfersAndAccumulatesCounters)
     {
         constexpr int linux_efd_semaphore = 1;
@@ -838,9 +839,9 @@ namespace sogen
 
         const auto semaphore_fd = invoke_syscall(emu, linux_syscalls::LINUX_SYS_eventfd2, 2, linux_efd_semaphore | linux_efd_nonblock);
         ASSERT_GE(semaphore_fd, 0);
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_read, static_cast<uint64_t>(semaphore_fd), guest_memory_base,
-                                 sizeof(uint64_t)),
-                  sizeof(uint64_t));
+        EXPECT_EQ(
+            invoke_syscall(emu, linux_syscalls::LINUX_SYS_read, static_cast<uint64_t>(semaphore_fd), guest_memory_base, sizeof(uint64_t)),
+            sizeof(uint64_t));
         emu.memory.read_memory(guest_memory_base, &value, sizeof(value));
         EXPECT_EQ(value, 1);
 
@@ -848,10 +849,10 @@ namespace sogen
         emu.memory.write_memory(guest_memory_base, &value, sizeof(value));
         EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(fd), guest_memory_base, sizeof(uint64_t)),
                   -linux_einval);
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(fd), guest_memory_base,
-                                 sizeof(uint32_t)),
+        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(fd), guest_memory_base, sizeof(uint32_t)),
                   -linux_einval);
     }
+
     TEST(LinuxFileDescriptorTest, EpollFiniteTimeoutDoesNotBusyLoop)
     {
         temp_tree temp{};
@@ -864,11 +865,11 @@ namespace sogen
         ASSERT_GE(epoll_fd, 0);
 
         const auto started = std::chrono::steady_clock::now();
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base, 1, 20),
-                  0);
+        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base, 1, 20), 0);
         const auto elapsed = std::chrono::steady_clock::now() - started;
         EXPECT_GE(elapsed, std::chrono::milliseconds(10));
     }
+
     TEST(LinuxFileDescriptorTest, EpollFiniteTimeoutBlocksOnlyTheCallingGuestThread)
     {
         temp_tree temp{};
@@ -884,9 +885,7 @@ namespace sogen
         ASSERT_GE(epoll_fd, 0);
 
         const auto started = std::chrono::steady_clock::now();
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd),
-                                 guest_memory_base, 1, 20),
-                  0);
+        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base, 1, 20), 0);
         EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(10));
         EXPECT_EQ(emu.process.threads.at(first_tid).wait_state, thread_wait_state::sleeping);
         EXPECT_TRUE(emu.perform_thread_switch());
@@ -897,6 +896,7 @@ namespace sogen
         EXPECT_EQ(emu.current_thread_id(), first_tid);
         EXPECT_EQ(emu.process.threads.at(first_tid).wait_state, thread_wait_state::running);
     }
+
     TEST(LinuxFileDescriptorTest, EdgeTriggeredEpollReportsOnlyReadinessTransitions)
     {
         constexpr uint32_t epoll_out = 0x004;
@@ -920,20 +920,20 @@ namespace sogen
         ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_ctl, static_cast<uint64_t>(epoll_fd), epoll_ctl_add,
                                  static_cast<uint64_t>(event_fd), guest_memory_base),
                   0);
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd),
-                                 guest_memory_base + 0x100, 1, 0),
-                  1);
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd),
-                                 guest_memory_base + 0x100, 1, 0),
-                  0);
+        EXPECT_EQ(
+            invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base + 0x100, 1, 0), 1);
+        EXPECT_EQ(
+            invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base + 0x100, 1, 0), 0);
         EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_ctl, static_cast<uint64_t>(epoll_fd), epoll_ctl_add,
                                  static_cast<uint64_t>(event_fd), guest_memory_base),
                   -17);
     }
+
     TEST(LinuxProcessSyscallTest, PrlimitReturnsAndUpdatesResourceLimits)
     {
         constexpr uint32_t linux_rlimit_nofile = 7;
         constexpr int64_t linux_einval = 22;
+
         struct linux_rlimit
         {
             uint64_t current;
@@ -954,9 +954,7 @@ namespace sogen
 
         const linux_rlimit updated{.current = 2048, .maximum = 1U << 20};
         emu.memory.write_memory(guest_memory_base + 0x100, &updated, sizeof(updated));
-        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_prlimit64, 0, linux_rlimit_nofile,
-                                 guest_memory_base + 0x100),
-                  0);
+        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_prlimit64, 0, linux_rlimit_nofile, guest_memory_base + 0x100), 0);
         ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_prlimit64, 0, linux_rlimit_nofile, 0, guest_memory_base), 0);
         emu.memory.read_memory(guest_memory_base, &limit, sizeof(limit));
         EXPECT_EQ(limit.current, updated.current);
@@ -964,10 +962,10 @@ namespace sogen
 
         const linux_rlimit invalid{.current = 3, .maximum = 2};
         emu.memory.write_memory(guest_memory_base + 0x100, &invalid, sizeof(invalid));
-        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_prlimit64, 0, linux_rlimit_nofile,
-                                 guest_memory_base + 0x100),
+        EXPECT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_prlimit64, 0, linux_rlimit_nofile, guest_memory_base + 0x100),
                   -linux_einval);
     }
+
     TEST(LinuxFileDescriptorTest, InfiniteEpollWaitDoesNotBusyLoop)
     {
         temp_tree temp{};
@@ -981,18 +979,14 @@ namespace sogen
 
         const auto started = std::chrono::steady_clock::now();
         auto wait = std::async(std::launch::async, [&] {
-            return invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd),
-                                  guest_memory_base, 1, static_cast<uint64_t>(-1));
+            return invoke_syscall(emu, linux_syscalls::LINUX_SYS_epoll_wait, static_cast<uint64_t>(epoll_fd), guest_memory_base, 1,
+                                  static_cast<uint64_t>(-1));
         });
         EXPECT_EQ(wait.wait_for(std::chrono::milliseconds(25)), std::future_status::timeout);
         emu.stop();
         EXPECT_EQ(wait.get(), 0);
         EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(25));
     }
-
-
-
-
 
     TEST(LinuxSocketSyscallTest, SocketpairTransfersData)
     {
@@ -1016,8 +1010,8 @@ namespace sogen
 
         constexpr std::string_view message{"ping"};
         write_guest_string(emu, guest_memory_base + 0x100, message);
-        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(descriptors.at(0)),
-                                 guest_memory_base + 0x100, message.size()),
+        ASSERT_EQ(invoke_syscall(emu, linux_syscalls::LINUX_SYS_write, static_cast<uint64_t>(descriptors.at(0)), guest_memory_base + 0x100,
+                                 message.size()),
                   message.size());
         EXPECT_EQ(read_guest_file(emu, descriptors.at(1), message.size()), message);
 #endif

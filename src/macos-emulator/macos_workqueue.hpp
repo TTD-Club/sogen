@@ -12,6 +12,7 @@
 namespace sogen
 {
 #pragma pack(push, 1)
+
     // Darwin's kevent_qos_s ABI. Keeping the guest layout explicit avoids depending on host SDK headers.
     struct macos_kevent_qos
     {
@@ -39,6 +40,7 @@ namespace sogen
         uint32_t joinable_offset_bits{};
         uint32_t workqueue_quantum_expiry_offset{};
     };
+
 #pragma pack(pop)
     static_assert(sizeof(macos_kevent_qos) == 72);
     static_assert(sizeof(macos_pthread_registration_data) == 56);

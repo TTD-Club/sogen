@@ -463,6 +463,7 @@ namespace sogen
             write_stat_result(c, posix_stat_path(c.emu_ref.file_sys, guest_path, follow_symlinks), buf_addr);
         }
     }
+
     namespace
     {
         void read_eventfd(const linux_syscall_context& c, posix_fd& fd, const uint64_t address, const uint64_t count)
@@ -517,7 +518,6 @@ namespace sogen
             write_linux_syscall_result(c, sizeof(value));
         }
     }
-
 
     void sys_read(const linux_syscall_context& c)
     {

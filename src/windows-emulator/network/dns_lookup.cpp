@@ -70,8 +70,7 @@ namespace sogen
 
             uint16_t read_u16(const std::string_view data, const size_t offset)
             {
-                return static_cast<uint16_t>((static_cast<uint8_t>(data[offset]) << 8U) |
-                                             static_cast<uint8_t>(data[offset + 1]));
+                return static_cast<uint16_t>((static_cast<uint8_t>(data[offset]) << 8U) | static_cast<uint8_t>(data[offset + 1]));
             }
 
             std::optional<size_t> skip_dns_name(const std::string_view data, size_t offset)
@@ -96,8 +95,7 @@ namespace sogen
                 return std::nullopt;
             }
 
-            std::vector<address> resolve_with_proxy(const std::string_view hostname, const std::optional<int> family,
-                                                    const address& proxy)
+            std::vector<address> resolve_with_proxy(const std::string_view hostname, const std::optional<int> family, const address& proxy)
             {
                 if (hostname.empty() || (family && *family != AF_UNSPEC && *family != AF_INET) || proxy.get_port() == 0)
                 {

@@ -249,8 +249,8 @@ namespace sogen
             });
         }
 
-        process_error queue_user_apc(const uint32_t thread_id, const uint32_t flags, const uint64_t routine,
-                                     const uint64_t argument1, const uint64_t argument2, const uint64_t argument3) override
+        process_error queue_user_apc(const uint32_t thread_id, const uint32_t flags, const uint64_t routine, const uint64_t argument1,
+                                     const uint64_t argument2, const uint64_t argument3) override
         {
             return this->access_emulator([&] {
                 auto* thread = this->find_thread(thread_id);
