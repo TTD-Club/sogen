@@ -404,6 +404,8 @@ namespace sogen
     size_t host_file::read(const std::span<std::byte> buffer)
     {
         this->switch_direction(io_direction::read);
+        // Another handle may have extended the file since a read reached its end, and musl's fread keeps the end-of-file state.
+        clearerr(this->file_);
         return fread(buffer.data(), 1, buffer.size(), this->file_);
     }
 

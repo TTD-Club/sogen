@@ -240,7 +240,8 @@ namespace sogen::test
 
     TEST_F(SystemProcessListTest, TheUsersOwnProcessesOpenForQueries)
     {
-        const auto* explorer = find(this->query_full_list(), u"explorer.exe");
+        const auto processes = this->query_full_list();
+        const auto* explorer = find(processes, u"explorer.exe");
         ASSERT_NE(nullptr, explorer);
 
         handle process{};

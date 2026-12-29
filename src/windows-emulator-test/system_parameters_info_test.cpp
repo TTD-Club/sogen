@@ -878,7 +878,8 @@ namespace sogen::test
                     .iWindowsEffect = windows_effect,
                     .iWindowsEffectMSec = 0,
                     .lpszWindowsEffectDLL = 0,
-                    .iWindowsEffectOrdinal = 0};
+                    .iWindowsEffectOrdinal = 0,
+                    .padding = 0};
         }
 
         class SystemParametersInfoAccessibilityTest : public SystemParametersInfoTest

@@ -54,7 +54,7 @@ def main() -> None:
         # replay alone and match every checkpoint without the process manager that supplied those inputs.
         child_trace = pathlib.Path(directory) / "thread-inputs.sogttd"
         run("--enable-children", "--trace-children", "--ttd-record", str(child_trace),
-            "--ttd-checkpoint-interval", "100000", *emulator_args, sample, "ttd-thread-parent")
+            "--ttd-checkpoint-interval", "1000", *emulator_args, sample, "ttd-thread-parent")
         child_traces = list(child_trace.parent.glob(f"{child_trace.stem}.child-*{child_trace.suffix}"))
         assert len(child_traces) == 1, child_traces
         run("--ttd-replay", str(child_traces[0]), "--ttd-verify-checkpoints",

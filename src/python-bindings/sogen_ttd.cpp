@@ -364,8 +364,9 @@ namespace sogen::py
                 .value("WRITE", access_kind::write, "A write by a guest instruction")
                 .value("EXECUTE", access_kind::execute)
                 .value("HOST_WRITE", access_kind::host_write, "A write Sogen makes itself: syscall output, loader, exception frames")
+                // A named member, because the stub generator needs a name and Python 3.10 gives combined flags none.
+                .value("ALL", static_cast<access_kind>(ttd::all_access_kinds))
                 .export_values();
-            m.attr("ALL") = static_cast<access_kind>(ttd::all_access_kinds);
             const nb::exception<ttd::divergence_error> divergence_error(m, "DivergenceError", PyExc_RuntimeError);
             const nb::exception<ttd::operation_cancelled> operation_cancelled(m, "OperationCancelled", PyExc_RuntimeError);
 

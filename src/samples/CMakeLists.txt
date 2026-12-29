@@ -13,7 +13,10 @@ if(NOT SOGEN_BUILD_GUEST_SAMPLES_ONLY)
   add_subdirectory(steam-shim)
 endif()
 add_subdirectory(test-sample)
-add_subdirectory(ttd-step-sample)
+# ttd-step-sample steps x86 instructions.
+if(NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+  add_subdirectory(ttd-step-sample)
+endif()
 # Python wheels run the x86-64 hook guest on every host.
 if(NOT SOGEN_BUILD_GUEST_SAMPLES_ONLY OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
   add_subdirectory(hook-sample)

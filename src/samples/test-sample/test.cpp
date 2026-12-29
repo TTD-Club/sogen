@@ -35,6 +35,15 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 
+#ifdef __MINGW32__
+// MinGW's kernel32 import library has these functions, but its headers do not declare them.
+extern "C"
+{
+    HRESULT WINAPI GetThreadDescription(HANDLE thread, PWSTR* description);
+    HRESULT WINAPI SetThreadDescription(HANDLE thread, PCWSTR description);
+}
+#endif
+
 using namespace std::literals;
 
 // Externally visible and potentially modifiable state
@@ -4010,7 +4019,7 @@ namespace
 
         using get_file_information_by_name_t = BOOL(WINAPI*)(PCWSTR, int, PVOID, ULONG);
         const auto get_file_information_by_name = reinterpret_cast<get_file_information_by_name_t>(
-            GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName"));
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName")));
         if (!get_file_information_by_name)
         {
             return true;
