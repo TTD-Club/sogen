@@ -97,6 +97,8 @@ namespace sogen
         std::u16string true_case(std::u16string_view spelled) const;
 
         // Host mode: guest paths are host paths (apart from mappings), with no emulation root.
+        // This is instance-dependent in Windows builds; non-Windows builds always emulate a root.
+        // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
         bool is_host_mode() const
         {
 #ifdef OS_WINDOWS

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 #include "handles.hpp"
@@ -147,8 +148,9 @@ namespace sogen
 
     constexpr const system_process* find_system_process(const uint64_t id)
     {
-        const auto entry = std::ranges::find(system_processes, id, [](const system_process& process) { return uint64_t{process.id}; });
-        return entry == system_processes.end() ? nullptr : &*entry;
+        const std::span processes{system_processes};
+        const auto entry = std::ranges::find(processes, id, [](const system_process& process) { return uint64_t{process.id}; });
+        return entry == processes.end() ? nullptr : &*entry;
     }
 
     constexpr handle make_system_process_handle(const system_process& process)

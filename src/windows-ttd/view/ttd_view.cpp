@@ -1,6 +1,8 @@
 #include "ttd_view.hpp"
 
+#if !defined(_M_ARM64)
 #include <unicorn_x86_64_emulator.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,9 +28,18 @@ namespace sogen::ttd
             return text.str();
         }
 
+        std::unique_ptr<x86_64_emulator> create_cpu()
+        {
+#if defined(_M_ARM64)
+            throw std::runtime_error("Unicorn is not available in this Windows ARM64 build");
+#else
+            return unicorn::create_x86_64_emulator();
+#endif
+        }
+
         std::unique_ptr<x86_64_emulator> cpu_with_registers(const std::vector<std::byte>& registers)
         {
-            auto cpu = unicorn::create_x86_64_emulator();
+            auto cpu = create_cpu();
             cpu->restore_registers(registers);
             // Snapshots are taken while the recording CPU runs, where the backend keeps the arithmetic and direction flags
             // outside the flags register; starting the CPU would rebuild them from the flags register and lose them.
@@ -43,7 +55,7 @@ namespace sogen::ttd
     {
       public:
         view_engine()
-            : cpu_(unicorn::create_x86_64_emulator())
+            : cpu_(create_cpu())
         {
             auto& cpu = *cpu_;
             cpu.hook_memory_execution_metadata([this](cpu_interface&, const uint64_t address, const size_t size) {
@@ -498,7 +510,7 @@ namespace sogen::ttd
             thread_local uint64_t loaded{};
             if (!cpu)
             {
-                cpu = unicorn::create_x86_64_emulator();
+                cpu = create_cpu();
             }
             if (loaded != id)
             {
