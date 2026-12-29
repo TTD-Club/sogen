@@ -15,9 +15,12 @@ target_link_libraries(windows-ttd-view PUBLIC
   emulator
 )
 
-target_link_libraries(windows-ttd-view PRIVATE
-  unicorn-emulator
-)
+if(SOGEN_ENABLE_UNICORN)
+  target_link_libraries(windows-ttd-view PRIVATE unicorn-emulator)
+elseif(MSVC)
+  # Without Unicorn, creating the CPU always throws and the code after it is unreachable.
+  target_compile_options(windows-ttd-view PRIVATE /wd4702)
+endif()
 
 target_include_directories(windows-ttd-view INTERFACE "${CMAKE_CURRENT_LIST_DIR}")
 
