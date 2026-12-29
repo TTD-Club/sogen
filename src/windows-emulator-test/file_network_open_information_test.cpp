@@ -39,6 +39,7 @@ namespace sogen::test
             {
                 const auto path = windows_path{'x', {u"data.bin"}};
                 file f{};
+                f.access_mask = FILE_READ_ATTRIBUTES;
                 f.handle = guest_file{this->emu.file_sys, path, u"rb", this->emu.file_sys.open(path, u"rb").file};
                 EXPECT_TRUE(f.handle);
                 return this->emu.process.files.store(std::move(f));
@@ -47,6 +48,7 @@ namespace sogen::test
             handle open_directory()
             {
                 file f{};
+                f.access_mask = FILE_READ_ATTRIBUTES;
                 f.handle = guest_file{this->emu.file_sys, windows_path{'x', {}}};
                 return this->emu.process.files.store(std::move(f));
             }

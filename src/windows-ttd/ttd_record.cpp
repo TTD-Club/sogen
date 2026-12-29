@@ -347,6 +347,7 @@ namespace sogen::ttd
 
         // This also makes the initial process/thread state explicit in the snapshot.
         emu_.setup_process_if_necessary();
+        emu_.process.copies_file_views = true;
         instruction_ip_ = emu_.active_cpu().read_instruction_pointer();
         // Before the first checkpoint, whose sockets are then recorded ones.
         network_recording_.tap = install_network_tap(emu_);

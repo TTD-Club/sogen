@@ -245,6 +245,11 @@ namespace sogen
         return result;
     }
 
+    namespace
+    {
+        size_t breakpoint_length(const memory_manager& memory, uint64_t address, bool is_32bit);
+    }
+
     bool dispatch_debug_exception(windows_emulator& win_emu, CONTEXT64& ctx, EMU_EXCEPTION_RECORD<EmulatorTraits<Emu64>>& record)
     {
         std::array<uint8_t, 2> ins = {0};
@@ -281,12 +286,17 @@ namespace sogen
             .info = parameters.size() > 1 ? static_cast<uint64_t>(parameters[1]) : 0,
         });
 
+        // An instruction-fetch fault can happen before the execution hook records the new instruction.
+        const bool fetch_fault = (status == STATUS_ACCESS_VIOLATION || status == STATUS_GUARD_PAGE_VIOLATION) && !parameters.empty() &&
+                                 parameters.front() == map_violation_operation_to_parameter(memory_operation::exec);
+        const bool use_cached_ip = win_emu.uses_instruction_precision() && !fetch_fault;
+
         if (auto* arm64 = dynamic_cast<arm64_cpu*>(&vcpu.cpu))
         {
             arm64_context ctx{};
             ctx.ContextFlags = arm64_context_all;
             cpu_context::save(*arm64, ctx);
-            ctx.Pc = win_emu.uses_instruction_precision() ? thread.current_ip : arm64->read_instruction_pointer();
+            ctx.Pc = use_cached_ip ? thread.current_ip : arm64->read_instruction_pointer();
 
             if (parameters.size() > 15)
             {
@@ -320,7 +330,7 @@ namespace sogen
         cpu_context::save(cpu, ctx);
 
         // A single step is a trap: it is raised after the instruction, which current_ip still names.
-        ctx.Rip = win_emu.uses_instruction_precision() && status != STATUS_SINGLE_STEP //
+        ctx.Rip = use_cached_ip && status != STATUS_SINGLE_STEP //
                       ? thread.current_ip
                       : vcpu.cpu.read_instruction_pointer();
 
@@ -332,9 +342,18 @@ namespace sogen
         record.NumberParameters = 0;
 
         bool is_debug_exception = false;
+        std::optional<uint64_t> trapped_rip{};
         if (status == STATUS_BREAKPOINT)
         {
             is_debug_exception = dispatch_debug_exception(win_emu, ctx, record);
+            const auto length =
+                is_debug_exception ? 0 : breakpoint_length(win_emu.memory, ctx.Rip, ctx.SegCs == cpu_context::wow64_code_selector);
+            if (length != 0)
+            {
+                // KiBreakpointTrap: the trapped RIP less one, a prefixed int3's or an int 3's last byte.
+                trapped_rip = ctx.Rip + length;
+                ctx.Rip = *trapped_rip - 1;
+            }
         }
 
         if (!is_debug_exception)
@@ -356,24 +375,8 @@ namespace sogen
 
         if (win_emu.debugger().is_attached())
         {
-            // A debugger sees a breakpoint with RIP past the int3, so continuing it moves on; the guest's handlers see
-            // RIP on the int3.
-            uint64_t debugger_ip = ctx.Rip;
-            if (status == STATUS_BREAKPOINT && !is_debug_exception)
-            {
-                std::array<uint8_t, 2> instruction{};
-                if (win_emu.memory.try_read_memory(ctx.Rip, instruction.data(), instruction.size()))
-                {
-                    if (instruction[0] == 0xCC)
-                    {
-                        debugger_ip += 1;
-                    }
-                    else if (instruction[0] == 0xCD && instruction[1] == 0x03)
-                    {
-                        debugger_ip += 2;
-                    }
-                }
-            }
+            // A debugger sees a breakpoint with the RIP it trapped with, past the int3, so continuing it moves on.
+            const auto debugger_ip = trapped_rip.value_or(ctx.Rip);
 
             // Like KiDispatchException, a breakpoint or single step in WoW64's 32-bit code reaches the debugger as its
             // WX86 variant, which a 32-bit debugger's WoW64 layer turns back into the plain one.
@@ -581,42 +584,93 @@ namespace sogen
                    (entry.modrm_rm == 0xFF || entry.modrm_rm == (modrm & 7)) &&
                    (entry.modrm_mod == 0xFF || (entry.modrm_mod == 3) == is_register_form);
         }
+
+        struct decoded_prefixes
+        {
+            size_t length{};
+            uint16_t flags{};
+        };
+
+        std::optional<decoded_prefixes> read_instruction_prefixes(const std::span<const uint8_t> instruction, const bool is_32bit)
+        {
+            decoded_prefixes prefixes{};
+            uint8_t groups{};
+            for (; prefixes.length < instruction.size(); ++prefixes.length)
+            {
+                const auto value = instruction[prefixes.length];
+                uint16_t flag{};
+                uint8_t group{};
+                if (!is_32bit && (value & 0xF0) == 0x40)
+                {
+                    flag = rex_prefix_flag;
+                }
+                else if (const auto* const prefix = find_instruction_prefix(value))
+                {
+                    flag = prefix->flag;
+                    group = prefix->group;
+                }
+                else
+                {
+                    break;
+                }
+                if ((prefixes.flags & flag) != 0 || (groups & group) != 0)
+                {
+                    return std::nullopt;
+                }
+                prefixes.flags |= flag;
+                groups |= group;
+            }
+            return prefixes;
+        }
+
+        bool fix_aligned_vector_move(windows_emulator& win_emu, x86_64_cpu& cpu, const uint64_t rip,
+                                     const std::span<const uint8_t> instruction, const bool is_32bit)
+        {
+            const auto prefixes = read_instruction_prefixes(instruction, is_32bit);
+            constexpr uint16_t lock_or_repeat_prefixes = 0x700;
+            constexpr uint16_t operand_size_prefix = 0x040;
+            if (!prefixes || (prefixes->flags & lock_or_repeat_prefixes) != 0 || instruction.size() - prefixes->length < 3)
+            {
+                return false;
+            }
+            const auto opcode = instruction.subspan(prefixes->length);
+            if (opcode[0] != 0x0F || (opcode[2] & 0xC0) == 0xC0)
+            {
+                return false;
+            }
+
+            size_t patch_offset{};
+            uint8_t replacement{};
+            if (opcode[1] == 0x28 || opcode[1] == 0x29)
+            {
+                patch_offset = prefixes->length + 1;
+                replacement = opcode[1] == 0x28 ? 0x10 : 0x11;
+            }
+            else if ((opcode[1] == 0x6F || opcode[1] == 0x7F) && (prefixes->flags & operand_size_prefix) != 0)
+            {
+                // KiOp_MOVDQA patches the first byte even when another prefix precedes 0x66.
+                replacement = 0xF3;
+            }
+            else
+            {
+                return false;
+            }
+
+            // Windows persistently rewrites aligned SSE moves even in execute-read code pages.
+            win_emu.memory.write_memory(rip + patch_offset, &replacement, sizeof(replacement));
+            cpu.reg(x86_register::rip, rip);
+            return true;
+        }
     }
 
     NTSTATUS get_general_protection_fault_status(const std::span<const uint8_t> instruction, const bool is_32bit)
     {
-        size_t offset = 0;
-        uint16_t prefix_flags = 0;
-        uint8_t prefix_groups = 0;
-
-        for (; offset < instruction.size(); ++offset)
+        const auto prefixes = read_instruction_prefixes(instruction, is_32bit);
+        if (!prefixes)
         {
-            const auto value = instruction[offset];
-            uint16_t flag = 0;
-            uint8_t group = 0;
-
-            if (!is_32bit && (value & 0xF0) == 0x40)
-            {
-                flag = rex_prefix_flag;
-            }
-            else if (const auto* const prefix = find_instruction_prefix(value))
-            {
-                flag = prefix->flag;
-                group = prefix->group;
-            }
-            else
-            {
-                break;
-            }
-
-            if ((prefix_flags & flag) != 0 || (prefix_groups & group) != 0)
-            {
-                return STATUS_ACCESS_VIOLATION;
-            }
-
-            prefix_flags |= flag;
-            prefix_groups |= group;
+            return STATUS_ACCESS_VIOLATION;
         }
+        auto offset = prefixes->length;
 
         const auto byte_at = [&](const size_t index) -> std::optional<uint8_t> {
             return index < instruction.size() ? std::optional{instruction[index]} : std::nullopt;
@@ -677,6 +731,11 @@ namespace sogen
 
         // KiOpDecode only treats 0x40-0x4F as REX outside the 32-bit user code segment.
         const auto is_32bit = cpu.reg<uint16_t>(x86_register::cs) == 0x23;
+        if (!is_32bit && (win_emu.process.alignment_fault_fixup || vcpu.thread().alignment_fault_fixup) &&
+            fix_aligned_vector_move(win_emu, cpu, rip, {instruction.data(), length}, is_32bit))
+        {
+            return;
+        }
         const auto status = get_general_protection_fault_status({instruction.data(), length}, is_32bit);
         if (status == STATUS_ACCESS_VIOLATION)
         {
@@ -814,6 +873,41 @@ namespace sogen
 
             return instruction;
         }
+
+        bool is_prefix(const uint8_t value, const bool is_32bit)
+        {
+            const auto is_rex = !is_32bit && (value & rex_prefix_mask) == rex_prefix;
+            return is_rex || find_instruction_prefix(value);
+        }
+
+        constexpr uint8_t opcode_int3 = 0xCC;
+        constexpr uint8_t opcode_int = 0xCD;
+        constexpr uint8_t breakpoint_vector = 3;
+        constexpr size_t max_instruction_length = 15;
+
+        size_t breakpoint_length(const memory_manager& memory, const uint64_t address, const bool is_32bit)
+        {
+            uint8_t value{};
+            for (size_t offset = 0; offset < max_instruction_length && memory.try_read_memory(address + offset, &value, 1); ++offset)
+            {
+                if (is_prefix(value, is_32bit))
+                {
+                    continue;
+                }
+
+                if (value == opcode_int3)
+                {
+                    return offset + 1;
+                }
+
+                uint8_t vector{};
+                const auto is_int_3 =
+                    value == opcode_int && memory.try_read_memory(address + offset + 1, &vector, 1) && vector == breakpoint_vector;
+                return is_int_3 ? offset + 2 : 0;
+            }
+
+            return 0;
+        }
     }
 
     // A Jcc or a LOOP leaves the flags as they were, and a LOOP has counted RCX down.
@@ -824,8 +918,7 @@ namespace sogen
         for (; offset < instruction.size(); ++offset)
         {
             const auto value = instruction[offset];
-            const auto is_rex = !is_32bit && (value & rex_prefix_mask) == rex_prefix;
-            if (!is_rex && !find_instruction_prefix(value))
+            if (!is_prefix(value, is_32bit))
             {
                 break;
             }
@@ -952,6 +1045,12 @@ namespace sogen
 
     void dispatch_breakpoint(windows_emulator& win_emu, vcpu_context& vcpu)
     {
+        if (dynamic_cast<x86_64_cpu*>(&vcpu.cpu))
+        {
+            dispatch_exception(win_emu, vcpu, STATUS_BREAKPOINT, {BREAKPOINT_BREAK});
+            return;
+        }
+
         dispatch_exception(win_emu, vcpu, STATUS_BREAKPOINT, {});
     }
 

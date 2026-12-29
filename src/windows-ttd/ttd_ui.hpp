@@ -43,9 +43,11 @@ namespace sogen::ttd
         void set_window_rect(hwnd window, const RECT& rect) override;
         void set_window_visible(hwnd window, bool visible, bool activate = true) override;
         void set_window_enabled(hwnd window, bool enabled) override;
+        void set_window_nonclient_rendering(hwnd window, bool enabled) override;
         void set_window_title(hwnd window, std::u16string_view title) override;
         void invalidate(hwnd window, const std::optional<RECT>& rect) override;
-        void present_surface(hwnd window, const ui_surface_desc& surface) override;
+        using ui_backend::present_surface;
+        void present_surface(hwnd window, const ui_present_request& request) override;
         void set_cursor_position(hwnd window, int32_t screen_x, int32_t screen_y) override;
         void set_cursor_visibility(bool visible) override;
 

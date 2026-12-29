@@ -338,13 +338,24 @@ namespace sogen
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
 
+            const auto info = c.emu.read_memory<timer_set_coalescable_timer_info>(timer_set_information);
+            if (info.Period > static_cast<ULONG>(std::numeric_limits<LONG>::max()))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
             const auto [entry, status] = find_timer(c, timer_handle, false);
             if (!entry)
             {
                 return status;
             }
 
-            const auto info = c.emu.read_memory<timer_set_coalescable_timer_info>(timer_set_information);
+            if (entry->extended &&
+                (info.TimerApcRoutine || info.TimerContext || info.WakeContext || info.TolerableDelay || info.PreviousState))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
             set_timer(c, *entry, info.DueTime, period_from_milliseconds(static_cast<LONG>(info.Period)), info.TimerApcRoutine,
                       info.TimerContext, {c.win_emu.memory, info.PreviousState});
             return STATUS_SUCCESS;
@@ -356,6 +367,11 @@ namespace sogen
             if (!entry)
             {
                 return status;
+            }
+
+            if (entry->extended && current_state)
+            {
+                return STATUS_INVALID_PARAMETER;
             }
 
             entry->cancel();

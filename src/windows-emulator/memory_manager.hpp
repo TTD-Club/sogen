@@ -50,6 +50,22 @@ namespace sogen
         memory_region_kind kind{memory_region_kind::free};
     };
 
+    // Field by field: the padding after the permissions holds whatever its memory held, and snapshots of one state must be
+    // equal.
+    inline void serialize(utils::buffer_serializer& buffer, const basic_memory_region<nt_memory_permission>& region)
+    {
+        buffer.write(region.start);
+        buffer.write<uint64_t>(region.length);
+        buffer.write(region.permissions);
+    }
+
+    inline void deserialize(utils::buffer_deserializer& buffer, basic_memory_region<nt_memory_permission>& region)
+    {
+        buffer.read(region.start);
+        region.length = static_cast<size_t>(buffer.read<uint64_t>());
+        buffer.read(region.permissions);
+    }
+
     using mmio_read_callback = std::function<void(uint64_t addr, void* data, size_t size)>;
     using mmio_write_callback = std::function<void(uint64_t addr, const void* data, size_t size)>;
 
@@ -68,6 +84,25 @@ namespace sogen
     };
 
     using restored_page_source = std::function<restored_page(uint64_t page_address)>;
+
+    struct host_memory_view
+    {
+        void* data;
+        const utils::shared_host_buffer* buffer{};
+        size_t offset{};
+
+        host_memory_view(void* pointer)
+            : data(pointer)
+        {
+        }
+
+        host_memory_view(const utils::shared_host_buffer& memory, const size_t start)
+            : data(memory.data() + start),
+              buffer(&memory),
+              offset(start)
+        {
+        }
+    };
 
     class memory_manager : public memory_interface
     {
@@ -151,12 +186,12 @@ namespace sogen
         void reset_host_memory_ranges();
 
         bool allocate_mmio(uint64_t address, size_t size, mmio_read_callback read_cb, mmio_write_callback write_cb);
-        bool allocate_host_memory_at(uint64_t address, size_t size, void* host_pointer, nt_memory_permission permissions);
+        bool allocate_host_memory_at(uint64_t address, size_t size, host_memory_view source, nt_memory_permission permissions);
         // Maps host memory in place of a placeholder of exactly this size; the placeholder stays if mapping fails.
-        bool replace_placeholder_with_host_memory(uint64_t address, size_t size, void* host_pointer, nt_memory_permission permissions);
+        bool replace_placeholder_with_host_memory(uint64_t address, size_t size, host_memory_view source, nt_memory_permission permissions);
         // Chooses a compatible guest address and aliases it onto caller-owned host memory (e.g. a host Vulkan
-        // mapping). The region is treated like MMIO: not serialized, host_pointer not owned. Returns 0 on failure.
-        uint64_t allocate_host_memory(size_t size, void* host_pointer, nt_memory_permission permissions,
+        // mapping). The region is treated like MMIO: not serialized, source not owned. Returns 0 on failure.
+        uint64_t allocate_host_memory(size_t size, host_memory_view source, nt_memory_permission permissions,
                                       uint64_t highest_address = MAX_ALLOCATION_END_EXCL - 1);
         bool can_alias_host_memory_anywhere() const;
         bool host_memory_can_stay_in_place() const override;
@@ -170,6 +205,7 @@ namespace sogen
         bool allocate_placed_host_memory_at(uint64_t address, size_t size, nt_memory_permission permissions,
                                             const std::function<bool(void* host_address)>& place);
         uint64_t host_placement_address(uint64_t address) const override;
+        void release_placed_host_range(uint64_t address, uint64_t size) override;
 
         // Backend coherency hooks for host-aliased memory (see memory_interface). Device emulation such as
         // the GPU bridge uses these to make guest writes visible to the host GPU on backends (e.g. KVM) that
@@ -310,7 +346,7 @@ namespace sogen
 
         void reserve_host_range_gaps(uint64_t address, uint64_t size);
         void carve_host_reserved_hole(uint64_t address, uint64_t size);
-        bool register_host_memory(uint64_t address, size_t size, void* host_pointer, nt_memory_permission permissions);
+        bool register_host_memory(uint64_t address, size_t size, host_memory_view source, nt_memory_permission permissions);
         void release_host_claims(uint64_t released_end);
     };
 

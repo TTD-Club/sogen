@@ -4,9 +4,11 @@
 #error "Tests must include std_include.hpp first"
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 
 #include <network/static_socket_factory.hpp>
+#include <utils/executable_path.hpp>
 
 #define ASSERT_NOT_TERMINATED(win_emu)                           \
     do                                                           \
@@ -185,6 +187,21 @@ namespace sogen::test
 
         settings.emulation_root = get_emulator_root();
 
+        // The tests expect a 64-bit guest; the sample next to a 32-bit build is a 32-bit one, so that build runs the root's.
+        constexpr bool builds_64_bit_sample = sizeof(void*) == sizeof(uint64_t);
+        const auto sample = utils::get_current_executable_path().parent_path() / "test-sample.exe";
+        const windows_path sample_path{"C:\\test-sample.exe"};
+        if (builds_64_bit_sample && std::filesystem::is_regular_file(sample) &&
+            std::ranges::none_of(settings.mounts,
+                                 [&](const mount_spec& mount) { return sample_path.relative_to(mount.guest_path).has_value(); }))
+        {
+            settings.mounts.push_back(mount_spec{
+                .host_path = sample,
+                .guest_path = sample_path,
+                .mode = filesystem_mode::read_only,
+            });
+        }
+
         settings.mounts.push_back(mount_spec{
             .host_path = std::filesystem::temp_directory_path() / ("emulator-test-file-" + std::to_string(getpid()) + ".txt"),
             .guest_path = windows_path{'c', {u"a.txt"}},
@@ -227,6 +244,20 @@ namespace sogen::test
         return create_sample_emulator(std::move(settings), config);
     }
 
+    inline std::unique_ptr<windows_emulator> create_section_test_emulator()
+    {
+        emulator_interfaces interfaces{};
+        interfaces.audio = std::make_unique<null_audio_backend>();
+        interfaces.console = std::make_unique<null_console_backend>();
+        interfaces.ui = std::make_unique<null_ui_backend>();
+        auto machine = create_x86_64_emulator_from_environment();
+        const emulator_settings settings{.disable_logging = true,
+                                         .intercept_kusd = !machine->guest_sees_host_shared_data(),
+                                         .emulation_root = get_emulator_root(),
+                                         .load_registry = false};
+        return std::make_unique<windows_emulator>(std::move(machine), settings, emulator_callbacks{}, std::move(interfaces));
+    }
+
     inline windows_emulator create_empty_emulator(emulator_interfaces interfaces = {})
     {
         emulator_settings settings{
@@ -244,6 +275,12 @@ namespace sogen::test
         }
 
         return create_emulator(std::move(settings), {}, std::move(interfaces));
+    }
+
+    // DefWindowProc lets the activation go on: win32kfull's xxxLocalActivateWindow stops when WM_NCACTIVATE returns FALSE.
+    inline uint64_t default_window_procedure_result(const uint32_t message)
+    {
+        return message == WM_NCACTIVATE ? TRUE : 0;
     }
 
     inline void bisect_emulation(windows_emulator& emu)

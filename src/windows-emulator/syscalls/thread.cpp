@@ -231,6 +231,54 @@ namespace sogen
                 return map_process_error(manager->set_thread_token(thread.process, thread.thread_id, exported));
             }
 
+            void suspend_thread_once(const syscall_context& c, emulator_thread& thread)
+            {
+                thread.suspended += 1;
+                thread.unlink_object_wait();
+
+                if (&thread == c.vcpu.active_thread)
+                {
+                    c.win_emu.yield_thread(c.vcpu);
+                }
+            }
+
+            void resume_thread_once(const syscall_context& c, emulator_thread& thread)
+            {
+                if (thread.suspended == 0)
+                {
+                    return;
+                }
+
+                thread.suspended -= 1;
+                if (thread.suspended == 0)
+                {
+                    thread.resume_object_wait(c.win_emu);
+                    c.win_emu.wake_idle_vcpu();
+                }
+            }
+
+            NTSTATUS check_process_suspend_target(const syscall_context& c, const handle process_handle)
+            {
+                if (c.proc.is_current_process_handle(process_handle))
+                {
+                    return STATUS_SUCCESS;
+                }
+
+                if (process_handle == STEAM_PROCESS_HANDLE || process_handle == PARENT_PROCESS_HANDLE)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
+                auto* store = c.proc.get_handle_store(process_handle);
+                const auto is_object = c.proc.is_object_pseudo_handle(process_handle) || (store && store->get_object(process_handle));
+                if (!is_object)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                return process_handle.value.type == handle_types::process ? STATUS_NOT_SUPPORTED : STATUS_OBJECT_TYPE_MISMATCH;
+            }
+
             NTSTATUS get_unresolved_handle_status(const handle h, const handle_types::type expected_type)
             {
                 return h.value.type == expected_type || h.value.type == handle_types::reserved ? STATUS_INVALID_HANDLE
@@ -343,9 +391,23 @@ namespace sogen
             }
 
             if (info_class == ThreadSchedulerSharedDataSlot || info_class == ThreadPriority || info_class == ThreadBasePriority ||
-                info_class == ThreadActualBasePriority || info_class == ThreadAffinityMask || info_class == ThreadPriorityBoost ||
-                info_class == ThreadEnableAlignmentFaultFixup)
+                info_class == ThreadActualBasePriority || info_class == ThreadAffinityMask || info_class == ThreadPriorityBoost)
             {
+                return STATUS_SUCCESS;
+            }
+
+            if (info_class == ThreadEnableAlignmentFaultFixup)
+            {
+                BOOLEAN enabled{};
+                if (thread_information_length != sizeof(enabled))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (!c.win_emu.memory.try_read_memory(thread_information, &enabled, sizeof(enabled)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                thread->alignment_fault_fixup = enabled != FALSE;
                 return STATUS_SUCCESS;
             }
 
@@ -369,29 +431,19 @@ namespace sogen
 
             if (info_class == ThreadHideFromDebugger)
             {
-                BOOLEAN hide = true;
-
                 if (thread_information_length != 0 && thread_information != 0 && thread_information % 4 != 0)
                 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
 
-                if (thread_information_length == 0 || thread_information_length == sizeof(hide))
+                if (thread_information_length != 0)
                 {
-                    if (thread_information_length == sizeof(hide))
-                    {
-                        if (thread_information == 0 || !c.win_emu.memory.try_read_memory(thread_information, &hide, sizeof(hide)))
-                        {
-                            return STATUS_INTERNAL_ERROR;
-                        }
-                    }
-
-                    c.thread().debugger_hide = hide;
-                    c.win_emu.callbacks.on_suspicious_activity("Hiding thread from debugger");
-                    return STATUS_SUCCESS;
+                    return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                return STATUS_INFO_LENGTH_MISMATCH;
+                thread->debugger_hide = true;
+                c.win_emu.callbacks.on_suspicious_activity("Hiding thread from debugger");
+                return STATUS_SUCCESS;
             }
 
             if (info_class == ThreadNameInformation)
@@ -620,8 +672,6 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            emulator_thread& cur_emulator_thread = c.thread();
-
             if (info_class == ThreadIsIoPending)
             {
                 if (thread_information_length != sizeof(ULONG))
@@ -797,12 +847,6 @@ namespace sogen
                                                       thread_information_length, return_length);
             }
 
-            if (info_class == ThreadSuspendCount)
-            {
-                return write_exact_thread_information(c, static_cast<ULONG>(thread->suspended), thread_information,
-                                                      thread_information_length, return_length);
-            }
-
             if (info_class == ThreadPriorityBoost || info_class == ThreadBreakOnTermination)
             {
                 return write_exact_thread_information(c, ULONG{0}, thread_information, thread_information_length, return_length);
@@ -830,6 +874,26 @@ namespace sogen
                 // CPU cycles are not modeled; executed instructions are the closest measure.
                 const emulator_object<THREAD_CYCLE_TIME_INFORMATION> info{c.emu, thread_information};
                 info.write(THREAD_CYCLE_TIME_INFORMATION{.AccumulatedCycles = thread->executed_instructions, .CurrentCycleCount = 0});
+                return STATUS_SUCCESS;
+            }
+
+            if (info_class == ThreadSuspendCount)
+            {
+                if (thread_information_length >= sizeof(ULONG) && thread_information % sizeof(ULONG) != 0)
+                {
+                    return STATUS_DATATYPE_MISALIGNMENT;
+                }
+
+                if (thread_information_length != sizeof(ULONG))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                const emulator_object<ULONG> info{c.emu, thread_information};
+                if (!info.try_write(thread->suspended) || (return_length && !return_length.try_write(sizeof(ULONG))))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 return STATUS_SUCCESS;
             }
 
@@ -869,7 +933,7 @@ namespace sogen
                 }
 
                 const emulator_object<BOOLEAN> info{c.emu, thread_information};
-                info.try_write(cur_emulator_thread.debugger_hide);
+                info.try_write(thread->debugger_hide);
 
                 c.win_emu.callbacks.on_suspicious_activity("Checking if the thread is hidden from the debugger");
 
@@ -1127,10 +1191,9 @@ namespace sogen
                 .exit_status = static_cast<uint32_t>(exit_status),
             });
 
-            c.proc.terminate_thread(*thread, exit_status);
+            c.proc.terminate_thread(c.win_emu, *thread, exit_status);
             registry_notification::end_thread_requests(c, thread->id);
             c.win_emu.callbacks.on_thread_terminated(thread_handle, *thread);
-            c.win_emu.wake_idle_vcpu();
 
             if (thread == c.vcpu.active_thread)
             {
@@ -1156,9 +1219,26 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        // KeAlertThread in user mode: a thread in an alertable wait has it ended with STATUS_ALERTED at once (KiSignalThread);
-        // any other, a suspended one included, keeps the alert for its next alertable wait, NtTestAlert or NtContinue's
-        // test-alert (emulator_thread::user_alerted), and an alert already pending stays as it is.
+        static void alert_thread(const syscall_context& c, emulator_thread& thread, bool& alerted)
+        {
+            if (alerted)
+            {
+                return;
+            }
+
+            // A wait already ended by an object, timeout, or APC must finish before the new alert.
+            if (thread.is_in_alertable_wait() && !thread.user_apc_ended_wait && !thread.is_thread_ready(c.win_emu))
+            {
+                thread.end_wait_with_alert();
+            }
+            else
+            {
+                alerted = true;
+            }
+
+            c.win_emu.wake_idle_vcpu();
+        }
+
         NTSTATUS handle_NtAlertThread(const syscall_context& c, const handle thread_handle)
         {
             auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);
@@ -1167,24 +1247,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            if (thread->user_alerted)
-            {
-                return STATUS_SUCCESS;
-            }
-
-            // The scheduler looks at a wait only when it passes it. A wait that its object's signal, its timeout or a user APC
-            // queued meanwhile (KiSignalThreadForApc) ended before the alert has ended on Windows, so it ends that way here
-            // first (as NtPulseEvent wakes its waiters), and the alert stays pending.
-            if (thread->is_in_alertable_wait() && !thread->user_apc_ended_wait && !thread->is_thread_ready(c.win_emu))
-            {
-                thread->end_wait_with_alert();
-            }
-            else
-            {
-                thread->user_alerted = true;
-            }
-
-            c.win_emu.wake_idle_vcpu();
+            alert_thread(c, *thread, thread->user_alerted);
             return STATUS_SUCCESS;
         }
 
@@ -1294,22 +1357,20 @@ namespace sogen
                 return STATUS_SUSPEND_COUNT_EXCEEDED;
             }
 
-            thread->suspended += 1;
-            thread->unlink_object_wait();
-
-            if (thread == c.vcpu.active_thread)
-            {
-                c.win_emu.yield_thread(c.vcpu);
-            }
-
+            suspend_thread_once(c, *thread);
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
-                                       const emulator_object<ULONG> previous_suspend_count)
+        static NTSTATUS resume_thread(const syscall_context& c, const handle thread_handle,
+                                      const emulator_object<ULONG> previous_suspend_count, const bool alert)
         {
             if (auto* managed = c.proc.managed_threads.get(thread_handle))
             {
+                if (alert)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
                 auto* manager = c.win_emu.processes();
                 if (!manager)
                 {
@@ -1344,13 +1405,57 @@ namespace sogen
                 previous_suspend_count.write(old_count);
             }
 
-            if (old_count > 0)
+            if (alert)
             {
-                thread->suspended -= 1;
-                if (old_count == 1)
+                alert_thread(c, *thread, thread->kernel_alerted);
+            }
+
+            resume_thread_once(c, *thread);
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
+                                       const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread(c, thread_handle, previous_suspend_count, false);
+        }
+
+        NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, const handle thread_handle,
+                                            const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread(c, thread_handle, previous_suspend_count, true);
+        }
+
+        NTSTATUS handle_NtSuspendProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (const auto status = check_process_suspend_target(c, process_handle); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            for (auto& thread : c.proc.threads | std::views::values)
+            {
+                if (!thread.is_terminated() && thread.suspended < 0x7F) // MAXIMUM_SUSPEND_COUNT
                 {
-                    thread->resume_object_wait(c.win_emu);
-                    c.win_emu.wake_idle_vcpu();
+                    suspend_thread_once(c, thread);
+                }
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtResumeProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (const auto status = check_process_suspend_target(c, process_handle); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            for (auto& thread : c.proc.threads | std::views::values)
+            {
+                if (!thread.is_terminated())
+                {
+                    resume_thread_once(c, thread);
                 }
             }
 
@@ -1573,7 +1678,10 @@ namespace sogen
             auto* active = c.vcpu.active_thread;
             if (&thread == active && !c.vcpu.active_thread_saved)
             {
-                access();
+                if (access())
+                {
+                    c.emu.discard_pending_exception();
+                }
                 return true;
             }
 
@@ -1643,6 +1751,7 @@ namespace sogen
             }
             else
             {
+                c.emu.discard_pending_exception();
                 thread.save(c.emu);
             }
 

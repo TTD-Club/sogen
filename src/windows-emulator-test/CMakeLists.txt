@@ -134,4 +134,19 @@ sogen_strip_target(windows-emulator-test)
 sogen_enable_hypervisor_entitlement(windows-emulator-test)
 sogen_target_skip_clang_tidy(windows-emulator-test)
 
+if(SOGEN_ENABLE_CLANG_TIDY)
+  set_property(TARGET windows-emulator-test PROPERTY EXCLUDE_FROM_ALL ON)
+endif()
+
+# CMake supplies this PCH-only flag on most Clang toolchains, but not AppleClang
+# or clang++ targeting the MSVC ABI. The clang-cl frontend already enables it.
+if(NOT CMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH
+   AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$"
+   AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+  check_cxx_compiler_flag("-fpch-instantiate-templates" SOGEN_CLANG_PCH_INSTANTIATION_SUPPORTED)
+  if(SOGEN_CLANG_PCH_INSTANTIATION_SUPPORTED)
+    set(CMAKE_CXX_COMPILE_OPTIONS_INSTANTIATE_TEMPLATES_PCH "-fpch-instantiate-templates")
+  endif()
+endif()
+
 target_precompile_headers(windows-emulator-test PRIVATE std_include.hpp)

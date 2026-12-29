@@ -3,6 +3,7 @@
 #include "spirv_clip_distance.hpp"
 #include "vulkan_format_block.hpp"
 #include "vulkan_bc_emulation.hpp"
+#include "vulkan_object_table.hpp"
 #include "snapshot_shaders.hpp"
 
 #include <address_utils.hpp>
@@ -271,39 +272,6 @@ namespace sogen
 
     namespace
     {
-        template <typename T>
-        class object_table : public std::unordered_map<uint64_t, T>
-        {
-          public:
-            explicit object_table(std::unordered_set<uint64_t>* const* references)
-                : references_(references)
-            {
-            }
-
-            auto find(const uint64_t id)
-            {
-                this->note(id);
-                return std::unordered_map<uint64_t, T>::find(id);
-            }
-
-            auto find(const uint64_t id) const
-            {
-                this->note(id);
-                return std::unordered_map<uint64_t, T>::find(id);
-            }
-
-          private:
-            std::unordered_set<uint64_t>* const* references_{};
-
-            void note(const uint64_t id) const
-            {
-                if (*this->references_)
-                {
-                    (*this->references_)->insert(id);
-                }
-            }
-        };
-
         // A vkWaitSemaphores resolved to the driver's handles, so it can run on any thread while they live.
         struct native_semaphore_wait
         {
@@ -544,9 +512,6 @@ namespace sogen
 
     struct vulkan_host::impl
     {
-        // The command buffer whose recorded command is running, which notes every object looked up.
-        std::unordered_set<uint64_t>* recording_references{};
-
         bool loaded{};
         library_handle loader{};
         PFN_vkGetInstanceProcAddr get_instance_proc_addr{};
@@ -750,6 +715,8 @@ namespace sogen
             std::vector<uint32_t> queue_families{};
             // The capabilities of every family of the physical device, by index.
             std::vector<VkQueueFlags> queue_family_flags{};
+            // The driver leaves it to the caller to keep viewports and scissors within this limit.
+            uint32_t max_viewports{};
             // The driver lacks these features although the guest was told otherwise; shaders are rewritten.
             bool strip_clip_distance{};
             bool strip_cull_distance{};
@@ -931,6 +898,7 @@ namespace sogen
             PFN_vkCmdSetDepthCompareOp cmd_set_depth_compare_op{};
             PFN_vkCmdSetDepthBoundsTestEnable cmd_set_depth_bounds_test_enable{};
             PFN_vkCmdSetDepthClipEnableEXT cmd_set_depth_clip_enable{};
+            PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_negative_one_to_one{};
             PFN_vkCmdSetAlphaToCoverageEnableEXT cmd_set_alpha_to_coverage_enable{};
             PFN_vkCmdSetRasterizationSamplesEXT cmd_set_rasterization_samples{};
             PFN_vkCmdSetLineRasterizationModeEXT cmd_set_line_rasterization_mode{};
@@ -1018,8 +986,8 @@ namespace sogen
             std::optional<swapchain_proxy> proxy{};
         };
 
-        object_table<instance_data> instances{&this->recording_references};
-        object_table<physical_device_data> physical_devices{&this->recording_references};
+        vulkan_object_table<instance_data> instances{};
+        vulkan_object_table<physical_device_data> physical_devices{};
         std::unordered_map<VkPhysicalDevice, uint64_t> physical_device_ids;
 
         struct queue_data
@@ -1972,6 +1940,7 @@ namespace sogen
             std::shared_ptr<const pipeline_layout_params> layout_create{};
             // A compute pipeline has just its compute stage.
             std::vector<pipeline_stage_params> stages{};
+            bool depth_clip_negative_one_to_one{};
             tessellation_state tessellation{};
             uint64_t flags{};
             uint32_t library_parts{};
@@ -2009,6 +1978,7 @@ namespace sogen
                     buffer.write(*this->layout_create);
                 }
                 buffer.write_vector(this->stages);
+                buffer.write(this->depth_clip_negative_one_to_one);
                 buffer.write(this->tessellation);
                 buffer.write(this->flags);
                 buffer.write(this->library_parts);
@@ -2046,6 +2016,7 @@ namespace sogen
                 this->layout_create =
                     buffer.read<bool>() ? std::make_shared<const pipeline_layout_params>(buffer.read<pipeline_layout_params>()) : nullptr;
                 buffer.read_vector(this->stages);
+                buffer.read(this->depth_clip_negative_one_to_one);
                 buffer.read(this->tessellation);
                 buffer.read(this->flags);
                 buffer.read(this->library_parts);
@@ -2285,8 +2256,8 @@ namespace sogen
             sampler_desc create{};
         };
 
-        object_table<device_data> devices{&this->recording_references};
-        object_table<queue_data> queues{&this->recording_references};
+        vulkan_object_table<device_data> devices{};
+        vulkan_object_table<queue_data> queues{};
         // Vulkan requires host access to a queue to be externally synchronized. Several queue ids can name the same
         // native queue, so the locks are keyed by it.
         std::unordered_map<VkQueue, std::shared_ptr<std::mutex>> queue_locks;
@@ -2301,11 +2272,11 @@ namespace sogen
             return lock;
         }
 
-        object_table<command_pool_data> command_pools{&this->recording_references};
-        object_table<command_buffer_data> command_buffers{&this->recording_references};
-        object_table<fence_data> fences{&this->recording_references};
-        object_table<event_data> events{&this->recording_references};
-        object_table<semaphore_data> semaphores{&this->recording_references};
+        vulkan_object_table<command_pool_data> command_pools{};
+        vulkan_object_table<command_buffer_data> command_buffers{};
+        vulkan_object_table<fence_data> fences{};
+        vulkan_object_table<event_data> events{};
+        vulkan_object_table<semaphore_data> semaphores{};
 
         // ponytail: one thread per wait in flight at once, kept for later waits; a pool cap if guests ever park many.
         std::vector<std::unique_ptr<semaphore_waiter>> semaphore_waiters{};
@@ -2357,9 +2328,9 @@ namespace sogen
             }
         }
 
-        object_table<memory_data> memories{&this->recording_references};
-        object_table<buffer_data> buffers{&this->recording_references};
-        object_table<image_data> images{&this->recording_references};
+        vulkan_object_table<memory_data> memories{};
+        vulkan_object_table<buffer_data> buffers{};
+        vulkan_object_table<image_data> images{};
 
         // Takes the semaphore the acquire signals and signals it again once the image is in its saved layout. An acquire
         // with only a fence is waited for first, since the image is only available to the device then.
@@ -2460,9 +2431,9 @@ namespace sogen
             return true;
         }
 
-        object_table<sampler_data> samplers{&this->recording_references};
-        object_table<surface_data> surfaces{&this->recording_references};
-        object_table<swapchain_data> swapchains{&this->recording_references};
+        vulkan_object_table<sampler_data> samplers{};
+        vulkan_object_table<surface_data> surfaces{};
+        vulkan_object_table<swapchain_data> swapchains{};
 
         // Graphics-pipeline objects. All non-dispatchable, device-owned, so one shape suffices.
         struct shader_module_data
@@ -2934,18 +2905,18 @@ namespace sogen
             std::unordered_map<uint32_t, std::vector<std::byte>> inline_blocks{};
         };
 
-        object_table<shader_module_data> shader_modules{&this->recording_references};
-        object_table<image_view_data> image_views{&this->recording_references};
-        object_table<buffer_view_data> buffer_views{&this->recording_references};
-        object_table<query_pool_data> query_pools{&this->recording_references};
-        object_table<render_pass_data> render_passes{&this->recording_references};
-        object_table<framebuffer_data> framebuffers{&this->recording_references};
-        object_table<pipeline_layout_data> pipeline_layouts{&this->recording_references};
-        object_table<pipeline_data> pipelines{&this->recording_references};
-        object_table<pipeline_cache_data> pipeline_caches{&this->recording_references};
-        object_table<descriptor_set_layout_data> descriptor_set_layouts{&this->recording_references};
-        object_table<descriptor_pool_data> descriptor_pools{&this->recording_references};
-        object_table<descriptor_set_data> descriptor_sets{&this->recording_references};
+        vulkan_object_table<shader_module_data> shader_modules{};
+        vulkan_object_table<image_view_data> image_views{};
+        vulkan_object_table<buffer_view_data> buffer_views{};
+        vulkan_object_table<query_pool_data> query_pools{};
+        vulkan_object_table<render_pass_data> render_passes{};
+        vulkan_object_table<framebuffer_data> framebuffers{};
+        vulkan_object_table<pipeline_layout_data> pipeline_layouts{};
+        vulkan_object_table<pipeline_data> pipelines{};
+        vulkan_object_table<pipeline_cache_data> pipeline_caches{};
+        vulkan_object_table<descriptor_set_layout_data> descriptor_set_layouts{};
+        vulkan_object_table<descriptor_pool_data> descriptor_pools{};
+        vulkan_object_table<descriptor_set_data> descriptor_sets{};
         uint64_t next_id{1};
         bool conserve_guest_address_space{};
 
@@ -5690,6 +5661,7 @@ namespace sogen
                 bridged.sType = reported->sType;
                 bridged.pNext = reported->pNext;
                 bridged.extendedDynamicState3DepthClipEnable = reported->extendedDynamicState3DepthClipEnable;
+                bridged.extendedDynamicState3DepthClipNegativeOneToOne = reported->extendedDynamicState3DepthClipNegativeOneToOne;
                 bridged.extendedDynamicState3AlphaToCoverageEnable = reported->extendedDynamicState3AlphaToCoverageEnable;
                 bridged.extendedDynamicState3RasterizationSamples = reported->extendedDynamicState3RasterizationSamples;
                 bridged.extendedDynamicState3SampleMask = reported->extendedDynamicState3SampleMask;
@@ -6267,6 +6239,12 @@ namespace sogen
         data.queue_family_index = primary_family;
         data.present_fences = present_fences;
         data.bc_emulation = bc_emulation;
+        if (instance->second.get_physical_device_properties)
+        {
+            VkPhysicalDeviceProperties properties{};
+            instance->second.get_physical_device_properties(pd->second.handle, &properties);
+            data.max_viewports = properties.limits.maxViewports;
+        }
         for (const auto& family : impl::get_queue_families(instance->second, pd->second.handle))
         {
             data.queue_family_flags.push_back(family.queueFlags);
@@ -6535,6 +6513,8 @@ namespace sogen
             data.cmd_set_depth_bounds_test_enable =
                 reinterpret_cast<PFN_vkCmdSetDepthBoundsTestEnable>(resolve("vkCmdSetDepthBoundsTestEnable"));
             data.cmd_set_depth_clip_enable = reinterpret_cast<PFN_vkCmdSetDepthClipEnableEXT>(resolve("vkCmdSetDepthClipEnableEXT"));
+            data.cmd_set_depth_clip_negative_one_to_one =
+                reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(resolve("vkCmdSetDepthClipNegativeOneToOneEXT"));
             data.cmd_set_alpha_to_coverage_enable =
                 reinterpret_cast<PFN_vkCmdSetAlphaToCoverageEnableEXT>(resolve("vkCmdSetAlphaToCoverageEnableEXT"));
             data.cmd_set_rasterization_samples =
@@ -6846,10 +6826,10 @@ namespace sogen
     void vulkan_host::capture_references(const uint64_t command_buffer)
     {
         // Looking the command buffer up would note it in the recording that ends here.
-        this->impl_->recording_references = nullptr;
+        vulkan_recording_references = nullptr;
         if (const auto cb = this->impl_->command_buffers.find(command_buffer); cb != this->impl_->command_buffers.end())
         {
-            this->impl_->recording_references = &cb->second.references;
+            vulkan_recording_references = &cb->second.references;
         }
     }
 
@@ -11995,6 +11975,12 @@ namespace sogen
         // DXVK sets them per-draw); a render-pass pipeline keeps the baked viewport from width/height.
         VkPipelineViewportStateCreateInfo viewport_state{};
         viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        const VkPipelineViewportDepthClipControlCreateInfoEXT depth_clip_control{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
+            .pNext = nullptr,
+            .negativeOneToOne = VK_TRUE,
+        };
+        viewport_state.pNext = desc.depth_clip_negative_one_to_one ? &depth_clip_control : nullptr;
         const bool viewport_with_count =
             std::ranges::find(desc.dynamic_states, static_cast<uint32_t>(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)) !=
             desc.dynamic_states.end();
@@ -12191,6 +12177,7 @@ namespace sogen
                                      .spec = {.entries = {stage.spec.entries.begin(), stage.spec.entries.end()},
                                               .data = {stage.spec.data.begin(), stage.spec.data.end()}}});
         }
+        create.depth_clip_negative_one_to_one = desc.depth_clip_negative_one_to_one;
         create.tessellation = desc.tessellation;
         create.flags = desc.flags;
         create.library_parts = desc.library_parts;
@@ -13044,6 +13031,10 @@ namespace sogen
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (uint64_t{first} + viewports.size() > dev->second.max_viewports)
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
 
         std::vector<VkViewport> entries(viewports.size());
         for (size_t i = 0; i < viewports.size(); ++i)
@@ -13085,6 +13076,10 @@ namespace sogen
         }
         const auto dev = this->impl_->devices.find(cb->second.device_id);
         if (dev == this->impl_->devices.end())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (uint64_t{first} + scissors.size() > dev->second.max_viewports)
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -13333,6 +13328,13 @@ namespace sogen
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             dev->second.cmd_set_depth_clip_enable(handle, value);
+            break;
+        case gpu_bridge::dynamic_state_u32::depth_clip_negative_one_to_one:
+            if (!dev->second.cmd_set_depth_clip_negative_one_to_one)
+            {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            dev->second.cmd_set_depth_clip_negative_one_to_one(handle, value);
             break;
         case gpu_bridge::dynamic_state_u32::alpha_to_coverage_enable:
             if (!dev->second.cmd_set_alpha_to_coverage_enable)
@@ -15924,6 +15926,7 @@ namespace sogen
                 .subpass = create.subpass,
                 .pipeline_layout = create.layout_create ? ensure_pipeline_layout(device, create.pipeline_layout, *create.layout_create) : 0,
                 .stages = stages,
+                .depth_clip_negative_one_to_one = create.depth_clip_negative_one_to_one,
                 .tessellation = create.tessellation,
                 .flags = create.flags,
                 .library_parts = create.library_parts,

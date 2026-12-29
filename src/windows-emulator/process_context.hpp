@@ -1,6 +1,7 @@
 #pragma once
 #include "section_view_manager.hpp"
 #include "display_modes.hpp"
+#include "gdi_font_manager.hpp"
 #include "arch/windows_abi.hpp"
 
 #include "emulator_utils.hpp"
@@ -20,6 +21,7 @@
 #include "windows_objects.hpp"
 #include "emulator_thread.hpp"
 #include "port.hpp"
+#include "dxgk_state.hpp"
 #include "user_handle_table.hpp"
 #include "wnf_state.hpp"
 #include "clipboard.hpp"
@@ -105,6 +107,11 @@ namespace sogen
         uint32_t guest_bpp{32};
         bool guest_top_down{};
         bool guest_owns_memory{};
+        bool is_dib_section{};
+        EMU_BITMAPINFOHEADER dib_header{};
+        std::array<uint32_t, 3> dib_bitfields{};
+        uint64_t dib_section{};
+        uint32_t dib_offset{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -116,6 +123,11 @@ namespace sogen
             buffer.write(this->guest_bpp);
             buffer.write(this->guest_top_down);
             buffer.write(this->guest_owns_memory);
+            buffer.write(this->is_dib_section);
+            buffer.write(this->dib_header);
+            buffer.write(this->dib_bitfields);
+            buffer.write(this->dib_section);
+            buffer.write(this->dib_offset);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -128,6 +140,28 @@ namespace sogen
             buffer.read(this->guest_bpp);
             buffer.read(this->guest_top_down);
             buffer.read(this->guest_owns_memory);
+            buffer.read(this->is_dib_section);
+            buffer.read(this->dib_header);
+            buffer.read(this->dib_bitfields);
+            buffer.read(this->dib_section);
+            buffer.read(this->dib_offset);
+        }
+    };
+
+    struct gdi_window_surface : gdi_bitmap_surface
+    {
+        std::vector<RECT> presented_rects{};
+
+        void serialize(utils::buffer_serializer& buffer) const // NOLINT(bugprone-derived-method-shadowing-base-method)
+        {
+            gdi_bitmap_surface::serialize(buffer);
+            buffer.write_vector(this->presented_rects);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer) // NOLINT(bugprone-derived-method-shadowing-base-method)
+        {
+            gdi_bitmap_surface::deserialize(buffer);
+            buffer.read_vector(this->presented_rects);
         }
     };
 
@@ -182,23 +216,30 @@ namespace sogen
     struct gdi_dc_state
     {
         uint32_t selected_bitmap{};
+        // gdi32 can update the shared font slot before the batch flush; keep the kernel selection for returning the previous font.
+        uint32_t selected_font{};
         hwnd target_window{};
         int32_t current_x{};
         int32_t current_y{};
         bool is_memory_dc{};
         // Retrieved with GetDC and friends, which hand out the desktop window's DC for no window.
         bool is_window_dc{};
+        std::optional<RECT> paint_update_rect{};
+        std::optional<std::vector<RECT>> application_clip_region{};
         gdi_dc_bounds application_bounds{};
         gdi_dc_bounds window_manager_bounds{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(this->selected_bitmap);
+            buffer.write(this->selected_font);
             buffer.write(this->target_window);
             buffer.write(this->current_x);
             buffer.write(this->current_y);
             buffer.write(this->is_memory_dc);
             buffer.write(this->is_window_dc);
+            buffer.write_optional(this->paint_update_rect);
+            buffer.write_optional(this->application_clip_region);
             this->application_bounds.serialize(buffer);
             this->window_manager_bounds.serialize(buffer);
         }
@@ -206,13 +247,34 @@ namespace sogen
         void deserialize(utils::buffer_deserializer& buffer)
         {
             buffer.read(this->selected_bitmap);
+            buffer.read(this->selected_font);
             buffer.read(this->target_window);
             buffer.read(this->current_x);
             buffer.read(this->current_y);
             buffer.read(this->is_memory_dc);
             buffer.read(this->is_window_dc);
+            buffer.read_optional(this->paint_update_rect);
+            buffer.read_optional(this->application_clip_region);
             this->application_bounds.deserialize(buffer);
             this->window_manager_bounds.deserialize(buffer);
+        }
+    };
+
+    struct gdi_dc_save_state
+    {
+        gdi_dc_state dc_state{};
+        std::vector<std::byte> dc_attr{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            this->dc_state.serialize(buffer);
+            buffer.write_vector(this->dc_attr);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            this->dc_state.deserialize(buffer);
+            buffer.read_vector(this->dc_attr);
         }
     };
 
@@ -291,175 +353,6 @@ namespace sogen
             }
         };
 
-        struct dxgk_state
-        {
-            struct dxgk_allocation
-            {
-                uint32_t resource_handle{};
-                uint64_t backing_memory{};
-                uint64_t backing_size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->resource_handle);
-                    buffer.write(this->backing_memory);
-                    buffer.write(this->backing_size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->resource_handle);
-                    buffer.read(this->backing_memory);
-                    buffer.read(this->backing_size);
-                }
-            };
-
-            struct dxgk_buffer
-            {
-                uint64_t address{};
-                uint32_t size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->address);
-                    buffer.write(this->size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->address);
-                    buffer.read(this->size);
-                }
-            };
-
-            uint32_t next_resource_handle{0x8000};
-            uint32_t next_allocation_handle{0x9000};
-            std::map<uint32_t, dxgk_allocation> allocations{};
-
-            dxgk_buffer command_buffer{};
-            dxgk_buffer allocation_list{};
-            dxgk_buffer patch_location_list{};
-
-            static void reserve_buffer(memory_manager& memory, dxgk_buffer& buffer, const uint32_t size)
-            {
-                if (buffer.address != 0 && buffer.size >= size)
-                {
-                    return;
-                }
-
-                if (buffer.address != 0)
-                {
-                    memory.release_memory(buffer.address, 0);
-                }
-
-                const auto aligned_size = static_cast<uint32_t>(page_align_up(size));
-
-                buffer.address = memory.allocate_memory(aligned_size, memory_permission::read_write);
-                buffer.size = aligned_size;
-
-                const std::vector<uint8_t> zeros(aligned_size, 0);
-                memory.write_memory(buffer.address, zeros.data(), zeros.size());
-            }
-
-            uint32_t create_resource()
-            {
-                return ++this->next_resource_handle;
-            }
-
-            uint32_t create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size)
-            {
-                if (backing_size == 0)
-                {
-                    backing_size = 0x1000; // fallback size
-                }
-
-                const auto aligned_size = static_cast<uint64_t>(page_align_up(backing_size));
-                const auto backing_memory = memory.allocate_memory(static_cast<size_t>(aligned_size), memory_permission::read_write);
-
-                const uint32_t handle = ++this->next_allocation_handle;
-
-                this->allocations[handle] = {
-                    .resource_handle = resource_handle,
-                    .backing_memory = backing_memory,
-                    .backing_size = aligned_size,
-                };
-
-                return handle;
-            }
-
-            const dxgk_allocation* get_allocation(const uint32_t handle) const
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return nullptr;
-                }
-
-                return &it->second;
-            }
-
-            bool destroy_allocation(memory_manager& memory, const uint32_t handle)
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return false;
-                }
-
-                if (it->second.backing_memory != 0)
-                {
-                    memory.release_memory(it->second.backing_memory, 0);
-                }
-
-                this->allocations.erase(it);
-                return true;
-            }
-
-            size_t destroy_resource_allocations(memory_manager& memory, const uint32_t resource_handle)
-            {
-                size_t destroy_count = 0;
-
-                for (auto it = this->allocations.begin(); it != this->allocations.end();)
-                {
-                    if (it->second.resource_handle != resource_handle)
-                    {
-                        ++it;
-                        continue;
-                    }
-
-                    if (it->second.backing_memory != 0)
-                    {
-                        memory.release_memory(it->second.backing_memory, 0);
-                    }
-
-                    it = this->allocations.erase(it);
-                    ++destroy_count;
-                }
-
-                return destroy_count;
-            }
-
-            void serialize(utils::buffer_serializer& buffer) const
-            {
-                buffer.write(this->next_resource_handle);
-                buffer.write(this->next_allocation_handle);
-                buffer.write_map(this->allocations);
-                buffer.write(this->command_buffer);
-                buffer.write(this->allocation_list);
-                buffer.write(this->patch_location_list);
-            }
-
-            void deserialize(utils::buffer_deserializer& buffer)
-            {
-                buffer.read(this->next_resource_handle);
-                buffer.read(this->next_allocation_handle);
-                buffer.read_map(this->allocations);
-                buffer.read(this->command_buffer);
-                buffer.read(this->allocation_list);
-                buffer.read(this->patch_location_list);
-            }
-        };
-
         process_context(memory_interface& emu, memory_manager& memory, utils::clock& clock, callbacks& cb, const bool intercept_kusd,
                         const windows_guest_architecture architecture = windows_guest_architecture::x86_64,
                         std::function<std::optional<native_tsc>()> read_tsc = {}, process_manager* manager = nullptr)
@@ -485,11 +378,11 @@ namespace sogen
         // A class's extra bytes follow its 0x58-byte tagCLS (win32kfull's InternalRegisterClassEx allocates 0x58 + cbClsExtra),
         // where user32's GetClassLongPtr reads positive indexes and xxxSetClassLongPtr writes them.
         static constexpr uint64_t user_class_extra_offset = 0x58;
-        static emulator_pointer allocate_user_class(memory_manager& memory, std::u16string_view class_name, uint32_t class_extra = 0);
+        emulator_pointer allocate_user_class(memory_manager& memory, std::u16string_view class_name, uint32_t class_extra = 0) const;
 
         handle create_thread(memory_manager& memory, uint64_t start_address, uint64_t argument, uint64_t stack_size, uint32_t create_flags,
                              bool initial_thread = false, uint64_t stack_commit_size = 0);
-        void terminate_thread(emulator_thread& thread, NTSTATUS thread_exit_status);
+        void terminate_thread(windows_emulator& win_emu, emulator_thread& thread, NTSTATUS thread_exit_status);
         bool reply_to_sent_message(sent_window_message& message, uint64_t result);
 
         // PsImpersonateClient keeps the token object itself, so the thread keeps the privileges of the token it was
@@ -583,6 +476,7 @@ namespace sogen
 
         uint32_t hard_error_mode{0};
         uint32_t page_priority{MEMORY_PRIORITY_NORMAL};
+        bool alignment_fault_fixup{};
 
         callbacks* callbacks_{};
         process_manager* process_manager_{};
@@ -603,6 +497,8 @@ namespace sogen
         emulator_object<PEB64> peb64;
         emulator_object<RTL_USER_PROCESS_PARAMETERS64> process_params64;
         kusd_mmio kusd;
+        code_page ansi_code_page{};
+        std::optional<code_page> oem_code_page{};
 
         uint64_t ntdll_image_base{};
         uint64_t ldr_initialize_thunk{};
@@ -619,16 +515,31 @@ namespace sogen
         uint32_t user_objects_peak{};
         std::map<uint32_t, gdi_dc_state> gdi_dc_states{};
         // Per-DC stack of states pushed by NtGdiSaveDC and popped by NtGdiRestoreDC.
-        std::map<uint32_t, std::vector<gdi_dc_state>> gdi_dc_save_states{};
+        std::map<uint32_t, std::vector<gdi_dc_save_state>> gdi_dc_save_states{};
         std::map<uint32_t, gdi_bitmap_surface> gdi_bitmap_surfaces{};
         std::map<uint32_t, EMU_LOGFONTW> gdi_fonts{};
+        gdi_font_manager gdi_font_resources{};
         std::map<uint32_t, std::vector<RECT>> gdi_regions{};
         std::map<uint32_t, std::vector<EMU_PALETTEENTRY>> gdi_palettes{};
         // Persistent per-top-level-window paint surface; child controls composite into it at their offset.
-        std::map<uint32_t, gdi_bitmap_surface> gdi_window_surfaces{};
+        std::map<uint32_t, gdi_window_surface> gdi_window_surfaces{};
         dxgk_state dxgk{};
         std::optional<handle> etw_notification_event{};
         hwnd mouse_capture_window{};
+
+        struct caption_move
+        {
+            POINT start;
+            POINT anchor;
+            bool maximized;
+
+            friend void serialize(utils::buffer_serializer& buffer, const caption_move& value)
+            {
+                buffer.write_zero_padded(value, &caption_move::start, &caption_move::anchor, &caption_move::maximized);
+            }
+        };
+
+        std::optional<caption_move> moving_window{};
         hwnd update_locked_window{};
         uint32_t update_lock_thread_id{};
         std::optional<ULONG> timer_resolution_request{};
@@ -780,6 +691,8 @@ namespace sogen
             std::u16string file_name{};
             uint64_t offset{};
             uint64_t length{};
+            // How much of the file its section covers.
+            uint64_t section_size{};
             std::vector<uint64_t> page_hashes{};
 
             void serialize(utils::buffer_serializer& buffer) const
@@ -787,6 +700,7 @@ namespace sogen
                 buffer.write(this->file_name);
                 buffer.write(this->offset);
                 buffer.write(this->length);
+                buffer.write(this->section_size);
                 buffer.write_vector(this->page_hashes);
             }
 
@@ -795,11 +709,16 @@ namespace sogen
                 buffer.read(this->file_name);
                 buffer.read(this->offset);
                 buffer.read(this->length);
+                buffer.read(this->section_size);
                 buffer.read_vector(this->page_hashes);
             }
         };
 
         std::map<uint64_t, file_section_view> file_section_views{};
+
+        // Each view of a file gets memory of its own rather than aliasing the file's one copy. A TTD recording sees the
+        // contents of ordinary memory only, not those of host memory.
+        bool copies_file_views{};
 
         // Reparse points (junctions, symbolic links) by guest path (windows_path::u16string, lower case): the
         // REPARSE_DATA_BUFFER FSCTL_SET_REPARSE_POINT stored. The host keeps a plain directory or file in their place;
@@ -821,6 +740,7 @@ namespace sogen
 
         uint32_t display_width{default_display_mode.width};
         uint32_t display_height{default_display_mode.height};
+        uint32_t display_refresh_rate{60};
         uint32_t registry_display_width{default_display_mode.width};
         uint32_t registry_display_height{default_display_mode.height};
 
@@ -860,6 +780,9 @@ namespace sogen
         utils::insensitive_u16string_map<file_lock_ranges> file_locks{};
         handle_store<handle_types::section, section> sections{};
         handle_store<handle_types::device, io_device_container> devices{};
+
+        handle_store<handle_types::dxgk_shared_object, dxgk_shared_object> dxgk_shared_objects{};
+        handle_store<handle_types::composition_surface, composition_surface> composition_surfaces{};
 
         struct working_device
         {

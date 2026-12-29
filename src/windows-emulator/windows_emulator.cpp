@@ -389,8 +389,9 @@ namespace sogen
         // Single authority for routing a top-level-local pointer event to its destination window.
         // Backends only forward (top-level window, top-level-local x/y); capture and child hit-testing
         // are decided here, never in the host backends.
-        pointer_target route_pointer(process_context& process, const hwnd top_level, const int x, const int y)
+        pointer_target route_pointer(windows_emulator& win_emu, const hwnd top_level, const int x, const int y)
         {
+            auto& process = win_emu.process;
             if (process.mouse_capture_window != 0)
             {
                 if (const auto* captured = process.windows.get(process.mouse_capture_window);
@@ -410,7 +411,7 @@ namespace sogen
                 }
                 else
                 {
-                    process.set_mouse_capture(0);
+                    win_emu.change_mouse_capture(0);
                 }
 
                 return {.window = top_level, .x = x, .y = y};
@@ -467,7 +468,8 @@ namespace sogen
 
         void perform_context_switch_work(windows_emulator& win_emu, vcpu_context& vcpu)
         {
-            win_emu.apply_pending_guest_event_signals();
+            win_emu.apply_pending_guest_completions();
+            win_emu.process.dxgk.advance(win_emu);
 
             auto& threads = win_emu.process.threads;
             auto& terminated = win_emu.process.terminated_thread_count;
@@ -914,6 +916,22 @@ namespace sogen
             return settings.use_instruction_precision && emu.get_guest_cpu(0).supports_instruction_counting() &&
                    emu.supports_global_memory_execution_hooks();
         }
+
+        std::unique_ptr<guest_machine> validate_machine(std::unique_ptr<guest_machine> emu, const emulator_settings& settings,
+                                                        const bool custom_clock)
+        {
+            const auto precision = runs_with_instruction_precision(settings, *emu);
+            if (emu->guest_sees_host_shared_data() &&
+                (settings.use_relative_time || custom_clock || settings.keep_guest_time_across_snapshots ||
+                 intercepts_kusd(settings, precision, *emu)))
+            {
+                throw std::invalid_argument("The " + emu->get_name() +
+                                            " backend shows the guest the host's KUSER_SHARED_DATA and time: relative time, a custom "
+                                            "clock, guest time kept across snapshots and an intercepted KUSD are unavailable");
+            }
+
+            return emu;
+        }
     }
 
     PEMachineType get_application_machine(const emulator_settings& settings, application_settings app_settings)
@@ -964,7 +982,7 @@ namespace sogen
     windows_emulator::windows_emulator(std::unique_ptr<guest_machine> emu, const emulator_settings& settings, emulator_callbacks callbacks,
                                        emulator_interfaces interfaces)
         : relative_time_start_(settings.relative_time_start),
-          emu_(std::move(emu)),
+          emu_(validate_machine(std::move(emu), settings, interfaces.clock != nullptr)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
           clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->executed_instructions_, this->idle_ticks_,
@@ -1102,6 +1120,11 @@ namespace sogen
                  .native_environment = this->process.peb64.value(),
                  .compatibility_environment = this->process.peb32 ? this->process.peb32->value() : 0},
                 this->process.initial_thread_id);
+            constexpr uint16_t windows_cui_subsystem = 3;
+            if (this->mod_manager.executable && this->mod_manager.executable->subsystem == windows_cui_subsystem)
+            {
+                this->process_manager_->notify_input_idle(true);
+            }
             for (const auto& thread : this->process.threads | std::views::values)
             {
                 if (thread.id != this->process.initial_thread_id)
@@ -1201,7 +1224,6 @@ namespace sogen
         }
 
         const auto needed_switch = vcpu.switch_thread.exchange(false);
-        bool woken_by_signal = false;
 
         while (true)
         {
@@ -1210,8 +1232,6 @@ namespace sogen
             {
                 break;
             }
-
-            woken_by_signal = false;
 
             if (this->vcpu_count_ > 1 && vcpu.active_thread)
             {
@@ -1271,7 +1291,7 @@ namespace sogen
             }
             else
             {
-                woken_by_signal = this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
+                this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
             }
 
             --this->idle_vcpus_;
@@ -1284,11 +1304,6 @@ namespace sogen
                 vcpu.switch_thread = needed_switch;
                 return false;
             }
-        }
-
-        if (woken_by_signal)
-        {
-            this->wake_idle_vcpu();
         }
 
         // KiUpdateTime rewrites the KUSD's time at every clock interrupt. The vCPUs do it here, before a thread runs, and at
@@ -2438,8 +2453,16 @@ namespace sogen
                                 keyboard ? keyboard->target : hwnd{});
     }
 
-    void windows_emulator::set_foreground_window(const hwnd window)
+    void windows_emulator::set_foreground_window(const hwnd window, const bool update_focus)
     {
+        // A later foreground change removes or undoes the host's pending activation (win32kfull's xxxLocalActivateWindow
+        // and xxxSetForegroundWindow2). That activation already took the foreground from the current foreground window
+        // there, so naming that window again is such a change too.
+        if (window != 0)
+        {
+            this->cancel_input_activations();
+        }
+
         const auto previous = this->process.foreground_window;
         if (previous == window)
         {
@@ -2462,7 +2485,7 @@ namespace sogen
         {
             if (auto* owner = get_thread_by_id(this->process, previous_window->thread_id); owner && owner->active_window == previous)
             {
-                owner->set_active_window(0);
+                owner->set_active_window(0, update_focus);
             }
         }
 
@@ -2470,7 +2493,7 @@ namespace sogen
         {
             if (auto* owner = get_thread_by_id(this->process, new_window->thread_id))
             {
-                owner->set_active_window(window);
+                owner->set_active_window(window, update_focus);
             }
         }
 
@@ -2485,6 +2508,33 @@ namespace sogen
         });
 
         this->apply_cursor_capture();
+    }
+
+    void windows_emulator::apply_input_activation(emulator_thread& thread)
+    {
+        const auto window = std::exchange(thread.pending_input_activation, hwnd{});
+        const auto* win = this->process.windows.get(window);
+        if (!win || win->thread_id != thread.id)
+        {
+            return;
+        }
+
+        if (thread.active_window != window)
+        {
+            thread.foreground_activation_allowed = false;
+            thread.foreground_activation_allowed_by_hide = false;
+            this->process.foreground_activation_allowed = false;
+        }
+
+        this->set_foreground_window(window);
+    }
+
+    void windows_emulator::cancel_input_activations()
+    {
+        for (auto& thread : this->process.threads | std::views::values)
+        {
+            thread.pending_input_activation = 0;
+        }
     }
 
     void windows_emulator::handle_ui_event(const ui_event& event)
@@ -2866,6 +2916,41 @@ namespace sogen
         return resolved;
     }
 
+    void windows_emulator::update_caption_move(const window& moving, const POINT cursor, const bool cancel)
+    {
+        const auto move = *this->process.moving_window;
+        const auto x = cancel ? move.start.x : move.start.x + cursor.x - move.anchor.x;
+        const auto y = cancel ? move.start.y : move.start.y + cursor.y - move.anchor.y;
+        if (cancel && move.maximized && !(moving.style & WS_MAXIMIZE))
+        {
+            this->resize_window_from_host(moving.handle, true, moving.client_width(), moving.client_height());
+        }
+        if (moving.x != x || moving.y != y)
+        {
+            if (!cancel && (moving.style & WS_MAXIMIZE) != 0)
+            {
+                this->resize_window_from_host(moving.handle, false, moving.client_width(), moving.client_height());
+            }
+            this->move_window_from_host(moving.handle, x, y);
+            this->ui().set_window_rect(moving.handle, {.left = x, .top = y, .right = x + moving.width, .bottom = y + moving.height});
+        }
+    }
+
+    void windows_emulator::change_mouse_capture(const hwnd window)
+    {
+        const auto previous = this->process.mouse_capture_window;
+        if (previous != window && this->process.moving_window)
+        {
+            const auto* moving = this->process.windows.get(previous);
+            if (auto* owner = this->process.find_thread_by_id(moving->thread_id))
+            {
+                owner->post_message(*this, {.window = previous, .message = WM_CAPTURECHANGED, .wParam = 0, .lParam = window});
+                owner->post_message(*this, {.window = previous, .message = WM_EXITSIZEMOVE, .wParam = 0, .lParam = 0});
+            }
+        }
+        this->process.set_mouse_capture(window);
+    }
+
     void windows_emulator::deliver_ui_event(const ui_event& queued_event)
     {
         const auto event = this->resolve_injected_event(queued_event);
@@ -2908,14 +2993,9 @@ namespace sogen
             }
         }
 
-        // win32kfull's xxxMouseActivate.
-        const auto activate_from_input = [&] {
-            if (thread->active_window != event.window)
-            {
-                thread->foreground_activation_allowed = false;
-                this->process.foreground_activation_allowed = false;
-            }
-            this->set_foreground_window(event.window);
+        const auto post_activation = [&] {
+            this->cancel_input_activations();
+            thread->pending_input_activation = event.window;
         };
 
         if (is_pointer_message(event.message))
@@ -2970,10 +3050,10 @@ namespace sogen
             // CMouseProcessor::UpdateForegroundForInput does: motion, releases and the wheel leave it.
             if (is_mouse_button_down_message(event.message))
             {
-                activate_from_input();
+                post_activation();
             }
 
-            const auto target = route_pointer(this->process, event.window, point_x(l_param), point_y(l_param));
+            const auto target = route_pointer(*this, event.window, point_x(l_param), point_y(l_param));
             m.window = target.window;
 
             // Windows queues pointer input to the thread that owns the window it is routed to. The shell's windows (the
@@ -2985,15 +3065,48 @@ namespace sogen
             // messages which carry client coordinates. Keep the routed target but preserve screen coords.
             m.lParam = is_mouse_wheel_message(event.message) ? pack_point(new_cursor_x, new_cursor_y) : pack_point(target.x, target.y);
         }
-        else if ((event.message == WM_ACTIVATE && event.wParam != 0) || event.message == WM_SETFOCUS)
+        else if (event.message == WM_ACTIVATE)
         {
-            // The window just became active/focused: make it the foreground window so polling APIs
-            // (GetForegroundWindow/GetActiveWindow) agree with the activation the game just received.
-            activate_from_input();
+            if ((event.wParam & 0xFFFF) == WA_INACTIVE && this->process.moving_window && this->process.mouse_capture_window == event.window)
+            {
+                this->change_mouse_capture(0);
+            }
+            // Backends report activation as one event so a guest activation and its host echo can be compared once.
+            const bool activating = (event.wParam & 0xFFFF) != WA_INACTIVE;
+            auto foreground = this->process.foreground_window;
+            for (const auto& candidate : this->process.threads | std::views::values)
+            {
+                if (candidate.pending_input_activation != 0)
+                {
+                    foreground = candidate.pending_input_activation;
+                }
+            }
+
+            const bool is_foreground = foreground == event.window;
+            if (activating == is_foreground)
+            {
+                return;
+            }
+
+            if (activating)
+            {
+                post_activation();
+            }
+            else
+            {
+                this->cancel_input_activations();
+                this->set_foreground_window(0);
+            }
+            thread->post_message(*this, m, true);
+            thread->post_message(
+                *this,
+                {.window = event.window, .message = static_cast<UINT>(activating ? WM_SETFOCUS : WM_KILLFOCUS), .wParam = 0, .lParam = 0},
+                true);
+            return;
         }
-        else if ((event.message == WM_ACTIVATE && event.wParam == 0) && this->process.foreground_window == event.window)
+        else if (event.message == WM_SETFOCUS)
         {
-            this->set_foreground_window(0);
+            post_activation();
         }
 
         // Maintain the polled key state from key and mouse-button transitions. GetKeyState reports the high
@@ -3041,12 +3154,34 @@ namespace sogen
             this->deliver_raw_keyboard_input(vk, scan_code, event.message, extended);
         }
 
+        if (this->process.moving_window)
+        {
+            const auto captured = this->process.mouse_capture_window;
+            const auto* moving = this->process.windows.get(captured);
+            const bool cancel = event.message == WM_KEYDOWN && event.wParam == VK_ESCAPE;
+            const bool release = event.message == WM_LBUTTONUP;
+            if (moving && (event.message == WM_MOUSEMOVE || release || cancel))
+            {
+                this->update_caption_move(*moving, {.x = this->process.cursor_x, .y = this->process.cursor_y}, cancel);
+                if (release || cancel)
+                {
+                    this->change_mouse_capture(0);
+                }
+                return;
+            }
+        }
+
         if (!thread)
         {
             return;
         }
 
         thread->post_message(*this, m, true);
+        if (event.message == WM_LBUTTONDOWN && !this->process.mouse_capture_window &&
+            win->nonclient_policy == nonclient_rendering_policy::disabled)
+        {
+            thread->message_queue.back().hit_test = emulator_thread::hit_test_state::pending;
+        }
 
         if (event.injected && is_key_down_message(event.message))
         {
@@ -3178,7 +3313,7 @@ namespace sogen
     void windows_emulator::request_guest_event_signal(const handle event_handle, const uint32_t maximum_pending)
     {
         {
-            const std::lock_guard lock{this->pending_event_signals_mutex_};
+            const std::lock_guard lock{this->guest_completion_mutex_};
             auto& pending = this->pending_event_signals_[event_handle.bits];
             pending = std::min(pending + 1, maximum_pending);
         }
@@ -3190,7 +3325,7 @@ namespace sogen
     {
         this->kernel_lock_.assert_held();
 
-        const std::lock_guard lock{this->pending_event_signals_mutex_};
+        const std::lock_guard lock{this->guest_completion_mutex_};
 
         for (auto it = this->pending_event_signals_.begin(); it != this->pending_event_signals_.end();)
         {
@@ -3211,6 +3346,61 @@ namespace sogen
             }
 
             ++it;
+        }
+    }
+
+    std::function<void()> windows_emulator::defer_guest_completion(std::function<void(process_context&)> apply)
+    {
+        const std::lock_guard lock{this->guest_completion_mutex_};
+        const auto id = ++this->next_guest_completion_;
+        auto completion = [this, id] { this->finish_guest_completion(id); };
+        std::function<void()> notify = completion;
+        this->guest_completions_.emplace(id, guest_completion{.apply = std::move(apply)});
+        return notify;
+    }
+
+    void windows_emulator::finish_guest_completion(const uint64_t id)
+    {
+        {
+            const std::lock_guard lock{this->guest_completion_mutex_};
+            const auto it = this->guest_completions_.find(id);
+            if (it == this->guest_completions_.end() || it->second.ready)
+            {
+                return;
+            }
+            it->second.ready = true;
+        }
+        this->credit_idle_wakeup();
+    }
+
+    void windows_emulator::apply_pending_guest_completions()
+    {
+        this->kernel_lock_.assert_held();
+        this->apply_pending_guest_event_signals();
+        this->apply_guest_completions(false);
+    }
+
+    void windows_emulator::apply_guest_completions(const bool finish_all)
+    {
+        std::vector<std::function<void(process_context&)>> ready;
+        {
+            const std::lock_guard lock{this->guest_completion_mutex_};
+            for (auto it = this->guest_completions_.begin(); it != this->guest_completions_.end();)
+            {
+                if (finish_all || it->second.ready)
+                {
+                    ready.push_back(std::move(it->second.apply));
+                    it = this->guest_completions_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        for (auto& apply : ready)
+        {
+            apply(this->process);
         }
     }
 
@@ -3263,30 +3453,46 @@ namespace sogen
     {
         const auto shared = e.shared.has_value();
 
-        const auto signal = sogen::signal_event(e);
+        const auto signal = sogen::signal_event(this->process, e);
+        this->process.dxgk.notify_event_signal(this->process, e);
 
+        // Last, as both can deliver a packet and so release the last reference to the event.
+        auto readied = signal.readied;
         if (shared)
         {
-            for (auto& thread : this->process.threads | std::views::values)
-            {
-                // KeSetEvent ends wait-any waits (single-object waits included) right away. A wait-all waiter is only woken to
-                // check all its objects again when it runs, and the signal stays for that check.
-                if (!thread.await_any)
-                {
-                    continue;
-                }
+            readied += this->ready_unlisted_waiters(e);
+        }
 
-                const auto waits_on_event = std::ranges::any_of(
-                    thread.await_objects, [&](const object_reference& awaited) { return this->process.get_object(awaited) == &e; });
-                if (waits_on_event)
-                {
-                    (void)thread.is_thread_ready(*this);
-                }
+        io_completion_wait::queue_wait_packet_completions(*this, signal.wait_packets);
+        this->wake_idle_vcpus(readied);
+        return signal.was_signaled;
+    }
+
+    void windows_emulator::hand_over_mutant(mutant& m)
+    {
+        const auto shared = m.shared.has_value();
+
+        auto readied = sogen::hand_over_mutant(m, this->process.process_id);
+        if (shared)
+        {
+            readied += this->ready_unlisted_waiters(m);
+        }
+
+        this->wake_idle_vcpus(readied);
+    }
+
+    size_t windows_emulator::ready_unlisted_waiters(const ref_counted_object& object)
+    {
+        size_t readied = 0;
+        for (auto& thread : this->process.threads | std::views::values)
+        {
+            if (thread.try_unwait(*this, object))
+            {
+                ++readied;
             }
         }
 
-        this->wake_idle_vcpu();
-        return signal.was_signaled;
+        return readied;
     }
 
     void windows_emulator::wake_idle_vcpu()
@@ -3294,6 +3500,14 @@ namespace sogen
         if (this->idle_vcpus_.load() != 0)
         {
             this->credit_idle_wakeup();
+        }
+    }
+
+    void windows_emulator::wake_idle_vcpus(const size_t count)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            this->wake_idle_vcpu();
         }
     }
 
@@ -3397,6 +3611,7 @@ namespace sogen
     void windows_emulator::prepare_serialization()
     {
         this->ensure_serialization_support();
+        this->apply_guest_completions(true);
         for (auto& device : this->process.devices | std::views::values)
         {
             device.prepare_serialization(*this);
@@ -3564,6 +3779,7 @@ namespace sogen
         this->version.deserialize(buffer);
         this->registry.deserialize_runtime_state(buffer);
 
+        this->apply_guest_completions(true);
         this->process.prepare_for_state_restore(*this);
         this->clear_section_first_execution_hooks();
         this->ui().reset();
@@ -3742,6 +3958,7 @@ namespace sogen
         this->process.section_views.serialize(buffer, this->memory);
 
         this->process_snapshot_ = buffer.move_buffer();
+        this->process.section_views.capture_snapshot();
     }
 
     void windows_emulator::restore_snapshot()
@@ -3770,6 +3987,7 @@ namespace sogen
         this->version.deserialize(buffer);
         this->registry.deserialize_runtime_state(buffer);
 
+        this->apply_guest_completions(true);
         this->process.prepare_for_state_restore(*this);
         this->clear_section_first_execution_hooks();
         this->ui().reset();
@@ -3784,7 +4002,7 @@ namespace sogen
         this->process.deserialize(buffer, restored_thread);
         this->vcpus_[0]->set_active_thread(restored_thread);
         this->idle_secondary_vcpus();
-        this->process.section_views.deserialize(buffer);
+        this->process.section_views.deserialize(buffer, true);
         this->process.restore_after_state_restore(*this);
         this->initialize_process_manager();
         this->thread_stacks_committed_in_full_ = false;

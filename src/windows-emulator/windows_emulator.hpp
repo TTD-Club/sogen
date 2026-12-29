@@ -306,8 +306,20 @@ namespace sogen
         std::condition_variable idle_wakeup_cv_{};
         uint32_t pending_idle_wakeups_{};
         std::atomic<uint32_t> idle_vcpus_{0};
-        std::mutex pending_event_signals_mutex_{};
+        std::mutex guest_completion_mutex_{};
         std::map<uint64_t, uint32_t> pending_event_signals_{};
+
+        struct guest_completion
+        {
+            std::function<void(process_context&)> apply;
+            bool ready{};
+        };
+
+        std::map<uint64_t, guest_completion> guest_completions_{};
+        uint64_t next_guest_completion_{};
+        void finish_guest_completion(uint64_t id);
+        void apply_guest_completions(bool finish_all);
+        void apply_pending_guest_event_signals();
 
       public:
         const std::filesystem::path emulation_root{};
@@ -529,11 +541,15 @@ namespace sogen
 
         void handle_ui_event(const ui_event& event);
         void handle_ui_event_locked(const ui_event& event);
+        void change_mouse_capture(hwnd window);
+        void update_caption_move(const window& moving, POINT cursor, bool cancel);
         void update_key_state(const ui_event& event);
         ui_event resolve_injected_event(const ui_event& event) const;
         void apply_cursor_capture();
         void apply_cursor_shape();
-        void set_foreground_window(hwnd window);
+        void set_foreground_window(hwnd window, bool update_focus = true);
+        void apply_input_activation(emulator_thread& thread);
+        void cancel_input_activations();
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.
@@ -588,6 +604,14 @@ namespace sogen
             const std::scoped_lock lock(this->kernel_lock_);
             const scoped_dispatch dispatch(*this, this->vcpu(cpu.index()));
             return std::forward<Function>(fn)();
+        }
+
+        // A memory access hook callback that runs as dispatch_on_cpu runs fn.
+        memory_access_hook_callback dispatch_memory_access(memory_access_hook_callback callback)
+        {
+            return [this, callback = std::move(callback)](cpu_interface& cpu, const uint64_t address, const void* data, const size_t size) {
+                this->dispatch_on_cpu(cpu, [&] { callback(cpu, address, data, size); });
+            };
         }
 
         template <typename Function>
@@ -661,7 +685,8 @@ namespace sogen
         // one, so signals queued while the lock was busy don't coalesce in the event. At most maximum_pending
         // wakes are kept, for clients that stop waiting.
         void request_guest_event_signal(handle event_handle, uint32_t maximum_pending);
-        void apply_pending_guest_event_signals();
+        std::function<void()> defer_guest_completion(std::function<void(process_context&)> apply);
+        void apply_pending_guest_completions();
 
         // For state restored from outside (a minidump): the process already exists, so it is not bootstrapped.
         void mark_process_setup_completed()
@@ -671,9 +696,12 @@ namespace sogen
         }
 
         void wake_idle_vcpu();
+        void wake_idle_vcpus(size_t count);
         // Completes the wait-any waits the signal satisfies right away, as KeSetEvent does, so that a reset following
         // before the waiters run cannot take the wake back. Returns whether the event was signaled before.
         bool signal_event(event& e);
+        void hand_over_mutant(mutant& m);
+        size_t ready_unlisted_waiters(const ref_counted_object& object);
         // Wakes an idle vCPU, or the next one to go idle, to look for threads that can run. For host threads that make a
         // parked guest thread runnable, such as one ending a GPU wait.
         void credit_idle_wakeup();

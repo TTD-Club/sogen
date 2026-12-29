@@ -439,6 +439,14 @@ namespace sogen::whp
         using snapshot_register_values = std::array<WHV_REGISTER_VALUE, snapshot_register_count>;
         using snapshot_register_slots = std::array<size_t, snapshot_register_count>;
 
+        // Whole words, so the saved bytes hold no padding.
+        struct saved_execution_hook_step
+        {
+            uint64_t deferred{};
+            uint64_t instruction{};
+            uint64_t page_base{};
+        };
+
         template <size_t N>
         std::array<WHV_REGISTER_VALUE, N> copy_from_slots(const snapshot_register_values& values, const std::array<size_t, N>& slots)
         {
@@ -837,7 +845,7 @@ namespace sogen::whp
             {
                 snapshot_register_values values{};
                 const auto register_bytes = sizeof(values);
-                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32));
+                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32) + sizeof(saved_execution_hook_step));
 
                 UINT32 xsave_size = 0;
                 if (this->xsave_enabled_)
@@ -860,7 +868,7 @@ namespace sogen::whp
                         WHP_CHECK_HR(size_hr);
                     }
 
-                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size);
+                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size + sizeof(saved_execution_hook_step));
                     WHP_CHECK_HR(WHvGetVirtualProcessorXsaveState(
                         this->partition_, this->vp_index_, bytes.data() + register_bytes + sizeof(xsave_size), required_size, &xsave_size));
 #pragma warning(pop)
@@ -892,7 +900,16 @@ namespace sogen::whp
 
                 std::memcpy(bytes.data(), values.data(), register_bytes);
                 std::memcpy(bytes.data() + register_bytes, &xsave_size, sizeof(xsave_size));
-                bytes.resize(register_bytes + sizeof(xsave_size) + xsave_size);
+
+                const auto deferred = this->deferred_execution_hook_.value_or(deferred_execution_hook{});
+                const saved_execution_hook_step step{
+                    .deferred = this->deferred_execution_hook_.has_value(),
+                    .instruction = deferred.instruction,
+                    .page_base = deferred.page_base,
+                };
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                bytes.resize(step_offset + sizeof(step));
+                std::memcpy(bytes.data() + step_offset, &step, sizeof(step));
                 return bytes;
             }
 
@@ -909,10 +926,17 @@ namespace sogen::whp
 
                 UINT32 xsave_size = 0;
                 std::memcpy(&xsave_size, register_data.data() + register_bytes, sizeof(xsave_size));
-                if (register_data.size() != register_bytes + sizeof(xsave_size) + xsave_size || (xsave_size != 0 && !this->xsave_enabled_))
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                if (register_data.size() != step_offset + sizeof(saved_execution_hook_step) || (xsave_size != 0 && !this->xsave_enabled_))
                 {
                     throw std::runtime_error("Unexpected WHP register snapshot size");
                 }
+
+                saved_execution_hook_step step{};
+                std::memcpy(&step, register_data.data() + step_offset, sizeof(step));
+                this->deferred_execution_hook_ =
+                    step.deferred ? std::optional{deferred_execution_hook{.instruction = step.instruction, .page_base = step.page_base}}
+                                  : std::nullopt;
 
                 // The register page goes first, on its own, which keeps the segment registers ahead of CR0 and EFER. The
                 // virtual processor keeps its own processor registers for every thread (its GDTR points at its own GDT), so
@@ -3574,8 +3598,12 @@ namespace sogen::whp
 
                     this->expire_mmio_read_grace_pages(vcpu);
                     WHV_RUN_VP_EXIT_CONTEXT exit_context{};
+                    // stop(), flush_virtual_address_mappings and an exits change set their flag, then cancel a vCPU
+                    // they see running; a vCPU that set run_active_ after they looked finds the flag here and leaves
+                    // before the run.
                     vcpu.run_active_ = true;
-                    if (vcpu.pending_tlb_flush_.load() || this->exits_changing_.load())
+                    if (vcpu.pending_tlb_flush_.load() || this->exits_changing_.load() ||
+                        (vcpu.stop_requested_ && !this->own_step_waits(vcpu)))
                     {
                         vcpu.run_active_ = false;
                         continue;
@@ -3864,6 +3892,8 @@ namespace sogen::whp
             bool handle_execution_hook(whp_vcpu& vcpu, const uint64_t address)
             {
                 const auto page_base = align_down_to_page(address);
+                // The instruction the hooks run for, which starts on the page before the hooked one when it runs into it.
+                const auto instruction = vcpu.read_instruction_pointer();
                 std::vector<memory_execution_hook_callback> callbacks{};
 
                 {
@@ -3876,6 +3906,12 @@ namespace sogen::whp
                         return false;
                     }
 
+                    // Another vCPU's remap_page unmapped the page while this vCPU fetched the instruction it is stepping.
+                    if (const auto& step = vcpu.pending_execution_step_; step && step->rip == instruction && step->page_base == page_base)
+                    {
+                        return true;
+                    }
+
                     for (const auto& [_, hook] : this->memory_execution_hooks_)
                     {
                         if (hook.address && !hook.patched_breakpoint && hook.size != 0 &&
@@ -3886,8 +3922,6 @@ namespace sogen::whp
                     }
                 }
 
-                // The instruction the hooks run for, which starts on the page before the hooked one when it runs into it.
-                const auto instruction = vcpu.read_instruction_pointer();
                 for (const auto& callback : callbacks)
                 {
                     callback(vcpu, address);
@@ -3957,6 +3991,16 @@ namespace sogen::whp
                 {
                     std::shared_lock lock(this->partition_mutex_);
                     resolved_address = this->translate_guest_physical_address(memory_access.Gpa).value_or(memory_access.Gpa);
+
+                    if (access_type == WHvMemoryAccessExecute)
+                    {
+                        // AMD processors report the page of an instruction fetch without the offset in it.
+                        const auto instruction = vcpu.read_instruction_pointer();
+                        if (align_down_to_page(instruction) == align_down_to_page(resolved_address))
+                        {
+                            resolved_address = instruction;
+                        }
+                    }
                 }
 
                 if (access_type == WHvMemoryAccessExecute && this->handle_execution_hook(vcpu, resolved_address))

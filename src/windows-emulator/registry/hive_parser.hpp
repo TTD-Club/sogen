@@ -1,16 +1,45 @@
 #pragma once
 
 #include <ranges>
-#include <fstream>
 #include <algorithm>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <span>
+#include <vector>
+#ifdef OS_EMSCRIPTEN
+#include <fstream>
+#endif
 
 #include <utils/container.hpp>
 #include <platform/unicode.hpp>
 
 namespace sogen
 {
+
+    class hive_backing
+    {
+      public:
+        explicit hive_backing(const std::filesystem::path& file_path);
+        ~hive_backing();
+
+        hive_backing(const hive_backing&) = delete;
+        hive_backing& operator=(const hive_backing&) = delete;
+        hive_backing(hive_backing&&) = delete;
+        hive_backing& operator=(hive_backing&&) = delete;
+
+        void read_at(uint64_t offset, void* buffer, size_t size) const;
+        uint64_t size() const;
+
+      private:
+#ifdef OS_EMSCRIPTEN
+        mutable std::ifstream file_{};
+#else
+        std::span<const std::byte> view_{};
+        void* mapped_{};
+        size_t mapped_size_{};
+#endif
+    };
 
     // The bytes of a hive: its file, the parts of a file that an earlier run read (recorded_hive), or those with the
     // file for the rest. Keeps every range read, so a run can hand on the parts of its hives it depended on
@@ -25,9 +54,9 @@ namespace sogen
         // Known parts of a file of `size` bytes; reads beyond them come from `path` if not empty (the same file).
         hive_file(uint64_t size, ranges contents, const std::filesystem::path& path = {});
 
-        // Reads [offset, offset + size) into `buffer`, with zeros past the end of the file; false if the file cannot be
-        // read. Throws if neither the known parts nor a file hold part of the range.
-        bool read(uint64_t offset, void* buffer, size_t size);
+        // Reads [offset, offset + size) into `buffer`, with zeros past the end of the file. Throws if neither the known
+        // parts nor a file hold part of the range.
+        void read(uint64_t offset, void* buffer, size_t size);
 
         uint64_t size() const
         {
@@ -39,15 +68,11 @@ namespace sogen
         ranges known_ranges();
 
       private:
-        std::ifstream file_{};
+        std::unique_ptr<hive_backing> file_{};
         uint64_t size_{};
-        // Constructed from known parts: without a file, reading beyond them throws.
-        bool recorded_{};
         ranges contents_{};
         // Start -> end of the ranges read, merged.
         std::map<uint64_t, uint64_t> read_{};
-
-        bool read_from_file(uint64_t offset, std::span<std::byte> buffer);
     };
 
     struct hive_value

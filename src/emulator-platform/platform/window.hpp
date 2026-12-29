@@ -323,6 +323,8 @@ namespace sogen
         DWORD iWindowsEffectMSec;
         pointer lpszWindowsEffectDLL;
         DWORD iWindowsEffectOrdinal;
+        // Named, so that no host bytes reach the guest through it.
+        DWORD padding;
     };
 
     static_assert(sizeof(EMU_SOUNDSENTRY) == 56);
@@ -433,6 +435,7 @@ namespace sogen
 #define SW_SHOWNA                   8
 #define SW_RESTORE                  9
 #define SW_SHOWDEFAULT              10
+#define SW_FORCEMINIMIZE            11
 
 #define CS_SAVEBITS                 0x0800
 
@@ -453,6 +456,7 @@ namespace sogen
 #define WM_CLOSE                    0x0010
 #define WM_ERASEBKGND               0x0014
 #define WM_NCHITTEST                0x0084
+#define WM_CHILDACTIVATE            0x0022
 #define WM_GETMINMAXINFO            0x0024
 #define WM_ICONERASEBKGND           0x0027
 #define WM_KEYDOWN                  0x0100
@@ -481,6 +485,10 @@ namespace sogen
 #define WM_XBUTTONDBLCLK            0x020D
 #define WM_MOUSEHWHEEL              0x020E
 #define WM_COMMAND                  0x0111
+#define WM_SYSCOMMAND               0x0112
+#define WM_CAPTURECHANGED           0x0215
+#define WM_ENTERSIZEMOVE            0x0231
+#define WM_EXITSIZEMOVE             0x0232
 #define WM_TIMER                    0x0113
 #define WM_RENDERFORMAT             0x0305
 #define WM_RENDERALLFORMATS         0x0306
@@ -514,7 +522,10 @@ namespace sogen
 #define WM_INPUT_DEVICE_CHANGE      0x00FE
 #define WM_INPUT                    0x00FF
 
+#define HTTRANSPARENT               (-1)
 #define HTCLIENT                    1
+#define HTCAPTION                   2
+#define SC_MOVE                     0xF010
 
 #define RID_INPUT                   0x10000003
 #define RID_HEADER                  0x10000005
@@ -1073,17 +1084,10 @@ namespace sogen
         LUID adapterId;
         UINT32 sourceId;
 
-        uint8_t padding_0014[836 - 20];
-
-        UINT32 VendorID;
-        UINT32 DeviceID;
-        UINT32 SubSysID0;
-        UINT32 SubSysID1;
-        UINT32 RevisionID;
-        UINT32 WddmVersion;
-        char16_t AdapterDesc[128];
-
-        uint8_t padding_045C[1644 - 1116];
+        EMU_DISPLAY_INFO_DEVICE_BLOCK DisplayAdapter;
+        uint8_t padding_0338[0x340 - 0x338];
+        EMU_DISPLAY_INFO_DEVICE_BLOCK RenderAdapter;
+        uint8_t padding_0664[1644 - 0x664];
 
         INT32 DisplayLeft;
         INT32 DisplayTop;
@@ -1106,8 +1110,8 @@ namespace sogen
     static_assert(sizeof(EMU_GET_DISPLAY_INFO_EX) == 2056);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, adapterId) == 8);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, sourceId) == 16);
-    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, VendorID) == 836);
-    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, AdapterDesc) == 860);
+    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DisplayAdapter) == 20);
+    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, RenderAdapter) == 832);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DisplayLeft) == 1644);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DeviceName) == 1660);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, FailurePoint) == 2024);

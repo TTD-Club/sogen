@@ -182,6 +182,7 @@ namespace sogen
         buffer.write(this->mouse_mode);
         buffer.write(this->mouse_keys_num_lock_down);
         buffer.write(this->physical_modifiers);
+        buffer.write(this->caret_blink_time);
     }
 
     void accessibility_settings::deserialize(utils::buffer_deserializer& buffer)
@@ -201,10 +202,21 @@ namespace sogen
         buffer.read(this->mouse_mode);
         buffer.read(this->mouse_keys_num_lock_down);
         buffer.read(this->physical_modifiers);
+        buffer.read(this->caret_blink_time);
     }
 
     namespace system_parameters
     {
+        EMU_LOGFONTW ui_font(const uint32_t dpi)
+        {
+            EMU_LOGFONTW font{};
+            font.lfHeight = -static_cast<LONG>(9ull * dpi / 72ull);
+            font.lfWeight = FW_NORMAL;
+            font.lfCharSet = DEFAULT_CHARSET;
+            std::ranges::copy(u"Segoe UI", font.lfFaceName);
+            return font;
+        }
+
         namespace
         {
             namespace spi_action

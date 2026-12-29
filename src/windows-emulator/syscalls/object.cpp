@@ -5,6 +5,7 @@
 #include "../low_level_hooks.hpp"
 #include "../syscall_utils.hpp"
 #include "../system_processes.hpp"
+#include "../token.hpp"
 #include "../devices/named_pipe.hpp"
 
 namespace sogen
@@ -126,6 +127,17 @@ namespace sogen
                 return STATUS_HANDLE_NOT_CLOSABLE;
             }
 
+            if (value.type == handle_types::composition_surface)
+            {
+                auto* surface = c.proc.composition_surfaces.get(h);
+                if (surface && surface->ref_count == 1)
+                {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, surface->binding.flip_fence);
+                    c.proc.release_object(surface->binding.present_limit_semaphore);
+                    surface->binding = {};
+                }
+            }
+
             if (value.type == handle_types::thread_state_change)
             {
                 const auto* state = c.proc.thread_state_changes.get(h);
@@ -140,7 +152,7 @@ namespace sogen
                 auto* wait_packet = c.proc.wait_completion_packets.get(h);
                 if (wait_packet && wait_packet->ref_count == 1)
                 {
-                    io_completion_wait::cleanup_wait_packet_on_close(c.proc, h);
+                    io_completion_wait::cancel_wait_packet(c.proc, h);
                 }
             }
 
@@ -165,14 +177,16 @@ namespace sogen
             if (value.type == handle_types::device)
             {
                 auto* device = c.proc.devices.get(h);
-                if (device && device->ref_count == 1)
+                if (device && device->ref_count == 1 && device->is_last_file_reference())
                 {
-                    const auto* pipe = device->is_last_file_reference() ? device->get_internal_device<named_pipe>() : nullptr;
-                    if (pipe)
+                    device->cleanup(c.win_emu, c.proc.reference_of(h));
+                    if (const auto* pipe = device->get_internal_device<named_pipe>())
                     {
-                        device->cancel_io(c.win_emu, 0);
                         pipe->complete_waits_if_last_server_end(c.win_emu);
                     }
+                }
+                if (device && device->ref_count == 1)
+                {
                     device->release_references(c.proc);
                 }
             }
@@ -244,6 +258,22 @@ namespace sogen
                 if (key && key->ref_count == 1)
                 {
                     registry_notification::close(c, *key);
+                }
+            }
+
+            if (value.type == handle_types::dxgk_shared_object)
+            {
+                const auto* shared = c.proc.dxgk_shared_objects.get(h);
+                if (shared && shared->ref_count == 1 && shared->resource)
+                {
+                    for (const auto& allocation : shared->resource->allocations)
+                    {
+                        c.proc.dxgk.release_allocation(c.win_emu.memory, allocation.handle);
+                    }
+                }
+                if (shared && shared->ref_count == 1 && shared->monitored_fence != 0)
+                {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, shared->monitored_fence);
                 }
             }
 
@@ -1526,7 +1556,43 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle, const SECURITY_INFORMATION security_information,
+        namespace
+        {
+            struct mandatory_label_acl
+            {
+                ACL acl;
+                ACE_HEADER ace;
+                ACCESS_MASK mask;
+                std::array<uint8_t, 12> sid;
+            };
+
+            static_assert(sizeof(mandatory_label_acl) == 28);
+
+            std::optional<mandatory_label_acl> object_label(const syscall_context& c, const handle h)
+            {
+                constexpr ACCESS_MASK no_write_up = 1;
+                constexpr ACCESS_MASK no_read_up = 2;
+                const bool token = h.value.type == handle_types::token || h == CURRENT_PROCESS_TOKEN || h == CURRENT_THREAD_TOKEN ||
+                                   h == CURRENT_THREAD_EFFECTIVE_TOKEN;
+                if (!token && h != CURRENT_PROCESS && h != CURRENT_THREAD && h.value.type != handle_types::process &&
+                    h.value.type != handle_types::thread && h.value.type != handle_types::managed_thread)
+                {
+                    return std::nullopt;
+                }
+
+                const auto identity = token ? resolve_token(c, h) : CURRENT_PROCESS_TOKEN;
+                return mandatory_label_acl{
+                    .acl = {.AclRevision = ACL_REVISION, .Sbz1 = 0, .AclSize = sizeof(mandatory_label_acl), .AceCount = 1, .Sbz2 = 0},
+                    .ace = {.AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+                            .AceFlags = 0,
+                            .AceSize = sizeof(mandatory_label_acl) - sizeof(ACL)},
+                    .mask = token ? no_write_up : no_write_up | no_read_up,
+                    .sid = token_integrity_sid(c.win_emu, identity),
+                };
+            }
+        }
+
+        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle h, const SECURITY_INFORMATION security_information,
                                               const emulator_pointer security_descriptor, const ULONG length,
                                               const emulator_object<ULONG> length_needed)
         {
@@ -1552,10 +1618,7 @@ namespace sogen
                 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00, 0x00, 0x0B, 0x14, 0x00,
                 0x00, 0x00, 0x00, 0x10, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00};
 
-            // SACL structure
-            // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
-            const uint8_t sacl_data[] = {0x02, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x11, 0x00, 0x14, 0x00, 0x01, 0x00,
-                                         0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00};
+            const auto label = (security_information & LABEL_SECURITY_INFORMATION) ? object_label(c, h) : std::nullopt;
 
             ULONG total_size = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
 
@@ -1574,9 +1637,9 @@ namespace sogen
                 total_size += sizeof(dacl_data);
             }
 
-            if (security_information & LABEL_SECURITY_INFORMATION)
+            if (label)
             {
-                total_size += sizeof(sacl_data);
+                total_size += sizeof(*label);
             }
 
             length_needed.write(total_size);
@@ -1619,12 +1682,12 @@ namespace sogen
                 current_offset += sizeof(dacl_data);
             }
 
-            if (security_information & LABEL_SECURITY_INFORMATION)
+            if (label)
             {
                 sd.Control |= SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED;
                 sd.Sacl = current_offset;
-                c.emu.write_memory(security_descriptor + current_offset, sacl_data);
-                current_offset += sizeof(sacl_data);
+                c.emu.write_memory(security_descriptor + current_offset, *label);
+                current_offset += sizeof(*label);
             }
 
             assert(current_offset == total_size);

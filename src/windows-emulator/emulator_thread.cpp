@@ -22,6 +22,7 @@ namespace sogen
         result.is_wow64_process = process.identity.compatibility_environment != 0;
         result.native_environment = process.identity.native_environment;
         result.compatibility_environment = process.identity.compatibility_environment;
+        result.command_line = u8_to_u16(process.identity.command_line);
         return result;
     }
 
@@ -517,7 +518,7 @@ namespace sogen
                 // nothing, so re-signaling one would undo another process's reset.
                 if (auto* event = c.events.get_by_index(ref.index); event && event->type == SynchronizationEvent)
                 {
-                    signal_event(*event);
+                    win_emu.signal_event(*event);
                 }
                 break;
 
@@ -525,14 +526,14 @@ namespace sogen
                 if (auto* mutant = c.mutants.get_by_index(ref.index))
                 {
                     mutant->unlock_and_restore(mutant::make_owner(c.process_id, current_thread_id), taken_as == wait_state::abandoned);
-                    hand_over_mutant(*mutant, c.process_id);
+                    win_emu.hand_over_mutant(*mutant);
                 }
                 break;
 
             case handle_types::semaphore:
                 if (auto* semaphore = c.semaphores.get_by_index(ref.index))
                 {
-                    release_semaphore_units(*semaphore, semaphore->release(1).first);
+                    win_emu.wake_idle_vcpus(release_semaphore_units(win_emu, *semaphore, semaphore->release(1).first));
                 }
                 break;
 
@@ -796,13 +797,34 @@ namespace sogen
           argument(argument),
           id(id),
           create_flags(create_flags),
-          last_registers(context.default_register_set)
+          last_registers(context.default_register_set),
+          alignment_fault_fixup(context.alignment_fault_fixup)
     {
         if (context.is_wow64_process && context.native_architecture != windows_guest_architecture::x86_64)
         {
             throw std::invalid_argument("WoW64 thread setup requires an x86-64 Windows guest");
         }
         this->suspended = create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
+
+        const auto initialize_client_info = [&](TEB64& teb) {
+            const auto desktop = this->gs_segment->reserve<USER_DESKTOPINFO>();
+            desktop.access([&](USER_DESKTOPINFO& info) {
+                if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
+                {
+                    info.spwndDesktop = wnd->guest.value();
+                    info.flags = 0x1;
+                }
+            });
+            teb.Win32ClientInfo.arr[4] = desktop.value();
+            teb.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
+
+            // x64 user32 follows TEB+0x918 for a pointer, two nesting counters and another pointer at +0x10.
+            static_assert(offsetof(TEB64, Win32ClientInfo) + 35 * sizeof(uint64_t) == 0x918);
+            teb.Win32ClientInfo.arr[35] = this->gs_segment->reserve<std::array<uint64_t, 3>>().value();
+            this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
+            teb.Win32ClientInfo.arr[12] = this->client_thread_info->value();
+            this->publish_client_thread_info();
+        };
 
         // native 64-bit
         if (!context.is_wow64_process)
@@ -836,20 +858,7 @@ namespace sogen
                 teb_obj.StaticUnicodeString.MaximumLength = sizeof(teb_obj.StaticUnicodeBuffer);
                 teb_obj.StaticUnicodeString.Buffer = this->teb64->value() + offsetof(TEB64, StaticUnicodeBuffer);
 
-                const auto desktop_info_obj = this->gs_segment->reserve<USER_DESKTOPINFO>();
-                desktop_info_obj.access([&](USER_DESKTOPINFO& info) {
-                    if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
-                    {
-                        info.spwndDesktop = wnd->guest.value();
-                        info.flags = 0x1;
-                    }
-                });
-                teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
-                teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
-
-                this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
-                teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
-                this->publish_client_thread_info();
+                initialize_client_info(teb_obj);
             });
 
             return;
@@ -924,23 +933,8 @@ namespace sogen
 
             // Note: TLS slot [10] (WOW64_INFO_PTR) will be set by wow64.dll during initialization
 
-            // WoW64 32-bit user32 reads its CLIENTINFO from the 64-bit TEB (pci = TEB32 - WowTebOffset = TEB64),
-            // so it needs the desktop-info pointer published here just like the native path does. Without it,
-            // user32!GetDesktopWindow dereferences a null Win32ClientInfo[4] on the first UI call of every thread.
-            const auto desktop_info_obj = this->gs_segment->reserve<USER_DESKTOPINFO>();
-            desktop_info_obj.access([&](USER_DESKTOPINFO& info) {
-                if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
-                {
-                    info.spwndDesktop = wnd->guest.value();
-                    info.flags = 0x1;
-                }
-            });
-            teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
-            teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
-
-            this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
-            teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
-            this->publish_client_thread_info();
+            // WoW64 user32 also reads CLIENTINFO through the native TEB.
+            initialize_client_info(teb_obj);
         });
 
         // Allocate dynamic 32-bit stack for WOW64 thread
@@ -1101,7 +1095,8 @@ namespace sogen
             return false;
         }
 
-        if (!this->pending_sent_messages.empty())
+        const auto* click = this->pending_hit_test();
+        if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
         {
             return true;
         }
@@ -1127,6 +1122,29 @@ namespace sogen
         abi.return_value(emu, return_register);
     }
 
+    std::optional<NTSTATUS> emulator_thread::input_idle_result(const process_exit_status_result& process)
+    {
+        if (!process || process.status)
+        {
+            return static_cast<NTSTATUS>(-1);
+        }
+        if (process.console_process)
+        {
+            constexpr ULONG not_gui_process = 1471;
+            this->teb64->field<ULONG>(offsetof(TEB64, LastErrorValue)).write(not_gui_process);
+            if (this->teb32)
+            {
+                this->teb32->field<ULONG>(offsetof(TEB32, LastErrorValue)).write(not_gui_process);
+            }
+            return static_cast<NTSTATUS>(-1);
+        }
+        if (process.input_idle)
+        {
+            return STATUS_SUCCESS;
+        }
+        return std::nullopt;
+    }
+
     void emulator_thread::mark_as_ready(const NTSTATUS status)
     {
         ++this->ended_waits;
@@ -1141,6 +1159,7 @@ namespace sogen
         this->await_msg_ready_status = {};
         this->await_io_completion = {};
         this->await_debug_event = {};
+        this->await_input_idle.reset();
         this->await_file_io = {};
         this->await_console_io = false;
         this->await_host_condition = {};
@@ -1339,11 +1358,56 @@ namespace sogen
         }
     }
 
+    void emulator_thread::untrack_queued_message(const msg& message)
+    {
+        for_each_queue_status_bit(get_message_queue_status_bits(message), [this](const uint32_t bit, const size_t index) {
+            if (this->message_queue_status_bit_counts[index] <= 1)
+            {
+                this->message_queue_status_bit_counts[index] = 0;
+                this->message_queue_status_bits &= ~bit;
+            }
+            else
+            {
+                --this->message_queue_status_bit_counts[index];
+            }
+        });
+    }
+
+    std::optional<POINT> emulator_thread::take_caption_release(const process_context& process, const hwnd window)
+    {
+        const auto button = std::ranges::find_if(this->message_queue, [&](const msg& entry) {
+            return (entry.message == WM_LBUTTONUP || entry.message == WM_LBUTTONDOWN || entry.message == WM_NCLBUTTONDOWN) &&
+                   window_matches_filter(process, entry.window, window);
+        });
+        if (button == this->message_queue.end() || button->message != WM_LBUTTONUP)
+        {
+            return std::nullopt;
+        }
+
+        const auto point = button->pt;
+        const auto end = std::remove_if(this->message_queue.begin(), button, [&](const msg& entry) {
+            if (entry.message != WM_MOUSEMOVE || !(entry.wParam & MK_LBUTTON) || !window_matches_filter(process, entry.window, window))
+            {
+                return false;
+            }
+            this->untrack_queued_message(entry);
+            return true;
+        });
+        this->untrack_queued_message(*button);
+        this->message_queue.erase(end, std::next(button));
+        this->publish_client_thread_info();
+        return point;
+    }
+
     std::optional<msg> emulator_thread::peek_queued_message(const process_context& process, const hwnd hwnd_filter, const UINT filter_min,
                                                             const UINT filter_max, const bool remove)
     {
         for (auto it = message_queue.begin(); it != message_queue.end(); ++it)
         {
+            if (it->hit_test != hit_test_state::none)
+            {
+                continue;
+            }
             if (hwnd_filter == static_cast<hwnd>(-1))
             {
                 if (it->window != 0)
@@ -1364,20 +1428,7 @@ namespace sogen
             auto msg = *it;
             if (remove)
             {
-                const auto removed_bits = get_message_queue_status_bits(msg);
-
-                for_each_queue_status_bit(removed_bits, [this](const uint32_t bit, const size_t index) {
-                    if (this->message_queue_status_bit_counts[index] <= 1)
-                    {
-                        this->message_queue_status_bit_counts[index] = 0;
-                        this->message_queue_status_bits &= ~bit;
-                    }
-                    else
-                    {
-                        --this->message_queue_status_bit_counts[index];
-                    }
-                });
-
+                this->untrack_queued_message(msg);
                 message_queue.erase(it);
                 this->publish_client_thread_info();
             }
@@ -1487,6 +1538,22 @@ namespace sogen
         }
     }
 
+    emulator_thread::queued_message* emulator_thread::pending_hit_test()
+    {
+        if ((this->message_queue_status_bits & QS_MOUSEBUTTON) == 0)
+        {
+            return nullptr;
+        }
+        for (auto& entry : this->message_queue)
+        {
+            if (entry.hit_test != hit_test_state::none)
+            {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
     void emulator_thread::post_message(windows_emulator& win_emu, msg msg, const bool try_coalesce)
     {
         msg.time = get_current_message_time(win_emu.clock());
@@ -1495,7 +1562,7 @@ namespace sogen
 
         if (try_coalesce && this->can_coalesce_message(msg))
         {
-            message_queue.back() = msg;
+            message_queue.back() = {msg};
             this->mark_queue_status_changed(bits);
             return;
         }
@@ -1505,7 +1572,7 @@ namespace sogen
         });
 
         this->message_queue_status_bits |= bits;
-        message_queue.push_back(msg);
+        message_queue.push_back({msg});
         this->mark_queue_status_changed(bits);
         win_emu.wake_idle_vcpu();
     }
@@ -1541,11 +1608,21 @@ namespace sogen
         this->last_raw_input_.reset();
     }
 
-    // Activating a window moves the keyboard focus to it; losing activation takes the focus away.
-    void emulator_thread::set_active_window(const hwnd window)
+    void emulator_thread::set_active_window(const hwnd window, const bool update_focus)
     {
         this->active_window = window;
-        this->focus_window = window;
+        if (update_focus)
+        {
+            this->focus_window = window;
+        }
+
+        // Windows gives this thread's queue the foreground as soon as the host activates (xxxSetForegroundWindow2), so a
+        // window the thread activates itself before reading its messages keeps it.
+        if (window != 0 && this->pending_input_activation != 0)
+        {
+            this->pending_input_activation = window;
+        }
+
         this->publish_client_thread_info();
     }
 
@@ -1678,6 +1755,11 @@ namespace sogen
             this->focus_window = 0;
         }
 
+        if (this->pending_input_activation == window)
+        {
+            this->pending_input_activation = 0;
+        }
+
         this->publish_client_thread_info();
     }
 
@@ -1726,19 +1808,7 @@ namespace sogen
                 this->queued_raw_inputs_.erase(it->lParam);
             }
 
-            const auto removed_bits = get_message_queue_status_bits(*it);
-            for_each_queue_status_bit(removed_bits, [this](const uint32_t bit, const size_t index) {
-                if (this->message_queue_status_bit_counts[index] <= 1)
-                {
-                    this->message_queue_status_bit_counts[index] = 0;
-                    this->message_queue_status_bits &= ~bit;
-                }
-                else
-                {
-                    --this->message_queue_status_bit_counts[index];
-                }
-            });
-
+            this->untrack_queued_message(*it);
             it = this->message_queue.erase(it);
             this->publish_client_thread_info();
         }
@@ -1776,9 +1846,9 @@ namespace sogen
         // An alertable wait takes a pending user-mode alert before it looks at anything else, a queued user APC included: one
         // that starts with the alert pending, or that starts over once its thread resumes from a suspension
         // (KeWaitForSingleObject, KeRemoveQueueEx; 19041 on the host). A user APC queued during the wait ended it first.
-        if (this->user_alerted && !this->user_apc_ended_wait && this->is_in_alertable_wait())
+        if (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait())
         {
-            this->user_alerted = false;
+            this->consume_wait_alert();
             this->end_wait_with_alert();
             return true;
         }
@@ -1804,6 +1874,19 @@ namespace sogen
                 return true;
             }
 
+            return complete_if_timed_out(STATUS_TIMEOUT);
+        }
+
+        if (this->await_input_idle)
+        {
+            const auto* manager = win_emu.processes();
+            const auto status = manager ? manager->poll_exit_status(managed_process{*this->await_input_idle})
+                                        : process_exit_status_result{.error = process_error::invalid_process};
+            if (const auto result = this->input_idle_result(status))
+            {
+                this->mark_as_ready(*result);
+                return true;
+            }
             return complete_if_timed_out(STATUS_TIMEOUT);
         }
 
@@ -1901,6 +1984,10 @@ namespace sogen
                 return true;
             }
 
+            if (this->await_msg_mask && !message_ready && win_emu.processes())
+            {
+                win_emu.processes()->notify_input_idle();
+            }
             this->link_object_wait(win_emu);
             return false;
         }
@@ -2043,7 +2130,17 @@ namespace sogen
 
         if (this->await_msg.has_value())
         {
-            if (this->newest_hook(k_wh_getmessage) || !this->pending_sent_messages.empty())
+            const auto* click = this->pending_hit_test();
+            if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
+            {
+                return false;
+            }
+
+            // xxxRealInternalGetMessage runs the queue's events before it picks a message, so neither the wait's filter
+            // nor a WH_GETMESSAGE hook, which only sees the picked message, holds the activation back.
+            win_emu.apply_input_activation(*this);
+
+            if (this->newest_hook(k_wh_getmessage))
             {
                 return false;
             }
@@ -2071,6 +2168,10 @@ namespace sogen
                 return true;
             }
 
+            if (auto* manager = win_emu.processes())
+            {
+                manager->notify_input_idle();
+            }
             return false;
         }
 
@@ -2087,7 +2188,7 @@ namespace sogen
         // switch_to_thread runs a thread with an APC to deliver or a message hook to call, whatever it waits for, and
         // is_thread_ready ends an alertable wait whose alert is pending first.
         if (this->message_wait_return_register.has_value() || this->has_pending_alertable_apc() ||
-            (this->user_alerted && !this->user_apc_ended_wait && this->is_in_alertable_wait()))
+            (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait()))
         {
             return false;
         }
@@ -2098,7 +2199,7 @@ namespace sogen
             return !this->alerted && !is_due(this->await_time);
         }
 
-        if (this->await_msg_mask.has_value() || this->await_file_io.has_value())
+        if (this->await_msg_mask.has_value() || this->await_file_io.has_value() || this->await_input_idle.has_value())
         {
             return false;
         }
@@ -2129,6 +2230,23 @@ namespace sogen
                !is_due(wait.timeout);
     }
 
+    bool emulator_thread::try_unwait(windows_emulator& win_emu, const ref_counted_object& object)
+    {
+        if (this->is_terminated() || this->suspended > 0)
+        {
+            return false;
+        }
+
+        const auto refers_to_object = [&](const object_reference& ref) { return win_emu.process.get_object(ref) == &object; };
+        const auto awaited = std::ranges::find_if(this->await_objects, refers_to_object);
+        if (awaited == this->await_objects.end() || observe_object_signal(win_emu, *awaited, this->id) == wait_state::not_signaled)
+        {
+            return false;
+        }
+
+        return !this->ends_on_one_object() || this->is_thread_ready(win_emu);
+    }
+
     void emulator_thread::link_object_wait(windows_emulator& win_emu)
     {
         for (auto i = this->await_objects.size(); i < this->await_object_lists.size(); ++i)
@@ -2139,8 +2257,7 @@ namespace sogen
             }
         }
 
-        const auto one_object_can_end_the_wait = this->await_any || (this->await_objects.size() == 1 && !this->await_msg_mask.has_value());
-        if (this->user_apc_ended_wait || !one_object_can_end_the_wait)
+        if (this->user_apc_ended_wait)
         {
             this->unlink_object_wait();
             return;
@@ -2338,6 +2455,7 @@ namespace sogen
         // CRT's pow/_except1 path) raises a STATUS_FLOAT_INEXACT_RESULT that never occurs on real Windows.
         emu.reg<uint16_t>(x86_register::fpcw, cpu_context::initial_x87_control);
         emu.reg<uint32_t>(x86_register::mxcsr, cpu_context::initial_mxcsr);
+        emu.reg<uint16_t>(x86_register::fptag, cpu_context::x87_stack_empty);
         // KiInitializeContextThread puts a new thread's context, whose EFlags is 0, through KxContextToKframes: its
         // trap frame's EFlags holds IF only. PspInitializeThunkContext hands LdrInitializeThunk that frame as its CONTEXT.
         emu.reg<uint32_t>(x86_register::eflags, cpu_context::eflags_interrupt | cpu_context::eflags_always_one);

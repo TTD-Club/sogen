@@ -32,14 +32,7 @@ namespace sogen::test
           protected:
             void SetUp() override
             {
-                emulator_interfaces interfaces{};
-                interfaces.ui = std::make_unique<null_ui_backend>();
-                interfaces.audio = std::make_unique<null_audio_backend>();
-                interfaces.console = std::make_unique<null_console_backend>();
-                this->emu = std::make_unique<windows_emulator>(
-                    create_x86_64_emulator_from_environment(),
-                    emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
-                    emulator_callbacks{}, std::move(interfaces));
+                this->emu = create_section_test_emulator();
                 this->storage = this->emu->memory.allocate_memory(0x10000, memory_permission::read_write);
             }
 
@@ -137,6 +130,18 @@ namespace sogen::test
         EXPECT_EQ(this->free(base, 0x30000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS), STATUS_CONFLICTING_ADDRESSES);
         EXPECT_EQ(this->free(base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), STATUS_SUCCESS);
         EXPECT_EQ(this->free(base, 0x30000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS), STATUS_SUCCESS);
+    }
+
+    TEST_F(PlaceholderMemoryTest, APlaceholderSplitAtAPageIsReplacedAtThatPage)
+    {
+        uint64_t base{};
+        ASSERT_EQ(this->allocate(base, 0x10000, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER), STATUS_SUCCESS);
+        ASSERT_EQ(this->free(base, 0x3000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), STATUS_SUCCESS);
+
+        const auto split = base + 0x3000;
+        auto replacement = split;
+        EXPECT_EQ(this->allocate(replacement, 0xD000, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE), STATUS_SUCCESS);
+        EXPECT_EQ(replacement, split);
     }
 
     TEST_F(PlaceholderMemoryTest, PlaceholderCannotBeCommittedWithoutReplacement)
