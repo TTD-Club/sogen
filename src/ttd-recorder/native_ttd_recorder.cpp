@@ -589,7 +589,7 @@ namespace sogen::ttd
         {
             return;
         }
-        auto [entry, registers] = std::move(*open_syscall_);
+        auto [entry, registers] = *open_syscall_;
         open_syscall_.reset();
         entry.event_count = header_.event_count - entry.event_number;
         entry.result = result;

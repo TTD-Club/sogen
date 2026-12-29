@@ -571,10 +571,10 @@ namespace sogen::macos_test
             write_at<uint64_t>(data, dyld_cache::DYNAMIC_DATA_MAX_SIZE_OFFSET, legacy_header ? page_size : 0x4000);
             if (legacy_subcache)
             {
-                constexpr uint32_t subcache_offset = 0x300;
-                write_at<uint32_t>(data, dyld_cache::SUBCACHE_ARRAY_OFFSET_OFFSET, subcache_offset);
+                constexpr uint32_t subcache_entry_position = 0x300;
+                write_at<uint32_t>(data, dyld_cache::SUBCACHE_ARRAY_OFFSET_OFFSET, subcache_entry_position);
                 write_at<uint32_t>(data, dyld_cache::SUBCACHE_ARRAY_COUNT_OFFSET, 1);
-                write_at(data, subcache_offset,
+                write_at(data, subcache_entry_position,
                          dyld_cache::legacy_subcache_entry{.uuid = {}, .cache_vm_offset = 0x100000000});
             }
 

@@ -78,7 +78,7 @@ namespace
         thread_ready = 1;
         while (!thread_go)
         {
-            _mm_pause();
+            YieldProcessor();
         }
         DWORD id{};
         auto* const thread = CreateThread(nullptr, 0, thread_worker, nullptr, CREATE_SUSPENDED, &id);
@@ -103,7 +103,8 @@ namespace
         }
         std::array<char, MAX_PATH * 2> command{};
         std::snprintf(command.data(), command.size(), "\"%s\" ttd-thread-child", executable.data());
-        STARTUPINFOA startup{.cb = sizeof(startup)};
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
         if (!CreateProcessA(executable.data(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
         {

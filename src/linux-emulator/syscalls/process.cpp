@@ -230,8 +230,8 @@ namespace sogen
                 return LINUX_ENOEXEC;
             }
 
-            auto* const line_end = std::find(prefix.begin() + 2, prefix.begin() + static_cast<ptrdiff_t>(prefix_size), '\n');
-            std::string command(prefix.begin() + 2, line_end);
+            const auto script = std::string_view{prefix.data(), prefix_size}.substr(2);
+            std::string command(script.substr(0, script.find('\n')));
             if (!command.empty() && command.back() == '\r')
             {
                 command.pop_back();

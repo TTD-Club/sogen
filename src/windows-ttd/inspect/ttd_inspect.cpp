@@ -252,7 +252,7 @@ namespace
             const auto event = recorded.event_at(number);
             std::printf("%-12" PRIu64 " %-12" PRIu64 " %-12s 0x%016" PRIx64 " 0x%016" PRIx64 " %-8" PRIu64 " ",
                         number, event.step, sogen::ttd::access_kind_name(event.kind), event.ip, event.address, event.size);
-            for (uint64_t index = 0; index < std::min<uint64_t>(event.size, event.payload.size()); ++index)
+            for (size_t index = 0; index < std::min<uint64_t>(event.size, event.payload.size()); ++index)
             {
                 std::printf("%02x", event.payload[index]);
             }

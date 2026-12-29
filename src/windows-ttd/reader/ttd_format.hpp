@@ -221,6 +221,7 @@ namespace sogen::ttd
 
     struct native_replay_effect
     {
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
         native_replay_effect_kind kind{};
         uint64_t address{};
         uint64_t size{};
@@ -234,6 +235,7 @@ namespace sogen::ttd
     struct native_replay_input
     {
         uint64_t step{};
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
         native_replay_input_kind kind{};
         uint64_t call{};
         uint64_t argument{};

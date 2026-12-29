@@ -187,6 +187,8 @@ namespace sogen
                 result.context = wow64 ? capture_wow64_thread_context(this->emulator_, vcpu, thread)
                                        : capture_thread_context(this->emulator_, vcpu, thread);
                 result.error = result.context.empty() ? process_error::unavailable : process_error::none;
+                // Reading another thread saves the running thread's registers into its thread object.
+                this->emulator_.note_external_state_change();
             });
             return result;
         }

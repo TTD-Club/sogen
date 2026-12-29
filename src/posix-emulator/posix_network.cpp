@@ -271,6 +271,7 @@ namespace sogen
 #if defined(_WIN32)
         (void)how;
         errno = EAFNOSUPPORT;
+        this->report(socket, "shutdown", nullptr, 0, errno, false);
         return -1;
 #else
         const auto result = ::shutdown(socket.host_socket, how);
