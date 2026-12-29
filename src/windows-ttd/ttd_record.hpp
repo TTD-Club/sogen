@@ -245,9 +245,11 @@ namespace sogen::ttd
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         external_states external_states_{};
         external_write_events external_write_events_{};
+        windows_replay_inputs windows_replay_inputs_{};
         size_t external_state_size_{};
         void record_external_state();
         void record_external_write();
+        void record_thread_id(uint32_t id);
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
@@ -409,12 +411,16 @@ namespace sogen::ttd
         std::span<const memory_region> pending_memory_regions_{};
         std::span<const external_state_entry> pending_external_states_{};
         size_t next_external_write_{};
-        bool apply_external_inputs_at_boundary();
-        bool apply_external_states(uint64_t step, uint64_t through_event);
+        size_t next_thread_id_input_{};
+        bool apply_external_inputs_at_boundary(bool run_ends);
+        bool apply_external_states(uint64_t step, uint64_t through_event, size_t limit);
         bool apply_external_write(uint64_t event_number);
         bool is_external_write(uint64_t event_number) const;
         bool apply_memory_regions(uint64_t step, uint64_t through_event);
+        bool apply_memory_regions_through_count(uint64_t count);
+        bool advance_mapping_changes_through_count(uint64_t count);
         bool apply_memory_region(const memory_region& region);
+        uint32_t replay_thread_id();
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);
         uint64_t page_epoch(uint64_t address, size_t size) const;
         void note_write(uint64_t address, uint64_t size);

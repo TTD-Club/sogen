@@ -196,6 +196,8 @@ namespace sogen::ttd
         // Exact event and memory-map progress in a checkpoint state; absent in legacy traces and for non-checkpoint
         // positions.
         std::optional<checkpoint_state_boundary> checkpoint_boundary(uint64_t step) const;
+        // Exact process-manager input counts captured by a checkpoint; absent in legacy traces and at other positions.
+        std::optional<windows_checkpoint_input_boundary> checkpoint_windows_input_boundary(uint64_t step) const;
 
         // The position of the initial state: zero unless the trace was recorded from a forked replay.
         uint64_t start_position() const
@@ -244,6 +246,12 @@ namespace sogen::ttd
         const external_write_events& recorded_external_writes() const
         {
             return external_write_events_;
+        }
+
+        // Windows process-manager inputs and their exact checkpoint/state boundaries; null for legacy and native traces.
+        const std::optional<windows_replay_inputs>& recorded_windows_inputs() const
+        {
+            return windows_replay_inputs_;
         }
 
         const native_network_records& native_network_events() const
@@ -556,6 +564,7 @@ namespace sogen::ttd
         native_replay_inputs native_replay_inputs_{};
         external_states external_states_{};
         external_write_events external_write_events_{};
+        std::optional<windows_replay_inputs> windows_replay_inputs_{};
         native_network_records native_network_events_{};
 
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.

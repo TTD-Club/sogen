@@ -118,7 +118,7 @@ namespace sogen
             uint8_t family{2};
             uint16_t port{};
             uint32_t address{};
-            uint8_t zero[8]{};
+            std::array<uint8_t, 8> zero{};
         };
 #pragma pack(pop)
 #pragma pack(push, 1)
@@ -778,7 +778,7 @@ namespace sogen
             write_macos_syscall_error(c, file == nullptr ? macos_errno::MACOS_EBADF : macos_errno::MACOS_ENOTSOCK);
             return;
         }
-        const auto local = c.emu_ref.network.local_endpoint(*socket);
+        const auto local = posix_network::local_endpoint(*socket);
         if (!local || !write_guest_address(c, *local, get_macos_syscall_argument(c.emu, 1),
                                             get_macos_syscall_argument(c.emu, 2)))
         {
@@ -973,10 +973,25 @@ namespace sogen
 #if !defined(_WIN32)
         if (socket->host_socket >= 0 && option != so_nosigpipe)
         {
-            const auto host_option = option == so_reuseaddr ? SO_REUSEADDR :
-                                     option == so_keepalive ? SO_KEEPALIVE :
-                                     option == so_reuseport ? SO_REUSEPORT :
-                                     option == so_sndbuf ? SO_SNDBUF : SO_RCVBUF;
+            int host_option{};
+            switch (option)
+            {
+            case so_reuseaddr:
+                host_option = SO_REUSEADDR;
+                break;
+            case so_keepalive:
+                host_option = SO_KEEPALIVE;
+                break;
+            case so_reuseport:
+                host_option = SO_REUSEPORT;
+                break;
+            case so_sndbuf:
+                host_option = SO_SNDBUF;
+                break;
+            default:
+                host_option = SO_RCVBUF;
+                break;
+            }
             (void)::setsockopt(socket->host_socket, SOL_SOCKET, host_option, &value, sizeof(value));
         }
 #endif
@@ -1117,7 +1132,7 @@ namespace sogen
             write_macos_syscall_error(c, macos_socket_errno(errno));
             return;
         }
-        size_t remaining = static_cast<size_t>(result);
+        auto remaining = static_cast<size_t>(result);
         size_t offset{};
         for (const auto& iovec : iovecs)
         {
@@ -1235,7 +1250,7 @@ namespace sogen
                 }
                 else if ((descriptor.events & (pollin | pollout)) != 0)
                 {
-                    descriptor.revents = descriptor.events & (pollin | pollout);
+                    descriptor.revents = static_cast<int16_t>(descriptor.events & (pollin | pollout));
                 }
                 if (descriptor.revents != 0)
                 {
@@ -1392,7 +1407,7 @@ namespace sogen
             write_macos_syscall_error(c, macos_errno::MACOS_ENOTCONN);
             return;
         }
-        auto peer = c.emu_ref.network.peer_endpoint(*socket);
+        auto peer = posix_network::peer_endpoint(*socket);
         if (!peer && socket->domain == 2)
         {
             sockaddr_in fallback{};
@@ -1577,7 +1592,15 @@ namespace sogen
                     return std::nullopt;
                 }
                 ++ready;
-                entry.last_ready_events = oneshot ? UINT64_MAX : (clear ? filter : 0);
+                entry.last_ready_events = 0;
+                if (oneshot)
+                {
+                    entry.last_ready_events = UINT64_MAX;
+                }
+                else if (clear)
+                {
+                    entry.last_ready_events = filter;
+                }
             }
             return ready;
         };

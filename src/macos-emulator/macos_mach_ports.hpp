@@ -187,7 +187,7 @@ namespace sogen
                     port.reset();
                     continue;
                 }
-                port.emplace();
+                port = registered_port{};
                 buffer.read(port->object);
                 buffer.read(port->object_id);
             }

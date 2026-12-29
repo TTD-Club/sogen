@@ -128,12 +128,19 @@ namespace sogen
                     for (const auto& [address, region] : reservation.committed_regions)
                     {
                         const auto allocation = captures_allocation(reservation.kind);
-                        const auto priority =
-                            allocation && executable(region.permissions)
-                                ? uint8_t{0}
-                                : reservation.kind == memory_region_kind::section_image
-                                      ? uint8_t{1}
-                                      : allocation ? uint8_t{2} : uint8_t{3};
+                        uint8_t priority{3};
+                        if (allocation && executable(region.permissions))
+                        {
+                            priority = 0;
+                        }
+                        else if (reservation.kind == memory_region_kind::section_image)
+                        {
+                            priority = 1;
+                        }
+                        else if (allocation)
+                        {
+                            priority = 2;
+                        }
                         prioritized.push_back(
                             {.priority = priority,
                              .region = {.address = address,
@@ -147,9 +154,9 @@ namespace sogen
 
                 std::vector<native_memory_region> regions{};
                 regions.reserve(prioritized.size());
-                for (auto& item : prioritized)
+                for (const auto& item : prioritized)
                 {
-                    regions.push_back(std::move(item.region));
+                    regions.push_back(item.region);
                 }
                 return regions;
             }

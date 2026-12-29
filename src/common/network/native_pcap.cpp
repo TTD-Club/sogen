@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -159,12 +160,9 @@ namespace sogen::network
             host = value.substr(0, separator);
             port_text = value.substr(separator + 1);
         }
-        unsigned long port{};
-        try
-        {
-            port = std::stoul(std::string(port_text));
-        }
-        catch (...)
+        uint64_t port{};
+        const auto [end, error] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+        if (error != std::errc{} || end != port_text.data() + port_text.size())
         {
             return std::nullopt;
         }
@@ -279,7 +277,7 @@ namespace sogen::network
             const auto captured_size = event.blocked
                                            ? event.payload.size()
                                            : std::min<uint64_t>(event.payload.size(), event.byte_count);
-            const auto captured = event.payload.first(captured_size);
+            const auto captured = event.payload.first(static_cast<size_t>(captured_size));
             size_t offset{};
             while (offset < captured.size())
             {
@@ -318,7 +316,7 @@ namespace sogen::network
             const auto captured_size = event.blocked
                                            ? event.payload.size()
                                            : std::min<uint64_t>(event.payload.size(), event.byte_count);
-            const auto captured = event.payload.first(captured_size);
+            const auto captured = event.payload.first(static_cast<size_t>(captured_size));
             this->write_udp(local, *remote, event.action == "sendto", captured);
         }
     }

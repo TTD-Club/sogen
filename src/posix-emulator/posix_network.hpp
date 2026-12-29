@@ -42,18 +42,18 @@ namespace sogen
         int64_t send_to(posix_socket_state& socket, const network::address& remote, std::span<const std::byte> data, int flags = 0);
         int64_t receive_from(posix_socket_state& socket, network::address& remote, std::span<std::byte> data, int flags = 0);
         void close(posix_socket_state& socket);
-        std::optional<network::address> local_endpoint(const posix_socket_state& socket) const;
-        std::optional<network::address> peer_endpoint(const posix_socket_state& socket) const;
+        static std::optional<network::address> local_endpoint(const posix_socket_state& socket);
+        static std::optional<network::address> peer_endpoint(const posix_socket_state& socket);
 
       private:
         posix_network_settings settings_{};
         std::map<const posix_socket_state*, network::address> intended_remotes_{};
 
-        int ensure_socket(posix_socket_state& socket, int family);
+        static int ensure_socket(posix_socket_state& socket, int family);
         network::address route(const network::address& remote) const;
         bool is_offline(const posix_socket_state& socket) const;
-        std::string protocol(const posix_socket_state& socket) const;
-        std::string local_address_text(const posix_socket_state& socket) const;
+        static std::string protocol(const posix_socket_state& socket);
+        static std::string local_address_text(const posix_socket_state& socket);
         void report(const posix_socket_state& socket, std::string action, const network::address* remote,
                     uint64_t bytes, int error, bool blocked, std::span<const std::byte> payload = {}) const;
     };

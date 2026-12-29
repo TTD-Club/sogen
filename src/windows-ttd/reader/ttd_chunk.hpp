@@ -349,6 +349,11 @@ namespace sogen::ttd
     std::vector<std::byte> encode_external_write_events(const external_write_events& events);
     external_write_events decode_external_write_events(std::span<const std::byte> compressed);
 
+    // The windows_replay_inputs section: zstd over checkpoint external-state/thread-ID counts, per-external-state
+    // memory-map counts, and the exact position and value of every noninitial thread ID allocation.
+    std::vector<std::byte> encode_windows_replay_inputs(const windows_replay_inputs& inputs);
+    windows_replay_inputs decode_windows_replay_inputs(std::span<const std::byte> compressed);
+
     // The native network events section: zstd over an event count and monotonic step deltas, followed by process/socket
     // identity, text fields, byte/error/outcome fields and complete guest-visible payload bytes.
     std::vector<std::byte> encode_native_network_records(const native_network_records& records);

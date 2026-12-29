@@ -748,6 +748,29 @@ found through the section table (24-byte entries `type, offset, size`):
   no execute events. Requires the syscalls section. A `test-sample` recording
   holds the registers of 5,246 syscalls in 19 KB.
   `tools/ttd_format.py`: `Syscall.arguments`, `stack_pointer`, `resume_result`.
+- Process images (type 23, size = compressed bytes): native POSIX executable transitions, as a zstd frame of
+  monotonic position and event-number deltas followed by length-prefixed executable, argument, and environment bytes.
+- Native replay inputs (type 24, size = compressed bytes): ordered POSIX host-input boundaries. Each entry contains
+  its position, kind, call fingerprint, continuation, mapping and memory effects, and complete opaque post-input state.
+  Replays consume these instead of repeating host I/O.
+- Native network events (type 25, size = compressed bytes): platform-neutral socket and DNS observations, including
+  process/socket identity, endpoints, hostname, byte count, error, blocked status, and captured payload.
+- Checkpoint state boundaries (type 26, size = entry count): one 24-byte entry per checkpoint containing the exact
+  event, mapping-change, and memory-region counts captured in that checkpoint. Older traces use position-only
+  approximation when this section is absent.
+- External states (type 27, size = compressed bytes): complete non-memory Windows emulator states captured after
+  process-manager or debugger mutations, with monotonic position/event deltas and length-prefixed state bytes.
+- External write events (type 28, size = compressed bytes): exact event numbers of host writes attributed to a
+  process manager or debugger. Standalone replay substitutes only these writes when no live peer repeats them.
+- Native replay delta inputs (type 29, size = encoded bytes): the type-24 fields without an outer zstd frame; each
+  opaque state is itself a zstd delta against the preceding decompressed state. Readers therefore retain bounded
+  compressed deltas rather than every full state.
+- Windows replay inputs (type 30, size = compressed bytes): three varint tables. The first records each checkpoint's
+  exact external-state and allocated-thread-ID counts. The second records mapping-change and memory-region counts for
+  each external state. The third records every noninitial thread ID with its position and event number. This keeps
+  managed child traces standalone-replayable and distinguishes mutations made before and after a checkpoint at the
+  same instruction position.
+
 
 Unknown section types are ignored, so sections can be added without a new
 version. The library reads versions 1-4 and 7-10 (`ttd::is_supported_trace_version`;

@@ -14,7 +14,7 @@ namespace sogen
 {
 
     posix_network::posix_network(posix_network_settings settings)
-        : settings_(std::move(settings))
+        : settings_(settings)
     {
     }
 
@@ -25,7 +25,7 @@ namespace sogen
 
     void posix_network::configure(posix_network_settings settings)
     {
-        this->settings_ = std::move(settings);
+        this->settings_ = settings;
     }
 
     int posix_network::ensure_socket(posix_socket_state& socket, const int family)
@@ -80,7 +80,7 @@ namespace sogen
         return this->settings_.mode == network::native_network_mode::offline && !socket.internal;
     }
 
-    std::string posix_network::protocol(const posix_socket_state& socket) const
+    std::string posix_network::protocol(const posix_socket_state& socket)
     {
         switch (socket.type)
         {
@@ -93,7 +93,7 @@ namespace sogen
         }
     }
 
-    std::string posix_network::local_address_text(const posix_socket_state& socket) const
+    std::string posix_network::local_address_text(const posix_socket_state& socket)
     {
 #if defined(_WIN32)
         (void)socket;
@@ -129,8 +129,8 @@ namespace sogen
         this->on_event({
             .socket_id = reinterpret_cast<uintptr_t>(&socket),
             .action = std::move(action),
-            .protocol = this->protocol(socket),
-            .local_address = this->local_address_text(socket),
+            .protocol = protocol(socket),
+            .local_address = local_address_text(socket),
             .remote_address = remote ? remote->to_string() : std::string{},
             .byte_count = bytes,
             .error = error,
@@ -157,7 +157,7 @@ namespace sogen
         return -1;
 #else
         const auto target = this->route(remote);
-        if (this->ensure_socket(socket, target.get_family()) != 0)
+        if (ensure_socket(socket, target.get_family()) != 0)
         {
             const auto error = errno;
             this->report(socket, "connect", &intent, 0, error, false);
@@ -185,7 +185,7 @@ namespace sogen
         this->report(socket, "bind", &local, 0, errno, false);
         return -1;
 #else
-        if (this->ensure_socket(socket, local.get_family()) != 0)
+        if (ensure_socket(socket, local.get_family()) != 0)
         {
             const auto error = errno;
             this->report(socket, "bind", &local, 0, error, false);
@@ -281,7 +281,7 @@ namespace sogen
 #endif
     }
 
-    std::optional<network::address> posix_network::local_endpoint(const posix_socket_state& socket) const
+    std::optional<network::address> posix_network::local_endpoint(const posix_socket_state& socket)
     {
 #if defined(_WIN32)
         (void)socket;
@@ -301,7 +301,7 @@ namespace sogen
 #endif
     }
 
-    std::optional<network::address> posix_network::peer_endpoint(const posix_socket_state& socket) const
+    std::optional<network::address> posix_network::peer_endpoint(const posix_socket_state& socket)
     {
 #if defined(_WIN32)
         (void)socket;
@@ -388,7 +388,7 @@ namespace sogen
 #else
         const auto target = this->route(remote);
         this->intended_remotes_.insert_or_assign(&socket, remote);
-        if (this->ensure_socket(socket, target.get_family()) != 0)
+        if (ensure_socket(socket, target.get_family()) != 0)
         {
             const auto error = errno;
             this->report(socket, "sendto", &remote, 0, error, false, data);

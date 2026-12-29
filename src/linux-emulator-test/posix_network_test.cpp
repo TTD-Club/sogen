@@ -185,7 +185,7 @@ namespace sogen
         listener.type = SOCK_STREAM;
         ASSERT_EQ(0, backend.bind(listener, network::address{std::string{"127.0.0.1"}, uint16_t{0}}));
         ASSERT_EQ(0, backend.listen(listener, 1));
-        const auto endpoint = backend.local_endpoint(listener);
+        const auto endpoint = posix_network::local_endpoint(listener);
         ASSERT_TRUE(endpoint.has_value());
         EXPECT_NE(0, endpoint->get_port());
 

@@ -2353,6 +2353,131 @@ namespace sogen::ttd
         return result;
     }
 
+    std::vector<std::byte> encode_windows_replay_inputs(const windows_replay_inputs& inputs)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, inputs.checkpoints.size());
+        windows_checkpoint_input_boundary previous_checkpoint{};
+        for (const auto& checkpoint : inputs.checkpoints)
+        {
+            if (checkpoint.external_state_count < previous_checkpoint.external_state_count ||
+                checkpoint.thread_id_count < previous_checkpoint.thread_id_count)
+            {
+                throw std::runtime_error("Windows replay checkpoint inputs are not monotonic");
+            }
+            put_varint(raw, checkpoint.external_state_count - previous_checkpoint.external_state_count);
+            put_varint(raw, checkpoint.thread_id_count - previous_checkpoint.thread_id_count);
+            previous_checkpoint = checkpoint;
+        }
+
+        put_varint(raw, inputs.external_states.size());
+        external_state_boundary previous_state{};
+        for (const auto& state : inputs.external_states)
+        {
+            if (state.mapping_change_count < previous_state.mapping_change_count ||
+                state.memory_region_count < previous_state.memory_region_count)
+            {
+                throw std::runtime_error("Windows replay external-state boundaries are not monotonic");
+            }
+            put_varint(raw, state.mapping_change_count - previous_state.mapping_change_count);
+            put_varint(raw, state.memory_region_count - previous_state.memory_region_count);
+            previous_state = state;
+        }
+
+        put_varint(raw, inputs.thread_ids.size());
+        uint64_t previous_step{};
+        uint64_t previous_event{};
+        for (const auto& input : inputs.thread_ids)
+        {
+            if (!input.id || input.step < previous_step || input.event_number < previous_event)
+            {
+                throw std::runtime_error("Windows replay thread-ID inputs are invalid");
+            }
+            put_varint(raw, input.step - previous_step);
+            put_varint(raw, input.event_number - previous_event);
+            put_varint(raw, input.id);
+            previous_step = input.step;
+            previous_event = input.event_number;
+        }
+        return compress_table(raw, "Windows replay inputs");
+    }
+
+    windows_replay_inputs decode_windows_replay_inputs(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        windows_replay_inputs result{};
+
+        const auto checkpoint_count = reader.varint();
+        if (checkpoint_count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD Windows replay checkpoint inputs");
+        }
+        result.checkpoints.reserve(static_cast<size_t>(checkpoint_count));
+        windows_checkpoint_input_boundary checkpoint{};
+        for (uint64_t i = 0; i < checkpoint_count; ++i)
+        {
+            const auto external_delta = reader.varint();
+            const auto thread_delta = reader.varint();
+            if (external_delta > UINT64_MAX - checkpoint.external_state_count ||
+                thread_delta > UINT64_MAX - checkpoint.thread_id_count)
+            {
+                throw std::runtime_error("Invalid TTD Windows replay checkpoint input");
+            }
+            checkpoint.external_state_count += external_delta;
+            checkpoint.thread_id_count += thread_delta;
+            result.checkpoints.push_back(checkpoint);
+        }
+
+        const auto state_count = reader.varint();
+        if (state_count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD Windows replay external-state boundaries");
+        }
+        result.external_states.reserve(static_cast<size_t>(state_count));
+        external_state_boundary state{};
+        for (uint64_t i = 0; i < state_count; ++i)
+        {
+            const auto mapping_delta = reader.varint();
+            const auto region_delta = reader.varint();
+            if (mapping_delta > UINT64_MAX - state.mapping_change_count ||
+                region_delta > UINT64_MAX - state.memory_region_count)
+            {
+                throw std::runtime_error("Invalid TTD Windows replay external-state boundary");
+            }
+            state.mapping_change_count += mapping_delta;
+            state.memory_region_count += region_delta;
+            result.external_states.push_back(state);
+        }
+
+        const auto thread_count = reader.varint();
+        if (thread_count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD Windows replay thread-ID inputs");
+        }
+        result.thread_ids.reserve(static_cast<size_t>(thread_count));
+        uint64_t step{};
+        uint64_t event_number{};
+        for (uint64_t i = 0; i < thread_count; ++i)
+        {
+            const auto step_delta = reader.varint();
+            const auto event_delta = reader.varint();
+            const auto id = reader.varint();
+            if (step_delta > UINT64_MAX - step || event_delta > UINT64_MAX - event_number || !id || id > UINT32_MAX)
+            {
+                throw std::runtime_error("Invalid TTD Windows replay thread-ID input");
+            }
+            step += step_delta;
+            event_number += event_delta;
+            result.thread_ids.push_back({.step = step, .event_number = event_number, .id = static_cast<uint32_t>(id)});
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD Windows replay inputs");
+        }
+        return result;
+    }
+
     std::vector<std::byte> encode_native_network_records(const native_network_records& records)
     {
         std::vector<std::byte> raw{};

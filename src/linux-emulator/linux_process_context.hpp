@@ -44,9 +44,9 @@ namespace sogen
         uint32_t euid{1000};
         uint32_t egid{1000};
         std::map<uint32_t, linux_resource_limit> resource_limits{
-            {3, {8ULL << 20, UINT64_MAX}},
-            {7, {1024, 1ULL << 20}},
-            {8, {8ULL << 20, 8ULL << 20}},
+            {3, {.current = 8ULL << 20, .maximum = UINT64_MAX}},
+            {7, {.current = 1024, .maximum = 1ULL << 20}},
+            {8, {.current = 8ULL << 20, .maximum = 8ULL << 20}},
         };
 
 

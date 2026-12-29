@@ -1208,8 +1208,10 @@ namespace sogen
                     c.emu, fs_information, length, io_status_block, [&](FILE_FS_SIZE_INFORMATION& info) {
                         info.BytesPerSector = c.win_emu.fake_env.volume_bytes_per_sector;
                         info.SectorsPerAllocationUnit = c.win_emu.fake_env.volume_sectors_per_allocation_unit;
-                        info.TotalAllocationUnits.QuadPart = c.win_emu.fake_env.volume_total_allocation_units;
-                        info.AvailableAllocationUnits.QuadPart = c.win_emu.fake_env.volume_available_allocation_units;
+                        info.TotalAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_total_allocation_units);
+                        info.AvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
                     });
 
             case FileFsFullSizeInformation:
@@ -1217,9 +1219,12 @@ namespace sogen
                     c.emu, fs_information, length, io_status_block, [&](FILE_FS_FULL_SIZE_INFORMATION& info) {
                         info.BytesPerSector = c.win_emu.fake_env.volume_bytes_per_sector;
                         info.SectorsPerAllocationUnit = c.win_emu.fake_env.volume_sectors_per_allocation_unit;
-                        info.TotalAllocationUnits.QuadPart = c.win_emu.fake_env.volume_total_allocation_units;
-                        info.CallerAvailableAllocationUnits.QuadPart = c.win_emu.fake_env.volume_available_allocation_units;
-                        info.ActualAvailableAllocationUnits.QuadPart = c.win_emu.fake_env.volume_available_allocation_units;
+                        info.TotalAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_total_allocation_units);
+                        info.CallerAvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
+                        info.ActualAvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
                     });
 
             case FileFsVolumeInformation:

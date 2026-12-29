@@ -152,6 +152,9 @@ namespace sogen::ttd
         // Native replay inputs whose opaque states are zstd deltas against the preceding state. The section itself is
         // uncompressed so readers retain only the bounded deltas.
         native_replay_delta_inputs = 29,
+        // Windows-only replay provenance: exact process-manager input counts at checkpoints and external-state
+        // boundaries, plus thread IDs allocated by the manager. Encoded by encode_windows_replay_inputs.
+        windows_replay_inputs = 30,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -263,6 +266,32 @@ namespace sogen::ttd
     struct external_states
     {
         std::vector<external_state_entry> entries{};
+    };
+
+    struct windows_checkpoint_input_boundary
+    {
+        uint64_t external_state_count{};
+        uint64_t thread_id_count{};
+    };
+
+    struct external_state_boundary
+    {
+        uint64_t mapping_change_count{};
+        uint64_t memory_region_count{};
+    };
+
+    struct thread_id_input
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        uint32_t id{};
+    };
+
+    struct windows_replay_inputs
+    {
+        std::vector<windows_checkpoint_input_boundary> checkpoints{};
+        std::vector<external_state_boundary> external_states{};
+        std::vector<thread_id_input> thread_ids{};
     };
 
     struct native_network_record

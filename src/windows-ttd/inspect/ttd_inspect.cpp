@@ -10,6 +10,7 @@
 #include <ttd_trace.hpp>
 
 #include <cstdio>
+#include <cinttypes>
 #include <exception>
 #include <string>
 #include <stdexcept>
@@ -136,10 +137,9 @@ namespace
         const auto& metadata = recorded.metadata();
         std::printf("id            %s\n", recorded.id().c_str());
         std::printf("version       %u\n", recorded.version());
-        std::printf("positions     %llu-%llu\n", static_cast<unsigned long long>(recorded.start_position()),
-                    static_cast<unsigned long long>(metadata.instruction_count));
-        std::printf("events        %llu\n", static_cast<unsigned long long>(metadata.event_count));
-        std::printf("access mask   0x%llx\n", static_cast<unsigned long long>(recorded.access_mask()));
+        std::printf("positions     %" PRIu64 "-%" PRIu64 "\n", recorded.start_position(), metadata.instruction_count);
+        std::printf("events        %" PRIu64 "\n", metadata.event_count);
+        std::printf("access mask   0x%" PRIx64 "\n", recorded.access_mask());
         std::printf("checkpoints   %zu\n", recorded.checkpoints().size() + 1);
         std::printf("modules       %zu\n", recorded.modules().size());
         std::printf("threads       %zu\n", recorded.threads().names.size());
@@ -173,8 +173,8 @@ namespace
             const auto executable = hex_text(image.executable);
             const auto arguments = hex_list(image.arguments);
             const auto environment = hex_list(image.environment);
-            std::printf("%-12llu\t%s\t%s\t%s\n", static_cast<unsigned long long>(image.step), executable.c_str(),
-                        arguments.c_str(), environment.c_str());
+            std::printf("%-12" PRIu64 "\t%s\t%s\t%s\n", image.step, executable.c_str(), arguments.c_str(),
+                        environment.c_str());
         }
     }
 
@@ -189,13 +189,13 @@ namespace
             const auto hostname = json_string(event.hostname);
             const auto payload = hex_bytes(event.payload);
             std::printf(
-                "{\"schema\":1,\"pid\":%u,\"position\":%llu,\"socket\":%llu,\"action\":%s,\"protocol\":%s,"
-                "\"local\":%s,\"remote\":%s,\"hostname\":%s,\"bytes\":%llu,\"error\":%d,\"blocked\":%s,"
+                "{\"schema\":1,\"pid\":%u,\"position\":%" PRIu64 ",\"socket\":%" PRIu64
+                ",\"action\":%s,\"protocol\":%s,"
+                "\"local\":%s,\"remote\":%s,\"hostname\":%s,\"bytes\":%" PRIu64 ",\"error\":%d,\"blocked\":%s,"
                 "\"payload_hex\":\"%s\"}\n",
-                event.process_id, static_cast<unsigned long long>(event.step),
-                static_cast<unsigned long long>(event.socket_id), action.c_str(), protocol.c_str(), local.c_str(),
-                remote.c_str(), hostname.c_str(), static_cast<unsigned long long>(event.byte_count), event.error,
-                event.blocked ? "true" : "false", payload.c_str());
+                event.process_id, event.step, event.socket_id, action.c_str(), protocol.c_str(), local.c_str(),
+                remote.c_str(), hostname.c_str(), event.byte_count, event.error, event.blocked ? "true" : "false",
+                payload.c_str());
         }
     }
 
@@ -204,9 +204,8 @@ namespace
         std::printf("%-18s %-12s %-12s %s\n", "base", "size", "load", "path");
         for (const auto& module : recorded.modules())
         {
-            std::printf("0x%016llx 0x%-10llx %-12llu %s\n", static_cast<unsigned long long>(module.base),
-                        static_cast<unsigned long long>(module.size), static_cast<unsigned long long>(module.load_step),
-                        module.path.c_str());
+            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " %-12" PRIu64 " %s\n", module.base, module.size,
+                        module.load_step, module.path.c_str());
         }
     }
 
@@ -221,11 +220,10 @@ namespace
             const auto name = recorded.syscall_name(syscall.id).value_or(std::string_view{});
             const sogen::ttd::syscall_register_entry empty{};
             const auto& entry = i < registers.size() ? registers[i] : empty;
-            std::printf("%-12llu %-8u 0x%016llx 0x%016llx 0x%016llx 0x%016llx 0x%016llx %.*s\n",
-                        static_cast<unsigned long long>(syscall.step), syscall.id, static_cast<unsigned long long>(syscall.result),
-                        static_cast<unsigned long long>(entry.arguments[0]), static_cast<unsigned long long>(entry.arguments[1]),
-                        static_cast<unsigned long long>(entry.arguments[2]), static_cast<unsigned long long>(entry.arguments[3]),
-                        static_cast<int>(name.size()), name.data());
+            std::printf("%-12" PRIu64 " %-8u 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64
+                        " 0x%016" PRIx64 " %.*s\n",
+                        syscall.step, syscall.id, syscall.result, entry.arguments[0], entry.arguments[1],
+                        entry.arguments[2], entry.arguments[3], static_cast<int>(name.size()), name.data());
         }
     }
 
@@ -236,8 +234,8 @@ namespace
         {
             const auto found = recorded.threads().names.find(entry.thread_id);
             const auto name = found == recorded.threads().names.end() ? std::string_view{} : std::string_view{found->second};
-            std::printf("%-12llu %-8u %.*s\n", static_cast<unsigned long long>(entry.step), entry.thread_id,
-                        static_cast<int>(name.size()), name.data());
+            std::printf("%-12" PRIu64 " %-8u %.*s\n", entry.step, entry.thread_id, static_cast<int>(name.size()),
+                        name.data());
         }
     }
 
@@ -252,11 +250,9 @@ namespace
         for (uint64_t number = first; number < first + count; ++number)
         {
             const auto event = recorded.event_at(number);
-            std::printf("%-12llu %-12llu %-12s 0x%016llx 0x%016llx %-8llu ",
-                        static_cast<unsigned long long>(number), static_cast<unsigned long long>(event.step),
-                        sogen::ttd::access_kind_name(event.kind), static_cast<unsigned long long>(event.ip),
-                        static_cast<unsigned long long>(event.address), static_cast<unsigned long long>(event.size));
-            for (size_t index = 0; index < std::min<size_t>(event.size, event.payload.size()); ++index)
+            std::printf("%-12" PRIu64 " %-12" PRIu64 " %-12s 0x%016" PRIx64 " 0x%016" PRIx64 " %-8" PRIu64 " ",
+                        number, event.step, sogen::ttd::access_kind_name(event.kind), event.ip, event.address, event.size);
+            for (uint64_t index = 0; index < std::min<uint64_t>(event.size, event.payload.size()); ++index)
             {
                 std::printf("%02x", event.payload[index]);
             }
@@ -285,9 +281,9 @@ namespace
         std::printf("%-12s %-12s %-12s %-18s %-8s %s\n", "call", "entry", "return", "site", "thread", "kind");
         for (const auto& call : recorded.calls_to(address))
         {
-            std::printf("%-12s %-12llu %-12s 0x%016llx %-8u %s\n", position_text(call.step).c_str(),
-                        static_cast<unsigned long long>(call.entry_step), position_text(call.return_step).c_str(),
-                        static_cast<unsigned long long>(call.site), call.thread_id, call.is_call ? "call" : "other");
+            std::printf("%-12s %-12" PRIu64 " %-12s 0x%016" PRIx64 " %-8u %s\n", position_text(call.step).c_str(),
+                        call.entry_step, position_text(call.return_step).c_str(), call.site, call.thread_id,
+                        call.is_call ? "call" : "other");
         }
     }
 
@@ -296,9 +292,9 @@ namespace
         std::printf("%-12s %-12s %-8s %-10s %s\n", "position", "raised", "thread", "code", "address");
         for (const auto& exception : recorded.exceptions())
         {
-            std::printf("%-12llu %-12s %-8u 0x%08x 0x%016llx\n", static_cast<unsigned long long>(exception.step),
+            std::printf("%-12" PRIu64 " %-12s %-8u 0x%08x 0x%016" PRIx64 "\n", exception.step,
                         position_text(exception.raise_step).c_str(), exception.thread_id, exception.code,
-                        static_cast<unsigned long long>(exception.address));
+                        exception.address);
         }
     }
 
@@ -307,9 +303,8 @@ namespace
         std::printf("%-8s %-12s %-18s %-18s %s\n", "thread", "position", "teb", "stack limit", "stack base");
         for (const auto& stack : recorded.thread_stacks())
         {
-            std::printf("%-8u %-12llu 0x%016llx 0x%016llx 0x%016llx\n", stack.thread_id, static_cast<unsigned long long>(stack.step),
-                        static_cast<unsigned long long>(stack.teb), static_cast<unsigned long long>(stack.stack_limit),
-                        static_cast<unsigned long long>(stack.stack_base));
+            std::printf("%-8u %-12" PRIu64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n",
+                        stack.thread_id, stack.step, stack.teb, stack.stack_limit, stack.stack_base);
         }
     }
 
@@ -319,9 +314,9 @@ namespace
         for (const auto& region : recorded.memory_regions_at(position))
         {
             const auto name = recorded.memory_region_name(region);
-            std::printf("0x%016llx 0x%-10llx 0x%016llx 0x%-6x 0x%-8x 0x%-8x %.*s\n", static_cast<unsigned long long>(region.address),
-                        static_cast<unsigned long long>(region.size), static_cast<unsigned long long>(region.allocation_base), region.state,
-                        region.type, region.protection, static_cast<int>(name.size()), name.data());
+            std::printf("0x%016" PRIx64 " 0x%-10" PRIx64 " 0x%016" PRIx64 " 0x%-6x 0x%-8x 0x%-8x %.*s\n",
+                        region.address, region.size, region.allocation_base, region.state, region.type,
+                        region.protection, static_cast<int>(name.size()), name.data());
         }
     }
 
@@ -331,9 +326,8 @@ namespace
         std::printf("%-18s %-18s %-10s %-12s %s\n", "site", "target", "hits", "first", "kind");
         for (const auto& branch : recorded.indirect_branches(ranges, jumps))
         {
-            std::printf("0x%016llx 0x%016llx %-10llu %-12llu %s\n", static_cast<unsigned long long>(branch.site),
-                        static_cast<unsigned long long>(branch.target), static_cast<unsigned long long>(branch.hits),
-                        static_cast<unsigned long long>(branch.first_step), branch.is_call ? "call" : "jump");
+            std::printf("0x%016" PRIx64 " 0x%016" PRIx64 " %-10" PRIu64 " %-12" PRIu64 " %s\n", branch.site,
+                        branch.target, branch.hits, branch.first_step, branch.is_call ? "call" : "jump");
         }
     }
 }

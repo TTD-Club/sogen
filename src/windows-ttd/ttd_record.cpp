@@ -421,6 +421,7 @@ namespace sogen::ttd
             [this](const uint64_t address, const uint64_t size) { note_memory_regions(address, size, false); });
         emu_.set_external_state_change_callback([this] { record_external_state(); });
         emu_.set_external_memory_write_callback([this] { record_external_write(); });
+        emu_.process.set_thread_id_observer([this](const uint32_t id) { record_thread_id(id); });
         ui_ = dynamic_cast<recordable_ui_backend*>(&emu_.ui());
         if (ui_)
         {
@@ -487,6 +488,8 @@ namespace sogen::ttd
             .event_number = header_.event_count,
             .state = std::move(state),
         });
+        windows_replay_inputs_.external_states.push_back(
+            {.mapping_change_count = mapping_changes_.size(), .memory_region_count = memory_regions_.regions.size()});
     }
 
     void recorder::record_external_write()
@@ -501,6 +504,12 @@ namespace sogen::ttd
             throw std::runtime_error("External host-write events must be recorded once in order");
         }
         external_write_events_.events.push_back(event);
+    }
+
+    void recorder::record_thread_id(const uint32_t id)
+    {
+        windows_replay_inputs_.thread_ids.push_back(
+            {.step = emu_.get_executed_instructions(), .event_number = header_.event_count, .id = id});
     }
 
     void recorder::add_module(const mapped_module& mod)
@@ -1152,6 +1161,8 @@ namespace sogen::ttd
         checkpoint_state_boundaries_.push_back({.event_number = header_.event_count,
                                                 .mapping_change_count = mapping_changes_.size(),
                                                 .memory_region_count = memory_regions_.regions.size()});
+        windows_replay_inputs_.checkpoints.push_back(
+            {.external_state_count = external_states_.entries.size(), .thread_id_count = windows_replay_inputs_.thread_ids.size()});
         if (page_checkpoints_ && !checkpoints_.empty())
         {
             write_page_checkpoint(step);
@@ -1322,6 +1333,7 @@ namespace sogen::ttd
         emu_.memory.set_region_change_callback({});
         emu_.set_external_state_change_callback({});
         emu_.set_external_memory_write_callback({});
+        emu_.process.set_thread_id_observer({});
         if (ui_)
         {
             ui_->stop();
@@ -1391,6 +1403,7 @@ namespace sogen::ttd
         network_events_ = {};
         const auto external_states = encode_external_states(external_states_);
         const auto external_writes = encode_external_write_events(external_write_events_);
+        const auto windows_inputs = encode_windows_replay_inputs(windows_replay_inputs_);
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
             section_entry{
@@ -1428,6 +1441,8 @@ namespace sogen::ttd
             section_entry{.type = section_type::external_write_events,
                           .offset = append_to_file(external_writes),
                           .size = external_writes.size()},
+            section_entry{
+                .type = section_type::windows_replay_inputs, .offset = append_to_file(windows_inputs), .size = windows_inputs.size()},
         };
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));
@@ -1463,13 +1478,35 @@ namespace sogen::ttd
             pending_memory_regions_ = std::span(regions).subspan(
                 static_cast<size_t>(std::ranges::upper_bound(regions, from_step, {}, &memory_region::step) - regions.begin()));
         }
+
         const auto external_states = std::span(recorded.recorded_external_states().entries);
-        // A mutation can follow a checkpoint without advancing either counter. Reapplying one already captured by the
-        // checkpoint is idempotent; skipping one that followed it is not.
-        const auto first_external = std::ranges::lower_bound(
-            external_states, std::pair(from_step, first_number_), {},
-            [](const external_state_entry& entry) { return std::pair(entry.step, entry.event_number); });
-        pending_external_states_ = external_states.subspan(static_cast<size_t>(first_external - external_states.begin()));
+        if (const auto boundary = recorded.checkpoint_windows_input_boundary(from_step))
+        {
+            pending_external_states_ = external_states.subspan(static_cast<size_t>(boundary->external_state_count));
+            next_thread_id_input_ = static_cast<size_t>(boundary->thread_id_count);
+        }
+        else
+        {
+            const auto first_external = recorded.recorded_windows_inputs()
+                                            ? std::ranges::upper_bound(
+                                                  external_states, std::pair(from_step, first_number_), {},
+                                                  [](const external_state_entry& entry) {
+                                                      return std::pair(entry.step, entry.event_number);
+                                                  })
+                                            : std::ranges::lower_bound(
+                                                  external_states, std::pair(from_step, first_number_), {},
+                                                  [](const external_state_entry& entry) {
+                                                      return std::pair(entry.step, entry.event_number);
+                                                  });
+            pending_external_states_ = external_states.subspan(static_cast<size_t>(first_external - external_states.begin()));
+            if (const auto& inputs = recorded.recorded_windows_inputs())
+            {
+                const auto first_thread = std::ranges::upper_bound(
+                    inputs->thread_ids, std::pair(from_step, first_number_), {},
+                    [](const thread_id_input& input) { return std::pair(input.step, input.event_number); });
+                next_thread_id_input_ = static_cast<size_t>(first_thread - inputs->thread_ids.begin());
+            }
+        }
         auto& cpu = emu_.emu();
         if (access_mask_ & static_cast<uint64_t>(access_kind::write))
         {
@@ -1516,12 +1553,16 @@ namespace sogen::ttd
                     verify(access_kind::host_write, address, data.size(), data);
                 }));
         }
-        emu_.set_between_instructions_callback([this] {
+        emu_.set_between_instructions_callback([this](const bool run_ends) {
             if (!strict_)
             {
-                apply_external_inputs_at_boundary();
+                apply_external_inputs_at_boundary(run_ends);
             }
         });
+        if (recorded.recorded_windows_inputs())
+        {
+            emu_.process.set_thread_id_input_callback([this] { return replay_thread_id(); });
+        }
         if (!recorded.has_syscalls())
         {
             return;
@@ -1551,12 +1592,37 @@ namespace sogen::ttd
     replay_verifier::~replay_verifier()
     {
         emu_.set_between_instructions_callback({});
+        emu_.process.set_thread_id_input_callback({});
     }
 
     void replay_verifier::diverge(const std::string& message)
     {
         error_ = message;
         emu_.stop();
+    }
+
+    uint32_t replay_verifier::replay_thread_id()
+    {
+        const auto& inputs = trace_.recorded_windows_inputs();
+        if (!inputs || next_thread_id_input_ >= inputs->thread_ids.size())
+        {
+            diverge("TTD replay requested an unrecorded thread ID");
+            return 0;
+        }
+        const auto& input = inputs->thread_ids[next_thread_id_input_];
+        const auto step = emu_.get_executed_instructions();
+        const auto event = next_event_number();
+        if (input.step != step || input.event_number != event)
+        {
+            std::ostringstream message;
+            message << "TTD replay requested thread ID at step " << std::hex << step << " after event " << std::dec << event
+                    << ", recorded at step " << std::hex << input.step << " after event " << std::dec << input.event_number;
+            diverge(message.str());
+            return 0;
+        }
+        ++next_thread_id_input_;
+        ++substituted_inputs_;
+        return input.id;
     }
 
     std::string replay_verifier::syscall_description(const syscall_entry& entry) const
@@ -1856,9 +1922,11 @@ namespace sogen::ttd
         return true;
     }
 
-    bool replay_verifier::apply_external_inputs_at_boundary()
+    bool replay_verifier::apply_external_inputs_at_boundary(const bool run_ends)
     {
         const auto step = emu_.get_executed_instructions();
+        const auto checkpoint = run_ends ? trace_.checkpoint_boundary(step) : std::nullopt;
+        const auto input_boundary = run_ends ? trace_.checkpoint_windows_input_boundary(step) : std::nullopt;
         const auto& writes = trace_.recorded_external_writes().events;
         while (next_external_write_ < writes.size() && writes[next_external_write_] < next_event_number())
         {
@@ -1867,7 +1935,7 @@ namespace sogen::ttd
         while (next_external_write_ < writes.size() && writes[next_external_write_] == next_event_number())
         {
             const auto event_number = writes[next_external_write_];
-            if (trace_.event_at(event_number).step > step)
+            if (trace_.event_at(event_number).step > step || (checkpoint && event_number >= checkpoint->event_number))
             {
                 break;
             }
@@ -1883,19 +1951,40 @@ namespace sogen::ttd
             }
             ++next_external_write_;
         }
-        return apply_external_states(step, next_event_number());
+        if (!input_boundary)
+        {
+            return apply_external_states(step, next_event_number(), pending_external_states_.size());
+        }
+        const auto applied = trace_.recorded_external_states().entries.size() - pending_external_states_.size();
+        const auto captured = static_cast<size_t>(input_boundary->external_state_count);
+        if (captured < applied)
+        {
+            diverge("TTD replay passed a checkpoint's external-state boundary");
+            return false;
+        }
+        return apply_external_states(step, next_event_number(), captured - applied);
     }
 
-    bool replay_verifier::apply_external_states(const uint64_t step, const uint64_t through_event)
+    bool replay_verifier::apply_external_states(const uint64_t step, const uint64_t through_event, size_t limit)
     {
-        while (!pending_external_states_.empty())
+        while (limit && !pending_external_states_.empty())
         {
             const auto& entry = pending_external_states_.front();
             if (entry.step > step || (entry.step == step && entry.event_number > through_event))
             {
                 break;
             }
-            if (!apply_memory_regions(entry.step, entry.event_number))
+            const auto state_index = trace_.recorded_external_states().entries.size() - pending_external_states_.size();
+            if (const auto& inputs = trace_.recorded_windows_inputs())
+            {
+                const auto& boundary = inputs->external_states.at(state_index);
+                if (!advance_mapping_changes_through_count(boundary.mapping_change_count) ||
+                    !apply_memory_regions_through_count(boundary.memory_region_count))
+                {
+                    return false;
+                }
+            }
+            else if (!apply_memory_regions(entry.step, entry.event_number))
             {
                 return false;
             }
@@ -1913,6 +2002,7 @@ namespace sogen::ttd
             }
             ++substituted_inputs_;
             pending_external_states_ = pending_external_states_.subspan(1);
+            --limit;
         }
         return true;
     }
@@ -1931,6 +2021,43 @@ namespace sogen::ttd
                 return false;
             }
             pending_memory_regions_ = pending_memory_regions_.subspan(1);
+        }
+        return true;
+    }
+
+    bool replay_verifier::apply_memory_regions_through_count(const uint64_t count)
+    {
+        const auto total = trace_.memory_regions().regions.size();
+        const auto applied = total - pending_memory_regions_.size();
+        if (count < applied || count > total)
+        {
+            diverge("TTD replay memory-region boundary is out of order");
+            return false;
+        }
+        while (total - pending_memory_regions_.size() < count)
+        {
+            if (!apply_memory_region(pending_memory_regions_.front()))
+            {
+                return false;
+            }
+            pending_memory_regions_ = pending_memory_regions_.subspan(1);
+        }
+        return true;
+    }
+
+    bool replay_verifier::advance_mapping_changes_through_count(const uint64_t count)
+    {
+        const auto total = trace_.mapping_changes().size();
+        const auto applied = total - pending_mapping_changes_.size();
+        if (count < applied || count > total)
+        {
+            diverge("TTD replay mapping-change boundary is out of order");
+            return false;
+        }
+        while (total - pending_mapping_changes_.size() < count)
+        {
+            ++layout_epoch_;
+            pending_mapping_changes_ = pending_mapping_changes_.subspan(1);
         }
         return true;
     }
@@ -2106,7 +2233,8 @@ namespace sogen::ttd
     void replay_verifier::finish()
     {
         emu_.set_between_instructions_callback({});
-        if (!strict_ && !apply_external_inputs_at_boundary())
+        emu_.process.set_thread_id_input_callback({});
+        if (!strict_ && !apply_external_inputs_at_boundary(true))
         {
             throw divergence_error(*error_);
         }
@@ -2128,8 +2256,25 @@ namespace sogen::ttd
             throw divergence_error(*error_);
         }
         const auto position = emu_.get_executed_instructions();
-        const auto exact_boundary = trace_.checkpoint_boundary(position).has_value();
+        const auto checkpoint = trace_.checkpoint_boundary(position);
+        const auto exact_boundary = checkpoint.has_value();
         const auto boundary = trace_.first_event_after_state(position);
+        if (const auto input_boundary = trace_.checkpoint_windows_input_boundary(position))
+        {
+            if (next_thread_id_input_ < input_boundary->thread_id_count)
+            {
+                throw divergence_error("TTD replay reached a checkpoint without a recorded thread-ID allocation");
+            }
+        }
+        else if (const auto& inputs = trace_.recorded_windows_inputs();
+                 inputs && next_thread_id_input_ < inputs->thread_ids.size())
+        {
+            const auto& missed_thread = inputs->thread_ids[next_thread_id_input_];
+            if (missed_thread.step < position || (missed_thread.step == position && missed_thread.event_number < boundary))
+            {
+                throw divergence_error("TTD replay reached its boundary without a recorded thread-ID allocation");
+            }
+        }
         auto missed = reader_.next(access_mask_);
         while (!strict_ && missed && reader_.last_number() < boundary && missed->kind == access_kind::host_write &&
                (missed->step < position || (exact_boundary && missed->step == position)) &&
@@ -2148,7 +2293,15 @@ namespace sogen::ttd
                     << reader_.last_number() << " at step " << std::hex << missed->step;
             throw divergence_error(message.str());
         }
-        if (!strict_ && !apply_memory_regions(position, boundary ? boundary - 1 : 0))
+        if (checkpoint && !strict_)
+        {
+            if (!advance_mapping_changes_through_count(checkpoint->mapping_change_count) ||
+                !apply_memory_regions_through_count(checkpoint->memory_region_count))
+            {
+                throw divergence_error(*error_);
+            }
+        }
+        else if (!strict_ && !apply_memory_regions(position, boundary ? boundary - 1 : 0))
         {
             throw divergence_error(*error_);
         }

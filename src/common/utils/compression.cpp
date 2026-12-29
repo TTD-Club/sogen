@@ -309,6 +309,7 @@ namespace sogen
                 }
 
                 result.resize(compressed_size);
+                result.shrink_to_fit();
                 return result;
             }
 

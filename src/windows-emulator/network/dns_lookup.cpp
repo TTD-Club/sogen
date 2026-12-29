@@ -202,7 +202,7 @@ namespace sogen
         }
 
         dns_lookup::dns_lookup(std::optional<address> proxy)
-            : proxy_(std::move(proxy))
+            : proxy_(proxy)
         {
             initialize_wsa();
         }
@@ -274,7 +274,7 @@ namespace sogen
                 (void)proxy;
                 return std::make_unique<http_dns_lookup>();
 #else
-                return std::make_unique<dns_lookup>(std::move(proxy));
+                return std::make_unique<dns_lookup>(proxy);
 #endif
             }
 

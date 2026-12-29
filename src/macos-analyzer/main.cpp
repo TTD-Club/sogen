@@ -709,7 +709,15 @@ namespace sogen
             std::printf("\n--- Emulation finished ---\n");
             std::printf("Exit status: %d\n", exit_status);
             std::printf("Instructions executed: %" PRIu64 "\n", macos_emu.get_executed_instructions());
-            return !options.ttd_replay.empty() ? 0 : (options.ttd_record.empty() ? exit_status : (stopped_without_exit ? 1 : 0));
+            if (!options.ttd_replay.empty())
+            {
+                return 0;
+            }
+            if (options.ttd_record.empty())
+            {
+                return exit_status;
+            }
+            return stopped_without_exit ? 1 : 0;
         }
         catch (const std::exception& e)
         {

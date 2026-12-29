@@ -169,7 +169,7 @@ namespace sogen
             return;
         }
         clone_args args{};
-        if (!c.emu.try_read_memory(args_address, &args, std::min<size_t>(args_size, sizeof(args))))
+        if (!c.emu.try_read_memory(args_address, &args, static_cast<size_t>(std::min<uint64_t>(args_size, sizeof(args)))))
         {
             write_linux_syscall_result(c, -LINUX_EFAULT);
             return;

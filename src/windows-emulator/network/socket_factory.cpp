@@ -78,7 +78,7 @@ namespace sogen
                     : socket_wrapper(af, type, protocol),
                       type_(type),
                       callback_(callback),
-                      dns_proxy_(std::move(dns_proxy))
+                      dns_proxy_(dns_proxy)
                 {
                 }
 
@@ -222,7 +222,7 @@ namespace sogen
             {
                 explicit live_socket_factory(const bool egress_only = false, std::optional<address> dns_proxy = std::nullopt)
                     : egress_only_(egress_only),
-                      dns_proxy_(std::move(dns_proxy))
+                      dns_proxy_(dns_proxy)
                 {
                 }
 
@@ -275,12 +275,12 @@ namespace sogen
                 // No TCP in a browser, so live networking is forwarded over fetch() instead.
                 return create_emscripten_http_socket_factory();
 #else
-                return std::make_unique<live_socket_factory>(false, std::move(dns_proxy));
+                return std::make_unique<live_socket_factory>(false, dns_proxy);
 #endif
             }
             if (mode == network_mode::egress)
             {
-                return std::make_unique<live_socket_factory>(true, std::move(dns_proxy));
+                return std::make_unique<live_socket_factory>(true, dns_proxy);
             }
 
             (void)mode;

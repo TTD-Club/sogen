@@ -12,7 +12,7 @@
 #include <stdexcept>
 
 #ifdef OS_WINDOWS
-#include <utils/win.hpp>
+#include "utils/win.hpp"
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -236,7 +236,7 @@ namespace sogen
         std::filesystem::remove(reservation.path, ignored);
     }
 
-    bool native_memory_artifact_writer::same_content(const std::filesystem::path& path, const std::span<const std::byte> data) const
+    bool native_memory_artifact_writer::same_content(const std::filesystem::path& path, const std::span<const std::byte> data)
     {
         std::error_code error{};
         if (std::filesystem::file_size(path, error) != data.size() || error)
@@ -251,7 +251,7 @@ namespace sogen
             const auto size = std::min(buffer.size(), data.size() - offset);
             input.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
             if (input.gcount() != static_cast<std::streamsize>(size) ||
-                !std::equal(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(size), data.begin() + offset))
+                !std::ranges::equal(std::span(buffer).first(size), data.subspan(offset, size)))
             {
                 return false;
             }
@@ -261,7 +261,7 @@ namespace sogen
     }
 
     bool native_memory_artifact_writer::write_reservation(const budget_reservation& reservation,
-                                                           const std::span<const std::byte> data) const
+                                                           const std::span<const std::byte> data)
     {
         if (data.size() != reservation.size)
         {
@@ -272,7 +272,7 @@ namespace sogen
         return static_cast<bool>(output);
     }
 
-    bool native_memory_artifact_writer::write_atomic(const std::filesystem::path& path, const std::span<const std::byte> data) const
+    bool native_memory_artifact_writer::write_atomic(const std::filesystem::path& path, const std::span<const std::byte> data)
     {
         auto temporary = path;
         temporary += ".part";
@@ -323,10 +323,10 @@ namespace sogen
         auto metadata = binary;
         metadata.replace_extension(".json");
         const auto text = output.str();
-        (void)this->write_atomic(metadata, std::as_bytes(std::span(text)));
+        (void)write_atomic(metadata, std::as_bytes(std::span(text)));
     }
 
-    bool native_memory_artifact_writer::capture_region(const native_memory_region& source_region, std::string trigger,
+    bool native_memory_artifact_writer::capture_region(const native_memory_region& source_region, const std::string& trigger,
                                                         const uint64_t position, const uint64_t trigger_address,
                                                         const uint64_t trigger_size)
     {
@@ -340,14 +340,14 @@ namespace sogen
         std::vector<std::byte> data(static_cast<size_t>(reservation->size));
         if (!this->read_(source_region.address, data.data(), data.size()))
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
         const auto key = std::pair{source_region.address, source_region.size};
         if (const auto previous = this->last_region_capture_.find(key);
-            previous != this->last_region_capture_.end() && this->same_content(previous->second, data))
+            previous != this->last_region_capture_.end() && same_content(previous->second, data))
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
 
@@ -355,9 +355,9 @@ namespace sogen
         name << "unpack_" << std::setw(4) << std::setfill('0') << this->next_index_++ << "_pid" << this->options_.process_id
              << '_' << std::hex << std::setw(16) << std::setfill('0') << source_region.address << ".bin";
         const auto path = this->options_.output_directory / name.str();
-        if (!this->write_reservation(*reservation, data) || !this->commit_reservation(*reservation, path))
+        if (!write_reservation(*reservation, data) || !this->commit_reservation(*reservation, path))
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
         ++this->artifact_count_;
@@ -368,8 +368,8 @@ namespace sogen
         return true;
     }
 
-    bool native_memory_artifact_writer::capture_process(const std::span<const native_memory_region> regions, std::string trigger,
-                                                         const uint64_t position)
+    bool native_memory_artifact_writer::capture_process(const std::span<const native_memory_region> regions,
+                                                         const std::string& trigger, const uint64_t position)
     {
         uint64_t requested{};
         for (const auto& region : regions)
@@ -386,7 +386,7 @@ namespace sogen
         std::fstream output(reservation->path, std::ios::binary | std::ios::in | std::ios::out);
         if (!output)
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
 
@@ -430,21 +430,21 @@ namespace sogen
         output.close();
         if (!written || !output)
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
         std::error_code error{};
         std::filesystem::resize_file(reservation->path, written, error);
         if (error)
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
         reservation->size = written;
         const auto binary = this->options_.output_directory / ("memdump_pid" + std::to_string(this->options_.process_id) + ".bin");
         if (!this->commit_reservation(*reservation, binary))
         {
-            this->release_reservation(*reservation);
+            release_reservation(*reservation);
             return false;
         }
 
@@ -473,7 +473,7 @@ namespace sogen
         auto metadata = binary;
         metadata.replace_extension(".json");
         const auto text = manifest.str();
-        (void)this->write_atomic(metadata, std::as_bytes(std::span(text)));
+        (void)write_atomic(metadata, std::as_bytes(std::span(text)));
         ++this->artifact_count_;
         return true;
     }

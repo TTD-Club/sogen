@@ -110,7 +110,7 @@ namespace sogen
         const privilege_entry* find_privilege(const std::u16string_view name)
         {
             const auto lower = [](const char16_t c) { return utils::string::char_to_lower(c); };
-            const auto entry = std::ranges::find_if(
+            const auto* const entry = std::ranges::find_if(
                 k_privileges, [&](const privilege_entry& privilege) { return std::ranges::equal(privilege.name, name, {}, lower, lower); });
             return entry == k_privileges.end() ? nullptr : &*entry;
         }
@@ -628,7 +628,7 @@ namespace sogen
                 {
                     const auto low = win_emu.emu().read_memory<uint32_t>(c.send_buffer + k_context_handle_size);
                     const auto high = win_emu.emu().read_memory<int32_t>(c.send_buffer + k_context_handle_size + sizeof(uint32_t));
-                    const auto entry = std::ranges::find(k_privileges, low, &privilege_entry::luid);
+                    const auto* const entry = std::ranges::find(k_privileges, low, &privilege_entry::luid);
                     privilege = high == 0 && entry != k_privileges.end() ? &*entry : nullptr;
                 }
 

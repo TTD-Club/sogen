@@ -57,7 +57,11 @@ namespace sogen
                 static_cast<uint64_t>(request.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(request.tv_nsec);
             const auto wall_now = c.emu_ref.clock().realtime_nanoseconds();
             const auto clock_now = clock_id == 0 ? wall_now : c.emu_ref.clock().monotonic_nanoseconds();
-            const auto remaining = absolute ? (requested_ns > clock_now ? requested_ns - clock_now : 0) : requested_ns;
+            auto remaining = requested_ns;
+            if (absolute)
+            {
+                remaining = requested_ns > clock_now ? requested_ns - clock_now : 0;
+            }
             const auto deadline = wall_now + remaining;
 
             if (remaining != 0 && c.proc.active_thread && has_other_runnable_thread(c.proc))

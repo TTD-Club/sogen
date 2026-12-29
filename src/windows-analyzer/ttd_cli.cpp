@@ -10,6 +10,7 @@
 #include <CLI/CLI.hpp>
 
 #include <charconv>
+#include <cinttypes>
 #include <fstream>
 #include <functional>
 #include <optional>
@@ -65,10 +66,9 @@ namespace sogen::ttd
 
         void print_hit(const self_modifying_hit& hit)
         {
-            printf("address=%llx size=%llu write=%llx:0 write_ip=%llx execute=%llx:0 execute_ip=%llx",
-                   static_cast<unsigned long long>(hit.address), static_cast<unsigned long long>(hit.size),
-                   static_cast<unsigned long long>(hit.write_step), static_cast<unsigned long long>(hit.write_ip),
-                   static_cast<unsigned long long>(hit.execute_step), static_cast<unsigned long long>(hit.execute_ip));
+            printf("address=%" PRIx64 " size=%" PRIu64 " write=%" PRIx64 ":0 write_ip=%" PRIx64
+                   " execute=%" PRIx64 ":0 execute_ip=%" PRIx64,
+                   hit.address, hit.size, hit.write_step, hit.write_ip, hit.execute_step, hit.execute_ip);
         }
 
         int run_first_selfmod(const cli_options& options)
@@ -104,7 +104,7 @@ namespace sogen::ttd
             for (const auto& hit : recorded.self_modifying_code())
             {
                 print_hit(hit);
-                printf(" count=%llu\n", static_cast<unsigned long long>(hit.executions));
+                printf(" count=%" PRIu64 "\n", hit.executions);
             }
             return 0;
         }
@@ -141,9 +141,8 @@ namespace sogen::ttd
             for (const auto& event : events)
             {
                 const auto print_kind = options.access != "write" || event.kind != access_kind::write;
-                printf("%llx:0 ip=%llx address=%llx size=%llu%s%s", static_cast<unsigned long long>(event.step),
-                       static_cast<unsigned long long>(event.ip), static_cast<unsigned long long>(event.address),
-                       static_cast<unsigned long long>(event.size), print_kind ? " kind=" : "",
+                printf("%" PRIx64 ":0 ip=%" PRIx64 " address=%" PRIx64 " size=%" PRIu64 "%s%s", event.step,
+                       event.ip, event.address, event.size, print_kind ? " kind=" : "",
                        print_kind ? access_kind_name(event.kind) : "");
                 if (recorded.has_instruction_bytes() && event.kind == access_kind::execute && event.size < inline_data_limit)
                 {
@@ -195,9 +194,9 @@ namespace sogen::ttd
                 {
                     current += byte ? to_hex(std::span(&*byte, 1)) : "??";
                 }
-                printf("%llx:0 ip=%llx kind=%s address=%llx size=%llu data=%s value=%s\n", static_cast<unsigned long long>(event.step),
-                       static_cast<unsigned long long>(event.ip), access_kind_name(event.kind),
-                       static_cast<unsigned long long>(event.address), static_cast<unsigned long long>(event.size),
+                printf("%" PRIx64 ":0 ip=%" PRIx64 " kind=%s address=%" PRIx64 " size=%" PRIu64
+                       " data=%s value=%s\n",
+                       event.step, event.ip, access_kind_name(event.kind), event.address, event.size,
                        to_hex(data, 32).c_str(), current.c_str());
             }
             return 0;
@@ -269,9 +268,9 @@ namespace sogen::ttd
             }
             scanner->finish();
             scanner->save(options.buffers);
-            printf("TTD buffer scan verified %llu writes; recovered %zu candidates to %s; skipped %llu unreadable bytes\n",
-                   static_cast<unsigned long long>(scanner->verified_writes()), scanner->count(), options.buffers.string().c_str(),
-                   static_cast<unsigned long long>(scanner->skipped_bytes()));
+            printf("TTD buffer scan verified %" PRIu64 " writes; recovered %zu candidates to %s; skipped %" PRIu64
+                   " unreadable bytes\n",
+                   scanner->verified_writes(), scanner->count(), options.buffers.string().c_str(), scanner->skipped_bytes());
             return {};
         }
 
@@ -307,9 +306,8 @@ namespace sogen::ttd
             if (!scanner.captured_memory().empty() && capture_size)
             {
                 write_file(options.dump_image, scanner.captured_memory(), "first-hit dump");
-                printf("TTD wave %zu dump %s base=%llx size=%llx missing_pages=%llu\n", options.dump_wave,
-                       options.dump_image.string().c_str(), static_cast<unsigned long long>(capture_address),
-                       static_cast<unsigned long long>(capture_size), static_cast<unsigned long long>(scanner.missing_capture_pages()));
+                printf("TTD wave %zu dump %s base=%" PRIx64 " size=%zx missing_pages=%" PRIu64 "\n", options.dump_wave,
+                       options.dump_image.string().c_str(), capture_address, capture_size, scanner.missing_capture_pages());
             }
             for (size_t index = 0; index < scanner.hits().size(); ++index)
             {
@@ -320,8 +318,8 @@ namespace sogen::ttd
             {
                 printf("TTD self-modifying-code report reached its 256-wave limit\n");
             }
-            printf("TTD replay verified %llu writes across %llu instructions\n", static_cast<unsigned long long>(scanner.verified_writes()),
-                   static_cast<unsigned long long>(win_emu.get_executed_instructions()));
+            printf("TTD replay verified %" PRIu64 " writes across %" PRIu64 " instructions\n", scanner.verified_writes(),
+                   win_emu.get_executed_instructions());
             return {};
         }
 
@@ -379,7 +377,7 @@ namespace sogen::ttd
                 catch (const std::runtime_error& e)
                 {
                     ++mismatches;
-                    printf("TTD checkpoint %llx:0 not reached: %s\n", static_cast<unsigned long long>(target.step), e.what());
+                    printf("TTD checkpoint %" PRIx64 ":0 not reached: %s\n", target.step, e.what());
                     continue;
                 }
                 if (win_emu.get_executed_instructions() != target.step)
@@ -395,16 +393,15 @@ namespace sogen::ttd
                 const auto [observed_end, expected_end] = std::ranges::mismatch(observed, expected);
                 if (observed_end == observed.end() && expected_end == expected.end())
                 {
-                    printf("TTD checkpoint %llx:0 matches (%llu events verified, %llu inputs taken from the recording)\n",
-                           static_cast<unsigned long long>(target.step), static_cast<unsigned long long>(verifier.verified_events()),
-                           static_cast<unsigned long long>(verifier.substituted_inputs()));
+                    printf("TTD checkpoint %" PRIx64 ":0 matches (%" PRIu64 " events verified, %" PRIu64
+                           " inputs taken from the recording)\n",
+                           target.step, verifier.verified_events(), verifier.substituted_inputs());
                     continue;
                 }
                 ++mismatches;
                 const auto offset = static_cast<size_t>(observed_end - observed.begin());
-                printf("TTD checkpoint %llx:0 differs at state offset %llx (replayed %zu bytes, recorded %zu bytes)%s\n",
-                       static_cast<unsigned long long>(target.step), static_cast<unsigned long long>(offset), observed.size(),
-                       expected.size(), describe_state_offset(win_emu, offset).c_str());
+                printf("TTD checkpoint %" PRIx64 ":0 differs at state offset %zx (replayed %zu bytes, recorded %zu bytes)%s\n",
+                       target.step, offset, observed.size(), expected.size(), describe_state_offset(win_emu, offset).c_str());
             }
             if (mismatches)
             {

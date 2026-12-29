@@ -17,7 +17,6 @@ namespace sogen
 {
     namespace
     {
-        constexpr uint64_t MAIN_THREAD_ID = 0x1000;
         constexpr size_t MACOS_ARG_MAX = 1024 * 1024;
         constexpr size_t MACOS_MAXPATHLEN = 1024;
 
@@ -564,7 +563,7 @@ namespace sogen
             }
 
             std::vector<char> path_info(static_cast<size_t>(buffer_size));
-            std::copy(path.begin(), path.end(), path_info.begin());
+            std::ranges::copy(path, path_info.begin());
             if (!c.emu.try_write_memory(buffer, path_info.data(), path_info.size()))
             {
                 write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);

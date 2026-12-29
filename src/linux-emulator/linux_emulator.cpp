@@ -301,7 +301,7 @@ namespace sogen
         thread.save(this->emu());
         thread.saved_regs.rax = 0;
         thread.saved_regs.rip += 2;
-        auto [thread_it, inserted] = this->process.threads.emplace(thread.tid, std::move(thread));
+        auto [thread_it, inserted] = this->process.threads.emplace(thread.tid, thread);
         (void)inserted;
         this->process.active_thread = &thread_it->second;
         this->process.active_thread->restore(this->emu());

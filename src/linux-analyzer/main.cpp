@@ -85,7 +85,18 @@ namespace sogen
 
         uint64_t input_fingerprint(linux_emulator& emu, const uint64_t call)
         {
-            using namespace linux_syscalls;
+            using linux_syscalls::LINUX_SYS_bind;
+            using linux_syscalls::LINUX_SYS_connect;
+            using linux_syscalls::LINUX_SYS_epoll_ctl;
+            using linux_syscalls::LINUX_SYS_poll;
+            using linux_syscalls::LINUX_SYS_ppoll;
+            using linux_syscalls::LINUX_SYS_pselect6;
+            using linux_syscalls::LINUX_SYS_select;
+            using linux_syscalls::LINUX_SYS_sendmsg;
+            using linux_syscalls::LINUX_SYS_sendto;
+            using linux_syscalls::LINUX_SYS_setsockopt;
+            using linux_syscalls::LINUX_SYS_write;
+            using linux_syscalls::LINUX_SYS_writev;
             auto& cpu = emu.emu();
             ttd::native_input_hasher hash{cpu, call};
             const auto fd = static_cast<int>(cpu.reg<uint64_t>(x86_register::rdi));
@@ -816,7 +827,15 @@ namespace sogen
                              linux_emu.emu().reg<uint64_t>(x86_register::rip), linux_emu.current_thread_id().value_or(0),
                              static_cast<unsigned>(linux_emu.last_stop_reason()), linux_emu.last_stop_detail().c_str());
             }
-            return !opts.ttd_replay.empty() ? 0 : (opts.ttd_record.empty() ? final_exit_status : (stopped_without_exit ? 1 : 0));
+            if (!opts.ttd_replay.empty())
+            {
+                return 0;
+            }
+            if (opts.ttd_record.empty())
+            {
+                return final_exit_status;
+            }
+            return stopped_without_exit ? 1 : 0;
         }
         catch (const std::exception& e)
         {

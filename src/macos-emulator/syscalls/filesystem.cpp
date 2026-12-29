@@ -100,7 +100,7 @@ namespace sogen
             write_macos_syscall_error(c, macos_errno::MACOS_EIO);
             return;
         }
-        const auto size = std::min<size_t>(target.size(), get_macos_syscall_argument(c.emu, 2));
+        const auto size = static_cast<size_t>(std::min<uint64_t>(target.size(), get_macos_syscall_argument(c.emu, 2)));
         if (!c.emu.try_write_memory(get_macos_syscall_argument(c.emu, 1), target.data(), size))
         {
             write_macos_syscall_error(c, macos_errno::MACOS_EFAULT);

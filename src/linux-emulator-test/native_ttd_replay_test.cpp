@@ -154,4 +154,26 @@ namespace sogen::ttd::test
         const auto decoded = decode_external_write_events(encoded);
         EXPECT_EQ(expected.events, decoded.events);
     }
+
+    TEST(NativeTtdReplayTest, WindowsReplayInputsKeepExactProcessManagerBoundaries)
+    {
+        const windows_replay_inputs expected{
+            .checkpoints = {{.external_state_count = 0, .thread_id_count = 0},
+                            {.external_state_count = 2, .thread_id_count = 1}},
+            .external_states = {{.mapping_change_count = 3, .memory_region_count = 5},
+                                {.mapping_change_count = 4, .memory_region_count = 7}},
+            .thread_ids = {{.step = 11, .event_number = 19, .id = 0x200C}},
+        };
+        const auto decoded = decode_windows_replay_inputs(encode_windows_replay_inputs(expected));
+        ASSERT_EQ(expected.checkpoints.size(), decoded.checkpoints.size());
+        ASSERT_EQ(expected.external_states.size(), decoded.external_states.size());
+        ASSERT_EQ(expected.thread_ids.size(), decoded.thread_ids.size());
+        EXPECT_EQ(expected.checkpoints[1].external_state_count, decoded.checkpoints[1].external_state_count);
+        EXPECT_EQ(expected.checkpoints[1].thread_id_count, decoded.checkpoints[1].thread_id_count);
+        EXPECT_EQ(expected.external_states[1].mapping_change_count, decoded.external_states[1].mapping_change_count);
+        EXPECT_EQ(expected.external_states[1].memory_region_count, decoded.external_states[1].memory_region_count);
+        EXPECT_EQ(expected.thread_ids[0].step, decoded.thread_ids[0].step);
+        EXPECT_EQ(expected.thread_ids[0].event_number, decoded.thread_ids[0].event_number);
+        EXPECT_EQ(expected.thread_ids[0].id, decoded.thread_ids[0].id);
+    }
 }

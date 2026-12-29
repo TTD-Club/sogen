@@ -368,7 +368,7 @@ namespace sogen
             return std::wstring{extended_prefix} + native;
         }
 #else
-        const std::filesystem::path& to_host_api_path(const std::filesystem::path& path)
+        std::filesystem::path to_host_api_path(const std::filesystem::path& path)
         {
             return path;
         }

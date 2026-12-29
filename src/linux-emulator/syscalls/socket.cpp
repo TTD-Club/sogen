@@ -1117,7 +1117,7 @@ namespace sogen
             return;
         }
 
-        auto local = c.emu_ref.network.local_endpoint(*state);
+        auto local = posix_network::local_endpoint(*state);
         if (!local && state->domain == LINUX_AF_INET)
         {
             sockaddr_in fallback{};
@@ -1163,7 +1163,7 @@ namespace sogen
         const auto addr_ptr = get_linux_syscall_argument(c.emu, 1);
         const auto addrlen_ptr = get_linux_syscall_argument(c.emu, 2);
 
-        auto peer = c.emu_ref.network.peer_endpoint(*state);
+        auto peer = posix_network::peer_endpoint(*state);
         if (!peer && state->domain == LINUX_AF_INET)
         {
             sockaddr_in fallback{};

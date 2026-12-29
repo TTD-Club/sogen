@@ -18,6 +18,7 @@
 
 #include "memory_permission_ext.hpp"
 #include "worker_factory_support.hpp"
+#include <cinttypes>
 
 namespace sogen
 {
@@ -1142,6 +1143,7 @@ namespace sogen
             environment.physical_page_count > std::numeric_limits<uint32_t>::max() - 0x000abea7 ||
             !environment.volume_bytes_per_sector || !environment.volume_sectors_per_allocation_unit ||
             !environment.volume_total_allocation_units ||
+            environment.volume_total_allocation_units > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
             environment.volume_available_allocation_units > environment.volume_total_allocation_units ||
             environment.minimum_process_count > 65536)
         {
@@ -1161,7 +1163,9 @@ namespace sogen
         auto insertion_offset = static_cast<size_t>(explorer - this->system_process_inventory_.begin());
         for (size_t index = 0; index < extra_processes; ++index)
         {
-            this->system_process_inventory_.insert(this->system_process_inventory_.begin() + insertion_offset++, {
+            this->system_process_inventory_.insert(
+                this->system_process_inventory_.begin() +
+                    static_cast<std::vector<system_process>::difference_type>(insertion_offset++), {
                 .id = 0x10000u + static_cast<uint32_t>(index) * 4u,
                 .parent_id = 0x354,
                 .session_id = 0,
@@ -2476,7 +2480,7 @@ namespace sogen
             lock.lock();
             if (this->between_instructions_callback_)
             {
-                this->between_instructions_callback_();
+                this->between_instructions_callback_(use_count && this->executed_instructions_ >= target_instructions);
             }
             if (this->should_stop)
             {
@@ -3421,9 +3425,8 @@ namespace sogen
             const auto* mod = this->mod_manager.find_by_address(address);
             const auto region = this->memory.get_region_info(address);
             std::array<char, 256> buffer{};
-            std::snprintf(buffer.data(), buffer.size(), "%s+0x%llx [%s]", mod ? mod->name.c_str() : "?",
-                          mod ? static_cast<unsigned long long>(address - mod->image_base) : address,
-                          region.is_committed ? "committed" : "FREE/reserved");
+            std::snprintf(buffer.data(), buffer.size(), "%s+0x%" PRIx64 " [%s]", mod ? mod->name.c_str() : "?",
+                          mod ? address - mod->image_base : address, region.is_committed ? "committed" : "FREE/reserved");
             return buffer.data();
         };
 

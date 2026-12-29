@@ -227,13 +227,13 @@ namespace sogen::network
         const auto timestamp = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - this->started_).count();
         const std::scoped_lock guard{this->lock_};
-        this->output_ << "{\"schema\":1,\"pid\":" << process_id << ",\"position\":" << position
-                      << ",\"timestamp\":" << timestamp << ",\"socket\":" << event.socket_id
-                      << ",\"action\":" << json_string(event.action) << ",\"protocol\":" << json_string(event.protocol)
-                      << ",\"local\":" << json_string(event.local_address) << ",\"remote\":"
-                      << json_string(event.remote_address) << ",\"hostname\":" << json_string(event.hostname)
-                      << ",\"bytes\":" << event.byte_count << ",\"error\":" << event.error
-                      << ",\"blocked\":" << (event.blocked ? "true" : "false") << ",\"payload_hex\":"
+        this->output_ << R"({"schema":1,"pid":)" << process_id << R"(,"position":)" << position
+                      << R"(,"timestamp":)" << timestamp << R"(,"socket":)" << event.socket_id
+                      << R"(,"action":)" << json_string(event.action) << R"(,"protocol":)" << json_string(event.protocol)
+                      << R"(,"local":)" << json_string(event.local_address) << R"(,"remote":)"
+                      << json_string(event.remote_address) << R"(,"hostname":)" << json_string(event.hostname)
+                      << R"(,"bytes":)" << event.byte_count << R"(,"error":)" << event.error
+                      << R"(,"blocked":)" << (event.blocked ? "true" : "false") << R"(,"payload_hex":)"
                       << json_string(payload) << "}\n";
         this->output_.flush();
         if (!this->output_)
