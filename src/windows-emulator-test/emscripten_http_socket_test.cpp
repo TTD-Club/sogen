@@ -3,6 +3,7 @@
 #ifdef OS_EMSCRIPTEN
 
 #include <emscripten.h>
+#include <poll.h>
 
 namespace sogen::test
 {
