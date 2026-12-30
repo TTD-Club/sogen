@@ -9,4 +9,4 @@ add_library(macos-analyzer STATIC ${SRC_FILES})
 
 sogen_assign_source_group(${SRC_FILES})
 
-target_link_libraries(macos-analyzer PRIVATE macos-emulator backend-selection cli11)
+target_link_libraries(macos-analyzer PRIVATE macos-emulator backend-selection cli11 ttd-recorder emulator-common)

@@ -10,6 +10,9 @@
 #include <utility>
 
 #include <network/socket.hpp>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 #ifndef POLLHUP
 #define POLLHUP 0x0010

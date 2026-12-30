@@ -256,7 +256,7 @@ namespace sogen
                         return;
                     }
 
-                    this->seed.emplace();
+                    this->seed = sspi::tls_client::reproducible{};
                     buffer.read(this->seed->seed);
                     buffer.read(this->seed->time);
                     this->inputs.resize(static_cast<size_t>(buffer.read<uint64_t>()));
@@ -1082,7 +1082,7 @@ namespace sogen
                     std::optional<sspi::tls_client::reproducible> seed{};
                     if (win_emu.uses_relative_time())
                     {
-                        seed.emplace();
+                        seed = sspi::tls_client::reproducible{};
                         const auto instructions = win_emu.get_executed_instructions();
                         const auto context_upper = this->next_context_upper_;
                         std::memcpy(seed->seed.data(), &instructions, sizeof(instructions));

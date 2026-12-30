@@ -162,5 +162,21 @@ namespace sogen
             // Should not have terminated yet (hello_musl needs ~10K+ instructions)
             ASSERT_LINUX_NOT_TERMINATED(linux_emu);
         }
+
+        TEST(LinuxEmulationTest, StopsAtVirtualClockLimitWithinBackendBudget)
+        {
+            const auto root = get_linux_test_root();
+            auto emu_backend = create_x86_64_emulator();
+            const auto binary = root / "musl-tests" / "hello_musl";
+            linux_emulator linux_emu(std::move(emu_backend), {}, binary, {binary.generic_string()}, default_envp());
+            linux_emu.log.disable_output(true);
+            linux_emu.configure_virtual_clock(1, 1);
+
+            linux_emu.start(1000);
+
+            EXPECT_EQ(linux_emu.get_executed_instructions(), 1);
+            EXPECT_TRUE(linux_emu.clock().expired());
+            ASSERT_LINUX_NOT_TERMINATED(linux_emu);
+        }
     } // namespace linux_test
 } // namespace sogen

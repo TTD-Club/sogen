@@ -63,6 +63,79 @@ namespace
 
     volatile bool illegal_instruction_raised = false;
 
+    volatile LONG thread_ready = 0;
+    volatile LONG thread_go = 0;
+    volatile LONG thread_ran = 0;
+
+    DWORD WINAPI thread_worker(void*)
+    {
+        thread_ran = 1;
+        return 7;
+    }
+
+    int run_thread_child()
+    {
+        thread_ready = 1;
+        while (!thread_go)
+        {
+            YieldProcessor();
+        }
+        DWORD id{};
+        auto* const thread = CreateThread(nullptr, 0, thread_worker, nullptr, CREATE_SUSPENDED, &id);
+        auto* const opened = OpenThread(THREAD_SUSPEND_RESUME, FALSE, id);
+        if (!thread || !opened)
+        {
+            return 7;
+        }
+        const auto previous = ResumeThread(opened);
+        CloseHandle(opened);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        return thread_ran == 1 && previous == 1 ? 0 : 8;
+    }
+
+    int run_thread_parent()
+    {
+        std::array<char, MAX_PATH> executable{};
+        if (!GetModuleFileNameA(nullptr, executable.data(), static_cast<DWORD>(executable.size())))
+        {
+            return 9;
+        }
+        std::array<char, MAX_PATH * 2> command{};
+        std::snprintf(command.data(), command.size(), "\"%s\" ttd-thread-child", executable.data());
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessA(executable.data(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+        {
+            return 10;
+        }
+        LONG ready{};
+        for (int i = 0; i < 400000 && ready != 1; ++i)
+        {
+            ReadProcessMemory(process.hProcess, const_cast<const LONG*>(&thread_ready), &ready, sizeof(ready), nullptr);
+            Sleep(1);
+        }
+        for (int i = 0; i < 64 && ready == 1; ++i)
+        {
+            if (SuspendThread(process.hThread) == static_cast<DWORD>(-1) || ResumeThread(process.hThread) == static_cast<DWORD>(-1))
+            {
+                ready = 0;
+            }
+        }
+        LONG go = 1;
+        if (ready != 1 || !WriteProcessMemory(process.hProcess, const_cast<LONG*>(&thread_go), &go, sizeof(go), nullptr))
+        {
+            TerminateProcess(process.hProcess, 11);
+        }
+        WaitForSingleObject(process.hProcess, INFINITE);
+        DWORD result{};
+        GetExitCodeProcess(process.hProcess, &result);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return static_cast<int>(result);
+    }
+
     // Skips the two-byte ud2. A vectored handler instead of __try/__except, which MinGW does not support.
     LONG WINAPI skip_illegal_instruction(EXCEPTION_POINTERS* exception)
     {
@@ -142,8 +215,16 @@ namespace
     }
 }
 
-int main()
+int main(const int argc, char** argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "ttd-thread-child") == 0)
+    {
+        return run_thread_child();
+    }
+    if (argc > 1 && std::strcmp(argv[1], "ttd-thread-parent") == 0)
+    {
+        return run_thread_parent();
+    }
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* illegal = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* random_code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <serialization.hpp>
 
 namespace sogen
 {
@@ -45,6 +46,20 @@ namespace sogen
         {
             const auto it = this->paths_.find(id);
             return it == this->paths_.end() ? nullptr : &it->second;
+        }
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write_map(this->paths_);
+            buffer.write_map(this->ids_);
+            buffer.write(this->next_object_id_);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read_map(this->paths_);
+            buffer.read_map(this->ids_);
+            buffer.read(this->next_object_id_);
         }
 
         static constexpr std::array<int32_t, 2> ROOT_FSID{0x1000004, 0x1A};

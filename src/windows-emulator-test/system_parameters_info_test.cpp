@@ -823,8 +823,10 @@ namespace sogen::test
             const auto registry_key = user_key(emu, key);
             ASSERT_TRUE(registry_key.has_value());
 
-            std::vector<std::byte> data((text.size() + 1) * sizeof(char16_t));
-            std::memcpy(data.data(), text.data(), text.size() * sizeof(char16_t));
+            std::vector<char16_t> words(text.begin(), text.end());
+            words.push_back(u'\0');
+            const auto bytes = std::as_bytes(std::span{words});
+            std::vector<std::byte> data(bytes.begin(), bytes.end());
             emu.registry.set_value(*registry_key, std::string{name}, REG_SZ, data);
         }
 
@@ -1345,7 +1347,10 @@ namespace sogen::test
                 this->emu.memory.set_memory(this->out, 0, size);
                 this->emu.memory.write_memory(this->out, size);
                 EXPECT_TRUE(this->query(action, param, this->out)) << action;
-                append(this->out, size);
+                const auto meaningful_size = action == spi_get_soundsentry ? offsetof(EMU_SOUNDSENTRY, iWindowsEffectOrdinal) +
+                                                                                 sizeof(EMU_SOUNDSENTRY::iWindowsEffectOrdinal)
+                                                                           : size;
+                append(this->out, meaningful_size);
             }
 
             this->emu.memory.write_memory(this->out, EMU_HIGHCONTRAST{.cbSize = 16, .dwFlags = 0, .lpszDefaultScheme = scheme_buffer});

@@ -18,6 +18,12 @@ namespace sogen::dyld_cache
         uint32_t init_prot;
     };
 
+    struct legacy_subcache_entry
+    {
+        std::array<uint8_t, 16> uuid;
+        uint64_t cache_vm_offset;
+    };
+
     struct subcache_entry
     {
         std::array<uint8_t, 16> uuid;
@@ -39,6 +45,7 @@ namespace sogen::dyld_cache
 
     constexpr size_t HEADER_SIZE = 0x228;
     constexpr size_t MAGIC_SIZE = 16;
+    constexpr size_t MAPPING_OFFSET_OFFSET = 0x10;
     constexpr size_t SHARED_REGION_START_OFFSET = 0xE0;
     constexpr size_t SHARED_REGION_SIZE_OFFSET = 0xE8;
     constexpr size_t MAPPING_WITH_SLIDE_OFFSET_OFFSET = 0x138;
@@ -54,6 +61,7 @@ namespace sogen::dyld_cache
     constexpr uint16_t SLIDE_PAGE_VALUE_MASK = 0x3FFF;
 
     static_assert(sizeof(mapping_and_slide_info) == 0x38);
+    static_assert(sizeof(legacy_subcache_entry) == 0x18);
     static_assert(sizeof(subcache_entry) == 0x38);
     static_assert(sizeof(slide_info_v2) == 0x28);
 }

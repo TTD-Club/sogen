@@ -27,6 +27,11 @@ namespace sogen::ttd
         uint64_t seek{};
         uint64_t checkpoint_interval{500000};
         uint64_t max_instructions{};
+        uint64_t virtual_clock_rate{100'000'000};
+        uint64_t max_virtual_seconds{};
+        std::optional<uint64_t> virtual_deadline_ticks{};
+        uint64_t virtual_clock_origin_ticks{};
+        std::string network{"offline"};
         std::filesystem::path dump_image{};
         std::optional<uint64_t> dump_address{};
         std::optional<uint64_t> dump_size{};
@@ -85,6 +90,7 @@ namespace sogen::ttd
 
     void add_options(CLI::App& app, cli_options& options);
     void validate(const cli_options& options, const analyzer_configuration& configuration);
+    void apply_recorded_clock_contract(cli_options& options);
 
     std::optional<int> run_offline(const cli_options& options);
 

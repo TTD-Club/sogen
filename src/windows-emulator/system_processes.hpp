@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <span>
 #include <string_view>
 
 #include "handles.hpp"
@@ -146,26 +145,8 @@ namespace sogen
     // Synthetic threads take ids far above the ones the guest hands out, so the two never meet.
     constexpr uint32_t system_thread_id_base = 0x70000;
 
-    constexpr const system_process* find_system_process(const uint64_t id)
-    {
-        const std::span processes{system_processes};
-        const auto entry = std::ranges::find(processes, id, [](const system_process& process) { return uint64_t{process.id}; });
-        return entry == processes.end() ? nullptr : &*entry;
-    }
-
     constexpr handle make_system_process_handle(const system_process& process)
     {
         return make_pseudo_handle(process.id, handle_types::process);
     }
-
-    constexpr const system_process* find_system_process(const handle h)
-    {
-        if (!h.value.is_pseudo || h.value.type != handle_types::process || h.value.id == 0)
-        {
-            return nullptr;
-        }
-
-        return find_system_process(uint64_t{h.value.id});
-    }
-
 } // namespace sogen

@@ -163,6 +163,7 @@ namespace sogen
         // Linux backs eventfd and epoll descriptors with an anonymous inode, which has no file type.
         case fd_type::eventfd:
         case fd_type::epoll:
+        case fd_type::kqueue:
             return anonymous_status(ANONYMOUS_INODE_PERMISSIONS);
         case fd_type::file:
         case fd_type::directory:

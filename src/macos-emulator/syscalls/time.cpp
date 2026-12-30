@@ -18,9 +18,14 @@ namespace sogen
         const auto timezone_pointer = get_macos_syscall_argument(c.emu, 1);
         const auto absolute_time_pointer = get_macos_syscall_argument(c.emu, 2);
 
-        const macos_timeval now{.seconds = MACOS_EPOCH_SECONDS, .microseconds = 0, .padding = 0};
+        const auto elapsed = c.emu_ref.clock().elapsed_nanoseconds();
+        const macos_timeval now{
+            .seconds = MACOS_EPOCH_SECONDS + static_cast<int64_t>(elapsed / 1'000'000'000ULL),
+            .microseconds = static_cast<int32_t>((elapsed % 1'000'000'000ULL) / 1'000ULL),
+            .padding = 0,
+        };
         constexpr std::array<int32_t, 2> utc_timezone{};
-        constexpr uint64_t absolute_time = 0;
+        const auto absolute_time = elapsed;
 
         if ((time_pointer != 0 && !c.emu.try_write_memory(time_pointer, &now, sizeof(now))) ||
             (timezone_pointer != 0 && !c.emu.try_write_memory(timezone_pointer, utc_timezone.data(), sizeof(utc_timezone))) ||

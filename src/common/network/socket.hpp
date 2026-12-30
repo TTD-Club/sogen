@@ -6,6 +6,10 @@
 #include <chrono>
 #include <optional>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #ifdef _WIN32
 using send_size = int;
 using sent_size = int;

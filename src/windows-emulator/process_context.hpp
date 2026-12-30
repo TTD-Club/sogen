@@ -30,6 +30,7 @@
 #include "apiset/apiset.hpp"
 
 #include <array>
+#include <functional>
 
 namespace sogen
 {
@@ -286,6 +287,9 @@ namespace sogen
             utils::optional_function<void(handle h, emulator_thread& thr)> on_thread_terminated{};
             utils::optional_function<void(emulator_thread& current_thread, emulator_thread& new_thread)> on_thread_switch{};
             utils::optional_function<void(emulator_thread& current_thread)> on_thread_set_name{};
+            utils::optional_function<void(uint32_t process_id, uint32_t thread_id, std::string_view image_path,
+                                          std::string_view command_line, bool suspended)>
+                on_process_create{};
         };
 
         struct atom_entry
@@ -382,6 +386,20 @@ namespace sogen
 
         handle create_thread(memory_manager& memory, uint64_t start_address, uint64_t argument, uint64_t stack_size, uint32_t create_flags,
                              bool initial_thread = false, uint64_t stack_commit_size = 0);
+
+        // A recording observes every noninitial thread ID after the deterministic allocator chooses it. A standalone
+        // replay supplies the recorded ID before the thread object is created, instead of consulting a process-wide
+        // manager that is not present.
+        void set_thread_id_input_callback(std::function<uint32_t()> callback)
+        {
+            this->thread_id_input_callback_ = std::move(callback);
+        }
+
+        void set_thread_id_observer(std::function<void(uint32_t)> callback)
+        {
+            this->thread_id_observer_ = std::move(callback);
+        }
+
         void terminate_thread(windows_emulator& win_emu, emulator_thread& thread, NTSTATUS thread_exit_status);
         bool reply_to_sent_message(sent_window_message& message, uint64_t result);
 
@@ -480,6 +498,8 @@ namespace sogen
 
         callbacks* callbacks_{};
         process_manager* process_manager_{};
+        std::function<uint32_t()> thread_id_input_callback_{};
+        std::function<void(uint32_t)> thread_id_observer_{};
 
         std::vector<uint8_t> sid{};
 

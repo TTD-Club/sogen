@@ -464,13 +464,73 @@ namespace sogen
         }
     }
 
+    namespace
+    {
+        void read_eventfd(const linux_syscall_context& c, posix_fd& fd, const uint64_t address, const uint64_t count)
+        {
+            if (count != sizeof(uint64_t))
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+            if (fd.eventfd_counter == 0)
+            {
+                write_linux_syscall_result(c, -LINUX_EAGAIN);
+                return;
+            }
+
+            constexpr int LINUX_EFD_SEMAPHORE = 1;
+            const uint64_t value = (fd.flags & LINUX_EFD_SEMAPHORE) != 0 ? 1 : fd.eventfd_counter;
+            if (!c.emu_ref.memory.try_write_memory(address, &value, sizeof(value)))
+            {
+                write_linux_syscall_result(c, -LINUX_EFAULT);
+                return;
+            }
+            fd.eventfd_counter -= value;
+            write_linux_syscall_result(c, sizeof(value));
+        }
+
+        void write_eventfd(const linux_syscall_context& c, posix_fd& fd, const uint64_t address, const uint64_t count)
+        {
+            if (count != sizeof(uint64_t))
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+            uint64_t value{};
+            if (!c.emu_ref.memory.try_read_memory(address, &value, sizeof(value)))
+            {
+                write_linux_syscall_result(c, -LINUX_EFAULT);
+                return;
+            }
+            if (value == UINT64_MAX)
+            {
+                write_linux_syscall_result(c, -LINUX_EINVAL);
+                return;
+            }
+            constexpr uint64_t max_counter = UINT64_MAX - 1;
+            if (value > max_counter - fd.eventfd_counter)
+            {
+                write_linux_syscall_result(c, -LINUX_EAGAIN);
+                return;
+            }
+            fd.eventfd_counter += value;
+            write_linux_syscall_result(c, sizeof(value));
+        }
+    }
+
     void sys_read(const linux_syscall_context& c)
     {
         const auto fd = static_cast<int>(get_linux_syscall_argument(c.emu, 0));
         const auto buf_addr = get_linux_syscall_argument(c.emu, 1);
         const auto count = get_linux_syscall_argument(c.emu, 2);
 
-        const auto* fd_entry = c.proc.fds.get(fd);
+        auto* fd_entry = c.proc.fds.get(fd);
+        if (fd_entry && fd_entry->type == fd_type::eventfd)
+        {
+            read_eventfd(c, *fd_entry, buf_addr, count);
+            return;
+        }
         if (fd_entry && fd_entry->type == fd_type::socket && linux_socket_has_host_socket(*fd_entry))
         {
             write_linux_syscall_result(c, linux_socket_recv_guest_buffer(c, fd, buf_addr, static_cast<size_t>(count), 0));
@@ -486,7 +546,12 @@ namespace sogen
         const auto buf_addr = get_linux_syscall_argument(c.emu, 1);
         const auto count = get_linux_syscall_argument(c.emu, 2);
 
-        const auto* fd_entry = c.proc.fds.get(fd);
+        auto* fd_entry = c.proc.fds.get(fd);
+        if (fd_entry && fd_entry->type == fd_type::eventfd)
+        {
+            write_eventfd(c, *fd_entry, buf_addr, count);
+            return;
+        }
         if (fd_entry && fd_entry->type == fd_type::socket && linux_socket_has_host_socket(*fd_entry))
         {
             write_linux_syscall_result(c, linux_socket_send_guest_buffer(c, fd, buf_addr, static_cast<size_t>(count), 0));
@@ -1703,23 +1768,23 @@ namespace sogen
     {
         std::optional<posix_file_ioctl> file_ioctl(const uint64_t request)
         {
-            constexpr uint64_t FIONREAD = 0x541B;
-            constexpr uint64_t FIONBIO = 0x5421;
-            constexpr uint64_t FIONCLEX = 0x5450;
-            constexpr uint64_t FIOCLEX = 0x5451;
-            constexpr uint64_t FIOASYNC = 0x5452;
+            constexpr uint64_t LINUX_FIONREAD = 0x541B;
+            constexpr uint64_t LINUX_FIONBIO = 0x5421;
+            constexpr uint64_t LINUX_FIONCLEX = 0x5450;
+            constexpr uint64_t LINUX_FIOCLEX = 0x5451;
+            constexpr uint64_t LINUX_FIOASYNC = 0x5452;
 
             switch (request)
             {
-            case FIOCLEX:
+            case LINUX_FIOCLEX:
                 return posix_file_ioctl::set_close_on_exec;
-            case FIONCLEX:
+            case LINUX_FIONCLEX:
                 return posix_file_ioctl::clear_close_on_exec;
-            case FIONREAD:
+            case LINUX_FIONREAD:
                 return posix_file_ioctl::read_queued_bytes;
-            case FIONBIO:
+            case LINUX_FIONBIO:
                 return posix_file_ioctl::set_nonblocking;
-            case FIOASYNC:
+            case LINUX_FIOASYNC:
                 return posix_file_ioctl::set_async;
             default:
                 return std::nullopt;
@@ -1760,7 +1825,7 @@ namespace sogen
         constexpr uint64_t TIOCGWINSZ = 0x5413;
         constexpr uint64_t TIOCSWINSZ = 0x5414;
         constexpr uint64_t TIOCGPGRP = 0x540F;
-        constexpr uint64_t FIONREAD = 0x541B;
+        constexpr uint64_t LINUX_FIONREAD = 0x541B;
 
         auto* fd_entry = c.proc.fds.get(fd);
         if (!fd_entry)
@@ -1818,7 +1883,7 @@ namespace sogen
             write_linux_syscall_result(c, 0);
             break;
 
-        case FIONREAD: {
+        case LINUX_FIONREAD: {
             const auto arg_addr = get_linux_syscall_argument(c.emu, 2);
             int32_t count = 0;
             c.emu.write_memory(arg_addr, &count, sizeof(count));

@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -197,6 +198,11 @@ namespace sogen::ttd
     std::vector<syscall_register_entry> decode_syscall_registers(std::span<const std::byte> compressed,
                                                                  std::span<const syscall_entry> entries);
 
+    // The process-images section is a zstd frame of varints and length-prefixed bytes: count, then per entry the
+    // position and event-number deltas, executable, argv count and strings, and environment count and strings.
+    std::vector<std::byte> encode_process_images(std::span<const process_image_entry> images);
+    std::vector<process_image_entry> decode_process_images(std::span<const std::byte> compressed);
+
     // A symbol a module's export directory lists; `name` is "#<ordinal>" for one exported by ordinal only.
     struct module_export
     {
@@ -305,7 +311,8 @@ namespace sogen::ttd
     // checkpoint (as for state deltas: when the base is at most bulk_reference_span back), unless they are empty.
     std::vector<std::byte> encode_page_checkpoint(std::span<const std::byte> objects, std::span<const uint64_t> pages,
                                                   std::span<const std::byte> contents, std::span<const std::byte> base_objects,
-                                                  std::span<const std::byte> bulk_reference, int level);
+                                                  std::span<const std::byte> bulk_reference, int level,
+                                                  unsigned workers = std::numeric_limits<unsigned>::max());
     page_checkpoint decode_page_checkpoint(std::span<const std::byte> encoded, std::span<const std::byte> base_objects,
                                            std::span<const std::byte> bulk_reference);
 
@@ -323,6 +330,34 @@ namespace sogen::ttd
     // byte), stream, argument, zigzagged value and data size as varints, and the data.
     std::vector<std::byte> encode_network_inputs(const network_inputs& inputs);
     network_inputs decode_network_inputs(std::span<const std::byte> compressed);
+
+    // The native_replay_inputs section: zstd over the input count, then per input its step delta, kind, call, argument,
+    // continuation, ordered effects, and opaque platform control state.
+    std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs);
+    native_replay_inputs decode_native_replay_inputs(std::span<const std::byte> compressed);
+    // The native_replay_delta_inputs section has the same fields, but each state is a zstd frame referencing the
+    // preceding decompressed state and the section itself is not compressed.
+    std::vector<std::byte> encode_native_replay_delta_inputs(const native_replay_inputs& inputs);
+    native_replay_inputs decode_native_replay_delta_inputs(std::span<const std::byte> bytes);
+
+    // The external_states section: zstd over an entry count, monotonic step and event-number deltas, and each opaque
+    // non-memory emulator state.
+    std::vector<std::byte> encode_external_states(const external_states& states);
+    external_states decode_external_states(std::span<const std::byte> compressed);
+
+    // The external_write_events section: zstd over an entry count and monotonic event-number deltas.
+    std::vector<std::byte> encode_external_write_events(const external_write_events& events);
+    external_write_events decode_external_write_events(std::span<const std::byte> compressed);
+
+    // The windows_replay_inputs section: zstd over checkpoint external-state/thread-ID counts, per-external-state
+    // memory-map counts, and the exact position and value of every noninitial thread ID allocation.
+    std::vector<std::byte> encode_windows_replay_inputs(const windows_replay_inputs& inputs);
+    windows_replay_inputs decode_windows_replay_inputs(std::span<const std::byte> compressed);
+
+    // The native network events section: zstd over an event count and monotonic step deltas, followed by process/socket
+    // identity, text fields, byte/error/outcome fields and complete guest-visible payload bytes.
+    std::vector<std::byte> encode_native_network_records(const native_network_records& records);
+    native_network_records decode_native_network_records(std::span<const std::byte> compressed);
 
     // The threads section is a zstd frame of varints: the switch count, per switch the step and event number deltas
     // and the thread id; then the name count, per name the thread id and the name as a length and UTF-8 bytes.
@@ -343,6 +378,7 @@ namespace sogen::ttd
     // A bulk block is a zstd frame of its bytes after an x86-64 filter that turns branch and RIP-relative
     // displacements into absolute block offsets (`filtered`; version 7 traces store the bytes unfiltered). An empty
     // result means compression or decompression failed.
-    std::vector<std::byte> encode_bulk_block(std::span<const std::byte> data, int level);
+    std::vector<std::byte> encode_bulk_block(std::span<const std::byte> data, int level,
+                                             unsigned workers = std::numeric_limits<unsigned>::max());
     std::vector<std::byte> decode_bulk_block(std::span<const std::byte> compressed, bool filtered);
 }

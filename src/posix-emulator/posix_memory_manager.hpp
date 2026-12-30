@@ -87,6 +87,9 @@ namespace sogen
         // Unmap everything and drop every reservation, as a fresh address space
         void unmap_all_memory();
 
+        // Unmap everything as an observable address-space replacement.
+        void release_all_memory();
+
         // Find a free region of the given size
         uint64_t find_free_allocation_base(size_t size, uint64_t start = 0) const;
 
@@ -134,6 +137,7 @@ namespace sogen
 
         // Replaces this address space with a copy of another one, as fork does.
         void copy_address_space(const posix_memory_manager& source);
+        void serialize_memory_layout(utils::buffer_serializer& buffer) const;
 
         void serialize_memory_state(utils::buffer_serializer& buffer) const;
         void deserialize_memory_state(utils::buffer_deserializer& buffer);

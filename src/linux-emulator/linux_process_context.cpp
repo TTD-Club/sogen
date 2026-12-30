@@ -361,10 +361,13 @@ namespace sogen
         buffer.write<uint32_t>(this->active_thread ? this->active_thread->tid : 0);
         buffer.write(this->pid);
         buffer.write(this->ppid);
+        buffer.write(this->process_group_id);
+        buffer.write(this->session_id);
         buffer.write(this->uid);
         buffer.write(this->gid);
         buffer.write(this->euid);
         buffer.write(this->egid);
+        buffer.write_map(this->resource_limits);
         buffer.write_optional(this->exit_status);
         buffer.write(this->current_working_directory);
         buffer.write(this->executable_path);
@@ -374,10 +377,10 @@ namespace sogen
         buffer.write_vector(this->auxv);
     }
 
-    void linux_process_context::deserialize(utils::buffer_deserializer& buffer)
+    void linux_process_context::deserialize(utils::buffer_deserializer& buffer, const bool restore_host_resources)
     {
         posix_fd_table new_fds{};
-        new_fds.deserialize(buffer);
+        new_fds.deserialize(buffer, restore_host_resources);
 
         auto new_brk_base = buffer.read<uint64_t>();
         auto new_brk_current = buffer.read<uint64_t>();
@@ -385,10 +388,13 @@ namespace sogen
         const auto active_tid = buffer.read<uint32_t>();
         auto new_pid = buffer.read<uint32_t>();
         auto new_ppid = buffer.read<uint32_t>();
+        auto new_process_group_id = buffer.read<uint32_t>();
+        auto new_session_id = buffer.read<uint32_t>();
         auto new_uid = buffer.read<uint32_t>();
         auto new_gid = buffer.read<uint32_t>();
         auto new_euid = buffer.read<uint32_t>();
         auto new_egid = buffer.read<uint32_t>();
+        auto new_resource_limits = buffer.read_map<std::map<uint32_t, linux_resource_limit>>();
         std::optional<int> new_exit_status{};
         buffer.read_optional(new_exit_status);
         auto new_current_working_directory = buffer.read<std::string>();
@@ -409,10 +415,13 @@ namespace sogen
         }
         this->pid = new_pid;
         this->ppid = new_ppid;
+        this->process_group_id = new_process_group_id;
+        this->session_id = new_session_id;
         this->uid = new_uid;
         this->gid = new_gid;
         this->euid = new_euid;
         this->egid = new_egid;
+        this->resource_limits = std::move(new_resource_limits);
         this->exit_status = new_exit_status;
         this->current_working_directory = std::move(new_current_working_directory);
         this->executable_path = std::move(new_executable_path);

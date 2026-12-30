@@ -201,19 +201,24 @@ namespace sogen
         }
     }
 
-    void memory_manager::serialize_memory_state(utils::buffer_serializer& buffer, const bool is_snapshot) const
+    size_t memory_manager::serialize_memory_state(utils::buffer_serializer& buffer, const bool is_snapshot) const
     {
         buffer.write_atomic(this->layout_version_);
         buffer.write(this->default_allocation_address_);
         buffer.write(this->dep_enabled_);
-        buffer.write_map(this->reserved_regions_);
+
+        // Use one immutable view for both the layout and its contents. A backend read may synchronously trigger a
+        // protection update, and serializing the live maps twice would then describe different region boundaries.
+        const auto regions = this->reserved_regions_;
+        buffer.write_map(regions);
+        const auto contents_offset = buffer.size();
 
         if (is_snapshot)
         {
-            return;
+            return contents_offset;
         }
 
-        for (const auto& reserved_region : this->reserved_regions_)
+        for (const auto& reserved_region : regions)
         {
             if (reserved_region.second.kind == memory_region_kind::mmio)
             {
@@ -226,6 +231,7 @@ namespace sogen
                                       [&](std::byte* data) { this->read_memory(region.first, data, region.second.length); });
             }
         }
+        return contents_offset;
     }
 
     void memory_manager::deserialize_memory_state(utils::buffer_deserializer& buffer, const bool is_snapshot)

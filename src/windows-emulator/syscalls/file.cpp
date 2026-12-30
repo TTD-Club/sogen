@@ -1204,23 +1204,26 @@ namespace sogen
                     });
 
             case FileFsSizeInformation:
-                return handle_query<FILE_FS_SIZE_INFORMATION>(c.emu, fs_information, length, io_status_block,
-                                                              [&](FILE_FS_SIZE_INFORMATION& info) {
-                                                                  info.BytesPerSector = 0x1000;
-                                                                  info.SectorsPerAllocationUnit = 0x1000;
-                                                                  info.TotalAllocationUnits.QuadPart = 0x10000;
-                                                                  info.AvailableAllocationUnits.QuadPart = 0x1000;
-                                                              });
+                return handle_query<FILE_FS_SIZE_INFORMATION>(
+                    c.emu, fs_information, length, io_status_block, [&](FILE_FS_SIZE_INFORMATION& info) {
+                        info.BytesPerSector = c.win_emu.fake_env.volume_bytes_per_sector;
+                        info.SectorsPerAllocationUnit = c.win_emu.fake_env.volume_sectors_per_allocation_unit;
+                        info.TotalAllocationUnits.QuadPart = static_cast<LONGLONG>(c.win_emu.fake_env.volume_total_allocation_units);
+                        info.AvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
+                    });
 
             case FileFsFullSizeInformation:
-                return handle_query<FILE_FS_FULL_SIZE_INFORMATION>(c.emu, fs_information, length, io_status_block,
-                                                                   [&](FILE_FS_FULL_SIZE_INFORMATION& info) {
-                                                                       info.BytesPerSector = 0x1000;
-                                                                       info.SectorsPerAllocationUnit = 0x1000;
-                                                                       info.TotalAllocationUnits.QuadPart = 0x10000;
-                                                                       info.CallerAvailableAllocationUnits.QuadPart = 0x1000;
-                                                                       info.ActualAvailableAllocationUnits.QuadPart = 0x1000;
-                                                                   });
+                return handle_query<FILE_FS_FULL_SIZE_INFORMATION>(
+                    c.emu, fs_information, length, io_status_block, [&](FILE_FS_FULL_SIZE_INFORMATION& info) {
+                        info.BytesPerSector = c.win_emu.fake_env.volume_bytes_per_sector;
+                        info.SectorsPerAllocationUnit = c.win_emu.fake_env.volume_sectors_per_allocation_unit;
+                        info.TotalAllocationUnits.QuadPart = static_cast<LONGLONG>(c.win_emu.fake_env.volume_total_allocation_units);
+                        info.CallerAvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
+                        info.ActualAvailableAllocationUnits.QuadPart =
+                            static_cast<LONGLONG>(c.win_emu.fake_env.volume_available_allocation_units);
+                    });
 
             case FileFsVolumeInformation:
                 return handle_query<FILE_FS_VOLUME_INFORMATION>(c.emu, fs_information, length, io_status_block,

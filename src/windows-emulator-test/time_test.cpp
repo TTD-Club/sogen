@@ -55,7 +55,13 @@ namespace sogen::test
     {
         constexpr std::chrono::sys_days start{std::chrono::year{2026} / std::chrono::November / std::chrono::day{11}};
 
-        auto emu = create_emulator(emulator_settings{.use_relative_time = true, .relative_time_start = start});
+        const emulator_settings settings{
+            .use_relative_time = true,
+            .relative_time_start = start,
+            .relative_time_frequency = 20'000'000,
+        };
+        auto emu = create_emulator(settings);
+        EXPECT_EQ(emu.virtual_time_frequency(), 20'000'000);
         const auto elapsed = emu.clock().system_now() - start;
         EXPECT_GE(elapsed, std::chrono::system_clock::duration::zero());
         EXPECT_EQ(elapsed, emu.clock().steady_now().time_since_epoch());
@@ -63,7 +69,7 @@ namespace sogen::test
         utils::buffer_serializer serializer{};
         emu.serialize(serializer);
 
-        auto restored = create_empty_emulator();
+        auto restored = create_emulator(settings);
         utils::buffer_deserializer deserializer{serializer};
         restored.deserialize(deserializer);
 

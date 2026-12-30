@@ -2,6 +2,10 @@
 #include "address.hpp"
 
 #include <thread>
+#if !defined(_WIN32)
+#include <poll.h>
+#include <fcntl.h>
+#endif
 
 using namespace std::literals;
 
@@ -28,6 +32,9 @@ namespace sogen::network
         setsockopt(this->socket_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&optval), static_cast<int>(sizeof(optval)));
 #else
         setsockopt(this->socket_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&optval), static_cast<int>(sizeof(optval)));
+#endif
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+        setsockopt(this->socket_, SOL_SOCKET, SO_NOSIGPIPE, &optval, static_cast<socklen_t>(sizeof(optval)));
 #endif
     }
 

@@ -2187,8 +2187,15 @@ namespace sogen
         uint32_t thread_id = this->initial_thread_id;
         if (!initial_thread)
         {
-            const auto allocated = this->process_manager_ ? this->process_manager_->allocate_thread_id() : std::nullopt;
-            if (allocated)
+            if (this->thread_id_input_callback_)
+            {
+                thread_id = this->thread_id_input_callback_();
+                if (!thread_id)
+                {
+                    return {};
+                }
+            }
+            else if (const auto allocated = this->process_manager_ ? this->process_manager_->allocate_thread_id() : std::nullopt)
             {
                 if (!*allocated)
                 {
@@ -2204,6 +2211,10 @@ namespace sogen
                     return {};
                 }
                 thread_id = static_cast<uint32_t>(next_id);
+            }
+            if (this->thread_id_observer_)
+            {
+                this->thread_id_observer_(thread_id);
             }
         }
         ++this->spawned_thread_count;

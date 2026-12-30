@@ -4,6 +4,7 @@ namespace sogen::syscalls
 {
     NTSTATUS handle_NtSetTimerResolution(const syscall_context& c, ULONG desired_resolution, BOOLEAN set_resolution,
                                          emulator_object<ULONG> current_resolution);
+    NTSTATUS handle_NtQuerySystemTime(const syscall_context& c, emulator_object<LARGE_INTEGER> system_time);
 }
 
 namespace sogen::test
@@ -78,6 +79,21 @@ namespace sogen::test
 
         ASSERT_TRUE(emu.perform_thread_switch(vcpu));
         EXPECT_EQ(time_update_lock(), before + 2) << "no rewrite inside a clock interval";
+    }
+
+    TEST(KusdRefreshTest, QuerySystemTimeWritesTheEmulatedClock)
+    {
+        kusd_test_clock* clock{};
+        auto emu = create_plain_kusd_emulator(clock);
+        emu.setup_process_if_necessary();
+        const auto output = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtQuerySystemTime(c, {emu.memory, output}));
+        const auto actual = emu.memory.read_memory<LARGE_INTEGER>(output);
+        const auto expected = utils::convert_to_ksystem_time(clock->system_now());
+        EXPECT_EQ(actual.QuadPart, (static_cast<int64_t>(expected.High1Time) << 32) | expected.LowPart);
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, syscalls::handle_NtQuerySystemTime(c, {emu.memory}));
     }
 
     // A relative clock counts the instructions the vCPUs execute, so no interrupt thread can keep a plain page's time while

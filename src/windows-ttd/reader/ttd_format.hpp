@@ -130,6 +130,31 @@ namespace sogen::ttd
         // Per entry of the syscalls section, the registers its instruction ran with and the rax its thread resumed with
         // (see syscall_register_entry), encoded as described at encode_syscall_registers; size = compressed bytes.
         syscall_registers = 22,
+        // Process image transitions with exact executable, argv, and environment bytes; encoded as described at
+        // encode_process_images. Native POSIX recorders use this instead of reconstructing execve from module loads.
+        process_images = 23,
+        // Ordered guest-visible effects of POSIX syscalls and other host-input boundaries (see native_replay_inputs),
+        // encoded as described at encode_native_replay_inputs. A native replay consumes these instead of consulting
+        // host files, clocks, entropy, or networking.
+        native_replay_inputs = 24,
+        // Platform-neutral guest-visible socket and DNS observations. Native POSIX recorders populate this independently
+        // of the replay transcript so offline tools can query network intent without JSONL or PCAP sidecars.
+        native_network_events = 25,
+        // Per checkpoint, the exact event and memory-map boundaries captured in its state (see checkpoint_state_boundary);
+        // size = entry count. Traces without this section use the legacy position-only approximation.
+        checkpoint_state_boundaries = 26,
+        // Complete non-memory emulator state after process-manager mutations that a standalone replay cannot repeat;
+        // encoded as described at encode_external_states.
+        external_states = 27,
+        // Exact event numbers of host writes made by a process manager or debugger. Replay may substitute only these
+        // writes when no live peer repeats them; encoded as described at encode_external_write_events.
+        external_write_events = 28,
+        // Native replay inputs whose opaque states are zstd deltas against the preceding state. The section itself is
+        // uncompressed so readers retain only the bounded deltas.
+        native_replay_delta_inputs = 29,
+        // Windows-only replay provenance: exact process-manager input counts at checkpoints and external-state
+        // boundaries, plus thread IDs allocated by the manager. Encoded by encode_windows_replay_inputs.
+        windows_replay_inputs = 30,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -177,6 +202,119 @@ namespace sogen::ttd
     {
         uint64_t first_position{};
         std::vector<network_input> inputs{};
+    };
+
+    enum class native_replay_input_kind : uint8_t
+    {
+        syscall = 1,
+        shared_memory_fault = 2,
+        timestamp_counter = 3,
+    };
+
+    enum class native_replay_effect_kind : uint8_t
+    {
+        host_write = 1,
+        map = 2,
+        protect = 3,
+        unmap = 4,
+    };
+
+    struct native_replay_effect
+    {
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+        native_replay_effect_kind kind{};
+        uint64_t address{};
+        uint64_t size{};
+        uint32_t protection{};
+        std::vector<std::byte> data{};
+    };
+
+    // One host-input boundary. `argument` fingerprints the guest request; state is the platform adapter's complete
+    // post-boundary control state (CPU registers and kernel objects, excluding guest memory). Effects are ordered and
+    // contain every mapping change and host write made while servicing the boundary.
+    struct native_replay_input
+    {
+        uint64_t step{};
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+        native_replay_input_kind kind{};
+        uint64_t call{};
+        uint64_t argument{};
+        uint8_t continuation{};
+        std::vector<native_replay_effect> effects{};
+        std::vector<std::byte> state{};
+    };
+
+    struct native_replay_inputs
+    {
+        std::vector<native_replay_input> inputs{};
+        // When true, each input state is a zstd delta against the preceding input's decompressed state.
+        bool delta_states{};
+    };
+
+    // A process manager or debugger changed non-memory emulator state between guest instructions. Memory writes and
+    // mappings remain in their ordinary event streams; `state` preserves registers, dispatcher and process objects.
+    struct external_state_entry
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        std::vector<std::byte> state{};
+    };
+
+    struct external_write_events
+    {
+        std::vector<uint64_t> events{};
+    };
+
+    struct external_states
+    {
+        std::vector<external_state_entry> entries{};
+    };
+
+    struct windows_checkpoint_input_boundary
+    {
+        uint64_t external_state_count{};
+        uint64_t thread_id_count{};
+    };
+
+    struct external_state_boundary
+    {
+        uint64_t mapping_change_count{};
+        uint64_t memory_region_count{};
+    };
+
+    struct thread_id_input
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        uint32_t id{};
+    };
+
+    struct windows_replay_inputs
+    {
+        std::vector<windows_checkpoint_input_boundary> checkpoints{};
+        std::vector<external_state_boundary> external_states{};
+        std::vector<thread_id_input> thread_ids{};
+    };
+
+    struct native_network_record
+    {
+        uint64_t step{};
+        uint32_t process_id{};
+        uint64_t socket_id{};
+        std::string action{};
+        std::string protocol{};
+        std::string local_address{};
+        std::string remote_address{};
+        std::string hostname{};
+        uint64_t byte_count{};
+        int32_t error{};
+        bool blocked{};
+        std::vector<std::byte> payload{};
+    };
+
+    struct native_network_records
+    {
+        std::vector<native_network_record> events{};
     };
 
     // What a recording read of one registry hive file, from the emulator's start: every byte a replay of the recording
@@ -294,6 +432,17 @@ namespace sogen::ttd
         std::optional<uint64_t> resume_result{};
     };
 
+    // A process image from `step` and `event_number` onward. The first entry is the image at trace start; later entries
+    // are successful exec transitions. Strings are the exact bytes supplied by the guest, excluding NUL terminators.
+    struct process_image_entry
+    {
+        uint64_t step{};
+        uint64_t event_number{};
+        std::string executable{};
+        std::vector<std::string> arguments{};
+        std::vector<std::string> environment{};
+    };
+
     // A window event the host UI delivered between instruction slices. It reached the guest after `event_number`
     // events had been recorded, after checkpoint `checkpoint` was taken; a replay delivers it at that point instead
     // of taking live input.
@@ -344,6 +493,15 @@ namespace sogen::ttd
         uint64_t base{no_base_checkpoint};
     };
 
+    // The recorder's exact progress when it captured one checkpoint. Changes made later at the same instruction
+    // position are outside that state and must be replayed after restoring it.
+    struct checkpoint_state_boundary
+    {
+        uint64_t event_number{};
+        uint64_t mapping_change_count{};
+        uint64_t memory_region_count{};
+    };
+
     struct page_entry
     {
         uint64_t page{};
@@ -386,6 +544,7 @@ namespace sogen::ttd
     static_assert(sizeof(section_entry) == 24);
     static_assert(sizeof(chunk_entry) == 48);
     static_assert(sizeof(checkpoint_entry) == 32);
+    static_assert(sizeof(checkpoint_state_boundary) == 24);
     static_assert(sizeof(page_entry) == 16);
     static_assert(sizeof(page_block) == 32);
     static_assert(sizeof(ui_input_entry) == 56);

@@ -390,6 +390,19 @@ namespace sogen::ttd
                     checkpoint = read_object<checkpoint_entry>(file_);
                 }
             }
+            else if (section.type == section_type::checkpoint_state_boundaries)
+            {
+                if (!fits(section.offset, section.size, sizeof(checkpoint_state_boundary)))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                file_.seekg(static_cast<std::streamoff>(section.offset));
+                checkpoint_state_boundaries_.resize(static_cast<size_t>(section.size));
+                for (auto& boundary : checkpoint_state_boundaries_)
+                {
+                    boundary = read_object<checkpoint_state_boundary>(file_);
+                }
+            }
             else if (section.type == section_type::page_index)
             {
                 if (!fits(section.offset, section.size, sizeof(page_block)))
@@ -476,6 +489,14 @@ namespace sogen::ttd
                 }
                 syscall_register_bytes = read_bytes(section.offset, section.size);
             }
+            else if (section.type == section_type::process_images)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                process_images_ = decode_process_images(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::register_snapshots)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -551,6 +572,54 @@ namespace sogen::ttd
                 }
                 network_inputs_ = std::make_shared<const network_inputs>(decode_network_inputs(read_bytes(section.offset, section.size)));
             }
+            else if (section.type == section_type::native_replay_inputs)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                native_replay_inputs_ = decode_native_replay_inputs(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::native_replay_delta_inputs)
+            {
+                if (!fits(section.offset, section.size, 1) || !native_replay_inputs_.inputs.empty())
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                native_replay_inputs_ = decode_native_replay_delta_inputs(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::external_states)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                external_states_ = decode_external_states(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::external_write_events)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                external_write_events_ = decode_external_write_events(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::windows_replay_inputs)
+            {
+                if (!fits(section.offset, section.size, 1) || windows_replay_inputs_)
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                windows_replay_inputs_ = decode_windows_replay_inputs(read_bytes(section.offset, section.size));
+            }
+            else if (section.type == section_type::native_network_events)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                native_network_events_ = decode_native_network_records(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::modules || section.type == section_type::threads ||
                      section.type == section_type::exports || section.type == section_type::export_forwarders ||
                      section.type == section_type::module_machines)
@@ -605,6 +674,57 @@ namespace sogen::ttd
         if (!checkpoint_memory_offsets_.empty() && checkpoint_memory_offsets_.size() != checkpoints_.size())
         {
             throw std::runtime_error("Invalid TTD checkpoint memory offsets");
+        }
+        if (!checkpoint_state_boundaries_.empty())
+        {
+            if (checkpoint_state_boundaries_.size() != checkpoints_.size() ||
+                std::ranges::any_of(checkpoint_state_boundaries_, [&](const checkpoint_state_boundary& boundary) {
+                    return boundary.event_number > metadata_.event_count || boundary.mapping_change_count > mapping_changes_.size() ||
+                           boundary.memory_region_count > memory_regions_.regions.size();
+                }))
+            {
+                throw std::runtime_error("Invalid TTD checkpoint state boundaries");
+            }
+        }
+        if (std::ranges::any_of(external_states_.entries, [&](const external_state_entry& entry) {
+                return entry.step > metadata_.instruction_count || entry.event_number > metadata_.event_count || entry.state.empty();
+            }))
+        {
+            throw std::runtime_error("Invalid TTD external states");
+        }
+        if (!std::ranges::is_sorted(external_write_events_.events) ||
+            std::ranges::adjacent_find(external_write_events_.events) != external_write_events_.events.end() ||
+            std::ranges::any_of(external_write_events_.events, [&](const uint64_t event) { return event >= metadata_.event_count; }))
+        {
+            throw std::runtime_error("Invalid TTD external write events");
+        }
+        if (windows_replay_inputs_)
+        {
+            const auto& inputs = *windows_replay_inputs_;
+            const auto invalid_checkpoint = [&](const windows_checkpoint_input_boundary& boundary) {
+                return boundary.external_state_count > external_states_.entries.size() ||
+                       boundary.thread_id_count > inputs.thread_ids.size();
+            };
+            const auto invalid_external_state = [&](const external_state_boundary& boundary) {
+                return boundary.mapping_change_count > mapping_changes_.size() ||
+                       boundary.memory_region_count > memory_regions_.regions.size();
+            };
+            const auto invalid_thread_id = [&](const thread_id_input& input) {
+                return !input.id || input.step > metadata_.instruction_count || input.event_number > metadata_.event_count;
+            };
+            if (inputs.checkpoints.size() != checkpoints_.size() || inputs.external_states.size() != external_states_.entries.size() ||
+                std::ranges::any_of(inputs.checkpoints, invalid_checkpoint) ||
+                std::ranges::any_of(inputs.external_states, invalid_external_state) ||
+                std::ranges::any_of(inputs.thread_ids, invalid_thread_id) ||
+                !std::ranges::is_sorted(inputs.checkpoints, {}, &windows_checkpoint_input_boundary::external_state_count) ||
+                !std::ranges::is_sorted(inputs.checkpoints, {}, &windows_checkpoint_input_boundary::thread_id_count) ||
+                !std::ranges::is_sorted(inputs.external_states, {}, &external_state_boundary::mapping_change_count) ||
+                !std::ranges::is_sorted(inputs.external_states, {}, &external_state_boundary::memory_region_count) ||
+                !std::ranges::is_sorted(inputs.thread_ids, {},
+                                        [](const thread_id_input& input) { return std::pair(input.step, input.event_number); }))
+            {
+                throw std::runtime_error("Invalid TTD Windows replay inputs");
+            }
         }
         if (!page_checkpoint_indices.empty())
         {
@@ -1395,8 +1515,40 @@ namespace sogen::ttd
         return low;
     }
 
+    std::optional<checkpoint_state_boundary> trace::checkpoint_boundary(const uint64_t step) const
+    {
+        if (checkpoint_state_boundaries_.empty())
+        {
+            return std::nullopt;
+        }
+        const auto checkpoint = std::ranges::lower_bound(checkpoints_, step, {}, &checkpoint_entry::step);
+        if (checkpoint == checkpoints_.end() || checkpoint->step != step)
+        {
+            return std::nullopt;
+        }
+        return checkpoint_state_boundaries_.at(static_cast<size_t>(checkpoint - checkpoints_.begin()));
+    }
+
+    std::optional<windows_checkpoint_input_boundary> trace::checkpoint_windows_input_boundary(const uint64_t step) const
+    {
+        if (!windows_replay_inputs_)
+        {
+            return std::nullopt;
+        }
+        const auto checkpoint = std::ranges::lower_bound(checkpoints_, step, {}, &checkpoint_entry::step);
+        if (checkpoint == checkpoints_.end() || checkpoint->step != step)
+        {
+            return std::nullopt;
+        }
+        return windows_replay_inputs_->checkpoints.at(static_cast<size_t>(checkpoint - checkpoints_.begin()));
+    }
+
     uint64_t trace::first_event_after_state(const uint64_t step)
     {
+        if (const auto boundary = checkpoint_boundary(step))
+        {
+            return boundary->event_number;
+        }
         const auto after = first_event_after(step);
         const auto checkpoint = std::ranges::lower_bound(checkpoints_, step, {}, &checkpoint_entry::step);
         if (checkpoint == checkpoints_.end() || checkpoint->step != step)

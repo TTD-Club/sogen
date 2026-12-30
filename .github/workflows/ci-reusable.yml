@@ -539,6 +539,10 @@ jobs:
       - name: Copy Test Sample
         run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
 
+      - name: Install WebSocket Module
+        # Emscripten implements sockets with it under Node.js.
+        run: npm install --prefix build/release/artifacts --no-save ws@8
+
       - name: CMake Test
         run: cd build/release/artifacts && node ./windows-emulator-test.js
         env:
