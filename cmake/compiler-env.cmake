@@ -32,6 +32,15 @@ endif()
 
 ##########################################
 
+# CMake's RelWithDebInfo only lets MSVC inline functions declared inline (/Ob1). Release uses /Ob2.
+if(MSVC)
+  foreach(lang C CXX)
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+  endforeach()
+endif()
+
+##########################################
+
 # Clang-tidy only needs the AST, so its build compiles without optimization. Every other flag stays.
 if(SOGEN_ENABLE_CLANG_TIDY)
   foreach(lang C CXX)
