@@ -1,6 +1,7 @@
 #include "macos_syscalls.hpp"
 #include "../macos_emulator.hpp"
 
+#include <utils/host_path.hpp>
 #include <utils/io.hpp>
 
 #include <algorithm>
@@ -79,7 +80,7 @@ namespace sogen
                 return macos_errno::MACOS_ENOENT;
             }
 
-            if (!std::filesystem::is_regular_file(status) || (status.permissions() & any_execute) == std::filesystem::perms::none)
+            if (!std::filesystem::is_regular_file(status) || (utils::permissions(status) & any_execute) == std::filesystem::perms::none)
             {
                 return macos_errno::MACOS_EACCES;
             }

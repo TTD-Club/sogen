@@ -3,6 +3,7 @@
 #include "../linux_syscall_dispatcher.hpp"
 
 #include <posix_signals.hpp>
+#include <utils/host_path.hpp>
 
 #include <cstring>
 #include <fstream>
@@ -181,7 +182,7 @@ namespace sogen
             {
                 return LINUX_ENOENT;
             }
-            if (!std::filesystem::is_regular_file(status) || (status.permissions() & any_execute) == std::filesystem::perms::none)
+            if (!std::filesystem::is_regular_file(status) || (utils::permissions(status) & any_execute) == std::filesystem::perms::none)
             {
                 return LINUX_EACCES;
             }

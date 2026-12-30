@@ -1,6 +1,8 @@
 #include "posix_stat.hpp"
 #include "posix_host_error.hpp"
 
+#include <utils/host_path.hpp>
+
 #include <cerrno>
 #include <system_error>
 #include <sys/stat.h>
@@ -56,7 +58,7 @@ namespace sogen
         void apply_permissions(const std::filesystem::path& path, posix_file_status& status)
         {
             std::error_code ec{};
-            const auto permissions = std::filesystem::status(path, ec).permissions();
+            const auto permissions = utils::permissions(std::filesystem::status(path, ec));
             if (ec || permissions == std::filesystem::perms::unknown)
             {
                 return;
