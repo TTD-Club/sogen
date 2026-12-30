@@ -265,32 +265,14 @@ namespace sogen::ttd
         frame.last_use = ++this->use_counter_;
 
         // A page the emulator is known to hold already needs neither a comparison nor a write.
-        const keyframe* known_frame = nullptr;
-        known_state known{};
-        if (auto entry = this->known_states_.extract(&win_emu))
-        {
-            known = std::move(entry.mapped());
-            const auto baseline = this->keyframes_.find(known.baseline);
-            if (baseline != this->keyframes_.end() && win_emu.emu().get_memory_generation() == known.memory_generation)
-            {
-                known_frame = &baseline->second;
-            }
-        }
+        const auto known = this->take_known_state(win_emu);
+        const auto baseline = known ? this->keyframes_.find(known->baseline) : this->keyframes_.end();
         const auto holds_already = [&](const uint64_t page_address, const uint32_t id) {
-            if (!known_frame || std::ranges::binary_search(known.written_pages, page_address))
+            if (baseline == this->keyframes_.end() || known->since_baseline.contains(page_address))
             {
                 return false;
             }
-            const auto remap = std::ranges::upper_bound(known.remapped, page_address, {}, &std::pair<uint64_t, uint64_t>::first);
-            if (remap != known.remapped.begin() && page_address < std::prev(remap)->second)
-            {
-                return false;
-            }
-            if (remap != known.remapped.end() && remap->first < page_address + page_size)
-            {
-                return false;
-            }
-            const auto known_id = page_at(*known_frame, page_address);
+            const auto known_id = page_at(baseline->second, page_address);
             return known_id && *known_id == id;
         };
 
@@ -311,8 +293,38 @@ namespace sogen::ttd
         return std::pair{position, frame.exact};
     }
 
-    void keyframe_store::note_state(const windows_emulator& win_emu, const uint64_t baseline, std::vector<uint64_t> written_pages,
-                                    std::vector<std::pair<uint64_t, uint64_t>> remapped)
+    void keyframe_store::restore_checkpoint(windows_emulator& win_emu, const checkpoint_pages& checkpoint)
+    {
+        const auto known = [&] {
+            const std::scoped_lock lock{this->mutex_};
+            return this->take_known_state(win_emu);
+        }();
+        utils::buffer_deserializer deserializer{checkpoint.objects()};
+        win_emu.deserialize_without_memory_contents(deserializer, [&](const uint64_t page_address) {
+            const auto contents = checkpoint.page(page_address);
+            if (!contents)
+            {
+                throw std::runtime_error("TTD checkpoint has no contents for a committed page");
+            }
+            // Checkpoints share the pages that are the same in them, so the same address means the same bytes.
+            const auto unchanged = known && known->checkpoint && known->checkpoint->page(page_address) == contents &&
+                                   !known->since_checkpoint.contains(page_address);
+            return restored_page{.data = *contents, .unchanged = unchanged};
+        });
+    }
+
+    std::optional<keyframe_store::known_state> keyframe_store::take_known_state(const windows_emulator& win_emu)
+    {
+        auto entry = this->known_states_.extract(&win_emu);
+        if (!entry || win_emu.emu().get_memory_generation() != entry.mapped().memory_generation)
+        {
+            return std::nullopt;
+        }
+        return std::move(entry.mapped());
+    }
+
+    void keyframe_store::note_state(const windows_emulator& win_emu, const uint64_t baseline, memory_changes changes,
+                                    replayed_checkpoint checkpoint)
     {
         const auto generation = win_emu.emu().get_memory_generation();
         const std::scoped_lock lock{this->mutex_};
@@ -321,30 +333,45 @@ namespace sogen::ttd
             this->known_states_.erase(&win_emu);
             return;
         }
+        this->known_states_[&win_emu] = {.memory_generation = *generation,
+                                         .baseline = baseline,
+                                         .since_baseline = changed_memory(std::move(changes)),
+                                         .checkpoint = std::move(checkpoint.pages),
+                                         .since_checkpoint = changed_memory(std::move(checkpoint.changes))};
+    }
 
-        for (auto& [address, end] : remapped)
+    keyframe_store::changed_memory::changed_memory(memory_changes changes)
+        : written_pages_(std::move(changes.written_pages))
+    {
+        std::ranges::sort(this->written_pages_);
+        for (auto& [address, end] : changes.remapped)
         {
             end += address;
         }
-        std::ranges::sort(remapped);
-        std::vector<std::pair<uint64_t, uint64_t>> merged{};
-        merged.reserve(remapped.size());
-        for (const auto& range : remapped)
+        std::ranges::sort(changes.remapped);
+        this->remapped_.reserve(changes.remapped.size());
+        for (const auto& range : changes.remapped)
         {
-            if (!merged.empty() && range.first <= merged.back().second)
+            if (!this->remapped_.empty() && range.first <= this->remapped_.back().second)
             {
-                merged.back().second = std::max(merged.back().second, range.second);
+                this->remapped_.back().second = std::max(this->remapped_.back().second, range.second);
             }
             else
             {
-                merged.push_back(range);
+                this->remapped_.push_back(range);
             }
         }
+    }
 
-        this->known_states_[&win_emu] = {.memory_generation = *generation,
-                                         .baseline = baseline,
-                                         .written_pages = std::move(written_pages),
-                                         .remapped = std::move(merged)};
+    bool keyframe_store::changed_memory::contains(const uint64_t page_address) const
+    {
+        if (std::ranges::binary_search(this->written_pages_, page_address))
+        {
+            return true;
+        }
+        const auto remap = std::ranges::upper_bound(this->remapped_, page_address, {}, &std::pair<uint64_t, uint64_t>::first);
+        return (remap != this->remapped_.begin() && page_address < std::prev(remap)->second) ||
+               (remap != this->remapped_.end() && remap->first < page_address + page_size);
     }
 
     std::optional<uint32_t> keyframe_store::page_at(const keyframe& frame, const uint64_t page_address)

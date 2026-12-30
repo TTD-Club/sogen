@@ -14,6 +14,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -65,6 +66,24 @@ namespace sogen::ttd
         uint64_t step{};
         std::shared_ptr<const std::vector<std::byte>> state{};
     };
+
+    // A checkpoint's state without building it: the state serialized without memory contents, and guest memory by page.
+    // Checkpoints of one trace share the pages that are the same in them.
+    class checkpoint_pages
+    {
+      public:
+        checkpoint_pages() = default;
+        virtual ~checkpoint_pages() = default;
+        checkpoint_pages(const checkpoint_pages&) = delete;
+        checkpoint_pages& operator=(const checkpoint_pages&) = delete;
+
+        virtual std::span<const std::byte> objects() const = 0;
+        // The 4096 bytes at a page address, null for zeros; nothing where no memory with contents is committed.
+        virtual std::optional<const std::byte*> page(uint64_t address) const = 0;
+    };
+
+    struct page_chain;
+    class chunk_read_ahead;
 
     struct self_modifying_hit
     {
@@ -475,7 +494,8 @@ namespace sogen::ttd
         // How many decoded checkpoint states the reader keeps, least recently used dropped first (default 4, at least
         // 1). memory_at and cpu_view decode the checkpoint a position replays from, so callers that alternate between
         // a few checkpoint intervals (a call and its return) pay for each once. A state is about the size of the
-        // guest's committed memory.
+        // guest's committed memory. Page checkpoints, which seeks restore, are kept by page: as many as fit in the memory
+        // `count` such states would take.
         void set_checkpoint_cache_size(size_t count);
 
         size_t checkpoint_cache_size() const
@@ -486,6 +506,8 @@ namespace sogen::ttd
         // The position of the checkpoint that checkpoint_for_step(step) restores, without decoding it.
         uint64_t checkpoint_step_for(uint64_t step) const;
         checkpoint_state checkpoint_for_step(uint64_t step);
+        // The same checkpoint by page; null for a checkpoint that is only stored as a whole state.
+        std::shared_ptr<const checkpoint_pages> checkpoint_pages_for_step(uint64_t step);
 
         // Where windows-ttd keeps the states replays of this trace reached (null until first used): see keyframes() and
         // share_keyframes() in ttd_keyframes.hpp, which need the emulator. The reader only holds the pointer.
@@ -680,7 +702,14 @@ namespace sogen::ttd
         std::vector<cached_bulk> bulk_cache_{};
         std::vector<cached_chunk> chunk_cache_{};
         std::vector<cached_page_block> page_block_cache_{};
+        // Opened with file_, so that both read the same file whatever happens to its path; chunk_read_ahead_ takes it.
+        std::ifstream read_ahead_file_;
+        std::shared_ptr<chunk_read_ahead> chunk_read_ahead_{};
         std::vector<std::pair<uint64_t, std::shared_ptr<const std::vector<std::byte>>>> state_cache_{};
+        std::vector<std::pair<uint64_t, std::shared_ptr<const page_chain>>> page_chain_cache_{};
+        // The last used full state that page checkpoints build on, and its index. It costs far more to decode than they
+        // do, and its pages are part of theirs.
+        std::pair<uint64_t, std::shared_ptr<const page_chain>> page_chain_base_{};
         size_t checkpoint_cache_size_{4};
         std::filesystem::path path_{};
         std::string id_{};
@@ -718,6 +747,12 @@ namespace sogen::ttd
         void remember_bulk(uint64_t index, bulk_block block);
         uint32_t chunk_of(uint64_t number) const;
         std::shared_ptr<const std::vector<std::byte>> checkpoint_state_at(uint64_t index);
+        bool is_page_checkpoint(uint64_t index) const;
+        void trim_page_chains();
+        // The bulk blocks a checkpoint's delta refers to, besides its base.
+        std::ranges::iota_view<uint64_t, uint64_t> checkpoint_bulk_blocks(uint64_t index) const;
+        // Null unless the checkpoint is a full state or a page checkpoint built on one through page checkpoints only.
+        std::shared_ptr<const page_chain> checkpoint_pages_at(uint64_t index);
         std::vector<number_range> candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask, uint64_t first_number,
                                              uint64_t end_number);
         std::vector<number_range> chunked_candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask);
@@ -726,6 +761,12 @@ namespace sogen::ttd
         // `control` is checked and told about progress (in ranges) as they finish.
         std::vector<access_event> matching_events(std::span<const number_range> ranges, const event_filter& filter, bool with_data,
                                                   const operation_control& control = {});
+        friend class event_read_ahead;
+        // Decodes the chunks holding the events of the steps after `first` to `last` on worker threads, a few ahead of the
+        // last one used, until stop_reading_ahead.
+        void read_ahead(uint64_t first, uint64_t last);
+        void advance_read_ahead(uint32_t next);
+        void stop_reading_ahead();
         void compute_id();
         // The execute event of instruction `position`, if the trace has one.
         std::optional<access_event> execute_at(uint64_t position);
@@ -749,6 +790,19 @@ namespace sogen::ttd
     // later start position to the earlier end; nothing when they agree. For a fork and its parent this is where the
     // change first shows.
     std::optional<trace_difference> first_difference(trace& first, trace& second);
+
+    // While it lives, the trace decodes the events of a replay from position `first` to `last` ahead of their use.
+    class event_read_ahead
+    {
+      public:
+        event_read_ahead(trace& recorded, uint64_t first, uint64_t last);
+        ~event_read_ahead();
+        event_read_ahead(const event_read_ahead&) = delete;
+        event_read_ahead& operator=(const event_read_ahead&) = delete;
+
+      private:
+        trace& trace_;
+    };
 
     class event_reader
     {

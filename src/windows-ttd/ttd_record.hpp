@@ -431,6 +431,8 @@ namespace sogen::ttd
         bool apply_memory_region(const memory_region& region);
         uint32_t replay_thread_id();
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);
+        // The bytes verify() read for the execute event it checked last.
+        std::optional<std::array<uint8_t, inline_data_limit>> verified_instruction_{};
         uint64_t page_epoch(uint64_t address, size_t size) const;
         void note_write(uint64_t address, uint64_t size);
 

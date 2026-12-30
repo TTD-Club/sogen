@@ -13,8 +13,26 @@
 
 #include <windows_emulator.hpp>
 
+#include "ttd_trace.hpp"
+
 namespace sogen::ttd
 {
+    // What a replay changed in guest memory.
+    struct memory_changes
+    {
+        // Page addresses of the pages written.
+        std::vector<uint64_t> written_pages{};
+        // Mapping changes, as address and size.
+        std::vector<std::pair<uint64_t, uint64_t>> remapped{};
+    };
+
+    // A checkpoint the emulator restored, and what changed in guest memory since.
+    struct replayed_checkpoint
+    {
+        std::shared_ptr<const checkpoint_pages> pages{};
+        memory_changes changes{};
+    };
+
     constexpr size_t default_keyframe_budget = size_t{1} << 30;
     // Keyframes are kept at multiples of this position: a seek keeps the last one before its target, preparing a trace
     // keeps all of them.
@@ -43,11 +61,13 @@ namespace sogen::ttd
         // position and whether it is exact, if there is one.
         std::optional<std::pair<uint64_t, bool>> restore_latest(windows_emulator& win_emu, uint64_t first, uint64_t last, bool exact_only);
 
-        // Notes that the emulator holds keyframe `baseline`'s state changed only in `written_pages` (sorted page
-        // addresses) and by mapping changes within `remapped`. The next restore into it then writes only the pages
-        // that can differ, unless anything changed the emulator's memory in between.
-        void note_state(const windows_emulator& win_emu, uint64_t baseline, std::vector<uint64_t> written_pages,
-                        std::vector<std::pair<uint64_t, uint64_t>> remapped);
+        // Restores a checkpoint of the trace.
+        void restore_checkpoint(windows_emulator& win_emu, const checkpoint_pages& checkpoint);
+
+        // Notes that the emulator's guest memory is keyframe `baseline`'s with `changes`, and also that of `checkpoint`,
+        // if it has pages, with its changes. The next restore into it then writes only the pages that can differ, unless
+        // anything changed the emulator's memory in between.
+        void note_state(const windows_emulator& win_emu, uint64_t baseline, memory_changes changes, replayed_checkpoint checkpoint);
 
         size_t memory_usage() const;
         size_t size() const;
@@ -84,13 +104,27 @@ namespace sogen::ttd
             bool exact{};
         };
 
+        class changed_memory
+        {
+          public:
+            changed_memory() = default;
+            explicit changed_memory(memory_changes changes);
+            bool contains(uint64_t page_address) const;
+
+          private:
+            // Sorted.
+            std::vector<uint64_t> written_pages_{};
+            // Sorted, disjoint [begin, end) ranges.
+            std::vector<std::pair<uint64_t, uint64_t>> remapped_{};
+        };
+
         struct known_state
         {
             uint64_t memory_generation{};
             uint64_t baseline{};
-            std::vector<uint64_t> written_pages{};
-            // Sorted, disjoint [begin, end) ranges.
-            std::vector<std::pair<uint64_t, uint64_t>> remapped{};
+            changed_memory since_baseline{};
+            std::shared_ptr<const checkpoint_pages> checkpoint{};
+            changed_memory since_checkpoint{};
         };
 
         mutable std::mutex mutex_{};
@@ -110,6 +144,8 @@ namespace sogen::ttd
         void capture(const windows_emulator& win_emu, bool exact, std::optional<uint64_t> baseline, std::span<const uint64_t> written_pages,
                      std::span<const std::pair<uint64_t, uint64_t>> remapped);
         size_t memory_usage_locked() const;
+        // What is known of the emulator's memory, if nothing changed it since; the restore that asks changes it.
+        std::optional<known_state> take_known_state(const windows_emulator& win_emu);
         // The page keyframe `frame` holds at `page_address`, if that address is committed in it.
         static std::optional<uint32_t> page_at(const keyframe& frame, uint64_t page_address);
         // Whether page `id` holds `bytes` (zero-padded to a page).

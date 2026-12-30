@@ -321,12 +321,16 @@ namespace sogen::ttd
     // (windows_emulator::serialize_without_memory_contents), and the contents of each committed page that may differ
     // from the base's, by ascending address. Every other committed page holds the base's bytes, or zeros where the base
     // had none.
-    struct page_checkpoint
+    struct checkpoint_page_contents
     {
-        std::vector<std::byte> objects{};
         std::vector<uint64_t> pages{};
-        // 4096 bytes per page.
-        std::vector<std::byte> contents{};
+        // The decoded frame, whose last 4096 bytes per page are the contents.
+        std::vector<std::byte> frame{};
+
+        const std::byte* contents(const size_t index) const
+        {
+            return frame.data() + frame.size() - ((pages.size() - index) * 4096);
+        }
     };
 
     // A page checkpoint is the size of its objects frame as a little-endian uint64, the objects as a zstd delta against
@@ -337,8 +341,8 @@ namespace sogen::ttd
                                                   std::span<const std::byte> contents, std::span<const std::byte> base_objects,
                                                   std::span<const std::byte> bulk_reference, int level,
                                                   unsigned workers = std::numeric_limits<unsigned>::max());
-    page_checkpoint decode_page_checkpoint(std::span<const std::byte> encoded, std::span<const std::byte> base_objects,
-                                           std::span<const std::byte> bulk_reference);
+    std::vector<std::byte> decode_page_checkpoint_objects(std::span<const std::byte> encoded, std::span<const std::byte> base_objects);
+    checkpoint_page_contents decode_page_checkpoint_contents(std::span<const std::byte> encoded, std::span<const std::byte> bulk_reference);
 
     // The page checkpoints section is a zstd frame of varints: the count, then the checkpoint index deltas.
     std::vector<std::byte> encode_page_checkpoint_indices(std::span<const uint64_t> indices);

@@ -1587,30 +1587,43 @@ namespace sogen::ttd
             }
         }
         auto& cpu = emu_.emu();
+        // verify() then takes the instruction pointer from the execute events instead of the CPU.
+        const auto tracks_instructions = (access_mask_ & static_cast<uint64_t>(access_kind::execute)) != 0;
         if (access_mask_ & static_cast<uint64_t>(access_kind::write))
         {
-            write_hook_ = scoped_hook(
-                cpu, cpu.hook_memory_write_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
+            auto* hook =
+                cpu.hook_memory_write_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
                     verify(access_kind::write, address, data.size(), data);
-                }));
+                });
+            write_hook_ = scoped_hook(cpu, hook);
+            if (tracks_instructions)
+            {
+                cpu.hook_reads_no_cpu_state(hook);
+            }
         }
         if (access_mask_ & static_cast<uint64_t>(access_kind::read))
         {
-            read_hook_ = scoped_hook(
-                cpu, cpu.hook_memory_read_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
+            auto* hook =
+                cpu.hook_memory_read_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
                     verify(access_kind::read, address, data.size(), data);
-                }));
+                });
+            read_hook_ = scoped_hook(cpu, hook);
+            if (tracks_instructions)
+            {
+                cpu.hook_reads_no_cpu_state(hook);
+            }
         }
         // As in the recorder, also without execute events.
         const auto verify_execute = [this](const uint64_t address, const size_t size) {
             const auto length = executed_size(emu_, address, size);
+            verified_instruction_.reset();
             if (access_mask_ & static_cast<uint64_t>(access_kind::execute))
             {
                 verify(access_kind::execute, address, length);
             }
             if (!error_)
             {
-                const auto instruction = instruction_bytes(address, length);
+                const auto instruction = verified_instruction_ ? *verified_instruction_ : instruction_bytes(address, length);
                 run_random_instruction(emu_, address, std::span(instruction).first(std::min(length, instruction.size())));
             }
         };
@@ -2203,6 +2216,7 @@ namespace sogen::ttd
                 pending_mapping_changes_ = pending_mapping_changes_.subspan(1);
             }
             observed.payload = instruction_bytes(address, size);
+            verified_instruction_ = observed.payload;
         }
         const auto same_event = expected && expected->kind == observed.kind && expected->step == observed.step &&
                                 expected->ip == observed.ip && expected->address == observed.address && expected->size == observed.size;
@@ -2256,9 +2270,13 @@ namespace sogen::ttd
 
     uint64_t replay_verifier::page_epoch(const uint64_t address, const size_t size) const
     {
-        const auto* first = page_epochs_.find(address / page_size);
-        const auto* last = page_epochs_.find(last_byte(address, size) / page_size);
-        return std::max(first ? *first : 0, last ? *last : 0);
+        const auto epoch_of = [this](const uint64_t page) {
+            const auto* epoch = page_epochs_.find(page);
+            return epoch ? *epoch : 0;
+        };
+        const auto first = address / page_size;
+        const auto last = last_byte(address, size) / page_size;
+        return first == last ? epoch_of(first) : std::max(epoch_of(first), epoch_of(last));
     }
 
     void replay_verifier::note_write(const uint64_t address, const uint64_t size)
