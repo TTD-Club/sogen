@@ -2933,18 +2933,25 @@ namespace
     {
         const auto t0 = timeGetTime();
 
-        // waste a bit of time
-        auto dummy = std::thread([] {
-            for (int i = 0; i < 1024; i++)
+        // One round can take less than a tick of the clock, so repeat it until the time changes.
+        for (int round = 0; round < 1000; ++round)
+        {
+            // waste a bit of time
+            auto dummy = std::thread([] {
+                for (int i = 0; i < 1024; i++)
+                {
+                    std::this_thread::yield();
+                }
+            });
+            dummy.join();
+
+            if (timeGetTime() != t0)
             {
-                std::this_thread::yield();
+                return true;
             }
-        });
-        dummy.join();
+        }
 
-        const auto t1 = timeGetTime();
-
-        return t1 != t0;
+        return false;
     }
 
     bool test_settimer()
