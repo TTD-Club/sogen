@@ -1,7 +1,8 @@
 #pragma once
 
 #include <memory>
-#include <functional>
+#include <type_traits>
+#include <utility>
 
 #include <utils/object.hpp>
 
@@ -14,20 +15,23 @@ namespace sogen
       public:
         using user_data_pointer = void*;
         using c_function_type = ReturnType(Args..., user_data_pointer);
-        using functor_type = std::function<ReturnType(Args...)>;
 
         function_wrapper() = default;
 
-        function_wrapper(functor_type functor)
-            : functor_(std::make_unique<functor_type>(std::move(functor)))
+        template <typename Functor>
+            requires(std::is_invocable_r_v<ReturnType, Functor&, Args...>)
+        function_wrapper(Functor functor)
+            : functor_(
+                  new Functor(std::move(functor)), +[](void* object) { delete static_cast<Functor*>(object); }),
+              function_(+[](Args... args, user_data_pointer user_data) -> ReturnType {
+                  return (*static_cast<Functor*>(user_data))(std::forward<Args>(args)...);
+              })
         {
         }
 
         c_function_type* get_c_function() const
         {
-            return +[](Args... args, user_data_pointer user_data) -> ReturnType {
-                return (*static_cast<functor_type*>(user_data))(std::forward<Args>(args)...);
-            };
+            return this->function_;
         }
 
         void* get_function() const
@@ -41,7 +45,8 @@ namespace sogen
         }
 
       private:
-        std::unique_ptr<functor_type> functor_{};
+        std::unique_ptr<void, void (*)(void*)> functor_{nullptr, +[](void*) {}};
+        c_function_type* function_{};
     };
 
 } // namespace sogen
