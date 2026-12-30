@@ -175,6 +175,7 @@ namespace sogen::ttd
         std::array<uint64_t, 2> information{};
     };
 
+    class event_reader;
     class view_engine;
     class keyframe_store;
 
@@ -541,8 +542,41 @@ namespace sogen::ttd
         struct cached_chunk
         {
             uint32_t index{};
-            decoded_chunk chunk{};
+            std::shared_ptr<decoded_chunk> chunk{};
         };
+
+        struct cached_page_block
+        {
+            size_t index{};
+            std::vector<page_entry> entries{};
+        };
+
+        // The events of ascending ranges, each within one chunk of a chunked trace, a range at a time in either
+        // direction. Chunks ahead decode in parallel, more the longer a scan goes on.
+        class range_scan
+        {
+          public:
+            range_scan(trace& recorded, std::vector<number_range> ranges, bool backward);
+
+            // In scanning order.
+            const std::vector<number_range>& ranges() const
+            {
+                return ranges_;
+            }
+
+            // The events of ranges()[position] in ascending order, valid until the next call.
+            std::span<const access_event> events(size_t position);
+
+          private:
+            trace& trace_;
+            std::vector<number_range> ranges_{};
+            std::shared_ptr<const decoded_chunk> chunk_{};
+            // For traces without chunks.
+            std::vector<access_event> buffer_{};
+            size_t read_ahead_{1};
+        };
+
+        friend class event_reader;
 
         struct cached_bulk
         {
@@ -645,6 +679,7 @@ namespace sogen::ttd
         std::vector<bulk_entry> bulk_table_{};
         std::vector<cached_bulk> bulk_cache_{};
         std::vector<cached_chunk> chunk_cache_{};
+        std::vector<cached_page_block> page_block_cache_{};
         std::vector<std::pair<uint64_t, std::shared_ptr<const std::vector<std::byte>>>> state_cache_{};
         size_t checkpoint_cache_size_{4};
         std::filesystem::path path_{};
@@ -665,7 +700,18 @@ namespace sogen::ttd
         void read_chunked_layout(uint64_t length);
         void read_legacy_layout(uint64_t length);
         std::vector<std::byte> read_bytes(uint64_t offset, uint64_t size);
-        const decoded_chunk& chunk(uint32_t index);
+        std::shared_ptr<const decoded_chunk> chunk(uint32_t index);
+        // Null when the chunk is not cached.
+        std::shared_ptr<const decoded_chunk> cached_chunk_at(uint32_t index);
+        // Drops the least recently used chunks until `event_count` more events fit in the cache, and returns the
+        // allocation of one of them to decode into.
+        decoded_chunk make_chunk_room(uint64_t event_count);
+        // Decodes the uncached ones of `indexes` (at most max_read_ahead) into the cache, in parallel. A chunk that cannot
+        // be decoded is left out.
+        void read_chunks_ahead(std::span<const uint32_t> indexes);
+        // The events from `first_number` on that the reader goes through next; `reader` keeps them alive.
+        std::span<const access_event> following_events(uint64_t first_number, event_reader& reader);
+        const std::vector<page_entry>& page_entries(size_t block);
         bulk_block bulk(uint64_t index);
         // The given blocks by index, decoding the uncached ones in parallel.
         std::unordered_map<uint64_t, bulk_block> bulk_blocks(std::span<const uint64_t> indexes);
@@ -675,12 +721,10 @@ namespace sogen::ttd
         std::vector<number_range> candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask, uint64_t first_number,
                                              uint64_t end_number);
         std::vector<number_range> chunked_candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask);
-        // The events of `ranges` (in order, each within one chunk) for which `matches` holds, in order. Uncached chunks
-        // decode on worker threads, a batch at a time; without `with_data`, reads and writes come without their bytes
-        // (see decode_chunk).
-        // `control` is checked and told about progress (in ranges) after each batch.
-        std::vector<access_event> matching_events(std::span<const number_range> ranges,
-                                                  const std::function<bool(const access_event&)>& matches, bool with_data,
+        // The events of `ranges` (in order, each within one chunk) that match `filter`, in order. Uncached chunks decode on
+        // worker threads; without `with_data`, reads and writes come without their bytes (see decode_chunk).
+        // `control` is checked and told about progress (in ranges) as they finish.
+        std::vector<access_event> matching_events(std::span<const number_range> ranges, const event_filter& filter, bool with_data,
                                                   const operation_control& control = {});
         void compute_id();
         // The execute event of instruction `position`, if the trace has one.
@@ -710,6 +754,12 @@ namespace sogen::ttd
     {
       public:
         explicit event_reader(trace& recorded, uint64_t first_number = 0);
+        event_reader(event_reader&&) = default;
+        event_reader& operator=(event_reader&&) = delete;
+        event_reader(const event_reader&) = delete;
+        event_reader& operator=(const event_reader&) = delete;
+        ~event_reader() = default;
+
         std::optional<access_event> next(uint64_t kind_mask = all_access_kinds);
 
         uint64_t last_number() const
@@ -718,9 +768,15 @@ namespace sogen::ttd
         }
 
       private:
+        friend class trace;
+
         trace& trace_;
+        // The events being read, from event events_first_ on, in chunk_ or, for traces without chunks, in buffer_.
+        std::span<const access_event> events_{};
+        uint64_t events_first_{};
+        std::shared_ptr<const decoded_chunk> chunk_{};
         std::vector<access_event> buffer_{};
-        uint64_t buffer_first_{};
+        size_t read_ahead_{1};
         size_t position_{};
         uint64_t last_number_{};
     };
