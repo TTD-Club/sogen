@@ -1360,6 +1360,7 @@ namespace sogen
                     elapsed >= this->virtual_time_limit_ticks_ ? 0 : std::min(idle_advance, this->virtual_time_limit_ticks_ - elapsed);
             }
 
+            const auto external_state_changes = this->external_state_changes_;
             ++this->idle_vcpus_;
 
             // Idle: nothing is ready. Release the kernel lock while pumping UI events
@@ -1373,7 +1374,17 @@ namespace sogen
                 this->ui_backend_->pump_events();
             }
 
-            if (this->use_relative_time_)
+            if (!this->use_relative_time_)
+            {
+                this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
+            }
+
+            --this->idle_vcpus_;
+            lock.lock();
+
+            // Another process may have readied a thread meanwhile. A recording holds the state from that moment, so time
+            // must not pass between it and the thread's first instruction.
+            if (this->use_relative_time_ && this->external_state_changes_ == external_state_changes)
             {
                 this->idle_ticks_ += idle_advance;
                 if (this->virtual_time_limit_ticks_ && this->virtual_time_ticks() >= this->virtual_time_limit_ticks_)
@@ -1381,13 +1392,6 @@ namespace sogen
                     this->should_stop = true;
                 }
             }
-            else
-            {
-                this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
-            }
-
-            --this->idle_vcpus_;
-            lock.lock();
 
             this->drain_low_level_input();
 

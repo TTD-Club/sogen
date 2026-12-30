@@ -325,6 +325,7 @@ namespace sogen
 
         void initialize_process_manager();
         std::function<void()> external_state_change_callback_{};
+        uint64_t external_state_changes_{};
         std::function<void()> external_memory_write_callback_{};
         std::function<void(bool)> between_instructions_callback_{};
 
@@ -744,6 +745,7 @@ namespace sogen
 
         void note_external_state_change()
         {
+            ++this->external_state_changes_;
             if (this->external_state_change_callback_)
             {
                 this->external_state_change_callback_();
