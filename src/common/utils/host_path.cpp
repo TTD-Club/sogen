@@ -143,6 +143,14 @@ namespace sogen::utils
             ec.assign(static_cast<int>(GetLastError()), std::system_category());
         }
     }
+
+    std::filesystem::perms permissions(const std::filesystem::file_status& status)
+    {
+        using std::filesystem::perms;
+
+        const auto result = status.permissions();
+        return result == perms::unknown ? result : result | perms::owner_exec | perms::group_exec | perms::others_exec;
+    }
 #else
     std::filesystem::path canonical(const std::filesystem::path& path, std::error_code& ec)
     {
@@ -157,6 +165,11 @@ namespace sogen::utils
     void rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec)
     {
         std::filesystem::rename(from, to, ec);
+    }
+
+    std::filesystem::perms permissions(const std::filesystem::file_status& status)
+    {
+        return status.permissions();
     }
 #endif
 }
