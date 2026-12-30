@@ -3105,11 +3105,67 @@ namespace sogen::ttd
         return std::span(reader.chunk_->events).subspan(static_cast<size_t>(first_number - chunks_[index].first_event));
     }
 
+    namespace
+    {
+        // Which bytes of memory were written, a bit each.
+        class written_memory
+        {
+          public:
+            void add(const uint64_t address, const uint64_t last)
+            {
+                visit_words(address, last, [&](const uint64_t page, const size_t word, const uint64_t mask) {
+                    const auto* index = this->page_index_.find(page);
+                    if (!index)
+                    {
+                        this->page_index_.set(page, this->pages_.size());
+                        this->pages_.emplace_back();
+                    }
+                    this->pages_[index ? static_cast<size_t>(*index) : this->pages_.size() - 1][word] |= mask;
+                    return false;
+                });
+            }
+
+            // The first written byte from `address` through `last`.
+            std::optional<uint64_t> find(const uint64_t address, const uint64_t last) const
+            {
+                std::optional<uint64_t> found{};
+                visit_words(address, last, [&](const uint64_t page, const size_t word, const uint64_t mask) {
+                    const auto* index = this->page_index_.find(page);
+                    const auto written = index ? this->pages_[static_cast<size_t>(*index)][word] & mask : 0;
+                    if (written)
+                    {
+                        found = page * page_size + word * 64 + static_cast<uint64_t>(std::countr_zero(written));
+                    }
+                    return written != 0;
+                });
+                return found;
+            }
+
+          private:
+            // Few pages, but each is found for many events.
+            std::vector<std::array<uint64_t, page_size / 64>> pages_{};
+            flat_map page_index_{};
+
+            // Calls visit(page number, word in the page, mask of the bytes) in address order until it returns true.
+            template <typename Visit>
+            static void visit_words(const uint64_t address, const uint64_t last, const Visit& visit)
+            {
+                for (auto word = address / 64;; ++word)
+                {
+                    const auto first_bit = word == address / 64 ? address % 64 : 0;
+                    const auto last_bit = word == last / 64 ? last % 64 : 63;
+                    const auto mask = (~uint64_t{0} << first_bit) & (~uint64_t{0} >> (63 - last_bit));
+                    if (visit(word / (page_size / 64), static_cast<size_t>(word % (page_size / 64)), mask) || word == last / 64)
+                    {
+                        return;
+                    }
+                }
+            }
+        };
+    }
+
     std::vector<self_modifying_hit> trace::self_modifying_code(const operation_control& control)
     {
-        using written_bytes = std::array<uint64_t, page_size / 64>;
-        std::unordered_map<uint64_t, written_bytes> written{};
-
         struct pending_hit
         {
             access_event execution;
@@ -3117,11 +3173,7 @@ namespace sogen::ttd
             uint64_t count;
         };
 
-        const auto is_written = [&](const uint64_t address) {
-            const auto page = written.find(address / page_size);
-            return page != written.end() && (page->second[(address % page_size) / 64] & (uint64_t{1} << (address % 64)));
-        };
-
+        written_memory written{};
         std::map<uint64_t, pending_hit> hits{};
         event_reader reader(*this);
         const auto kinds = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::execute);
@@ -3139,33 +3191,27 @@ namespace sogen::ttd
                 continue;
             }
             const auto last = last_byte(event->address, event->size);
-            for (uint64_t address = event->address;; ++address)
+            if (event->kind == access_kind::write)
             {
-                if (event->kind == access_kind::write)
-                {
-                    written[address / page_size][(address % page_size) / 64] |= uint64_t{1} << (address % 64);
-                }
-                else if (is_written(address))
-                {
-                    auto [it, inserted] =
-                        hits.try_emplace(event->address, pending_hit{.execution = *event, .writer_number = 0, .count = 0});
-                    if (inserted)
-                    {
-                        const auto writer = latest_write_to_byte(address / page_size, address, 0, reader.last_number());
-                        if (!writer)
-                        {
-                            throw std::runtime_error("TTD index is missing a recorded write");
-                        }
-                        it->second.writer_number = *writer;
-                    }
-                    ++it->second.count;
-                    break;
-                }
-                if (address == last)
-                {
-                    break;
-                }
+                written.add(event->address, last);
+                continue;
             }
+            const auto address = written.find(event->address, last);
+            if (!address)
+            {
+                continue;
+            }
+            auto [it, inserted] = hits.try_emplace(event->address, pending_hit{.execution = *event, .writer_number = 0, .count = 0});
+            if (inserted)
+            {
+                const auto writer = latest_write_to_byte(*address / page_size, *address, 0, reader.last_number());
+                if (!writer)
+                {
+                    throw std::runtime_error("TTD index is missing a recorded write");
+                }
+                it->second.writer_number = *writer;
+            }
+            ++it->second.count;
         }
         std::vector<self_modifying_hit> result{};
         result.reserve(hits.size());
