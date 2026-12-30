@@ -158,22 +158,24 @@ namespace sogen::ttd
 
             uint8_t byte()
             {
-                return static_cast<uint8_t>(this->bytes(1)[0]);
+                if (this->done())
+                {
+                    throw std::runtime_error("Truncated TTD event chunk");
+                }
+                return static_cast<uint8_t>(this->data_[this->offset_++]);
             }
 
             uint64_t varint()
             {
-                uint64_t value = 0;
-                for (unsigned shift = 0; shift < 64; shift += 7)
+                if (this->offset_ < this->data_.size())
                 {
-                    const auto next = this->byte();
-                    value |= static_cast<uint64_t>(next & 0x7F) << shift;
-                    if (!(next & 0x80))
+                    if (const auto first = static_cast<uint8_t>(this->data_[this->offset_]); first < 0x80)
                     {
-                        return value;
+                        ++this->offset_;
+                        return first;
                     }
                 }
-                throw std::runtime_error("Invalid TTD event chunk varint");
+                return this->long_varint();
             }
 
             std::span<const std::byte> bytes(const uint64_t count)
@@ -203,8 +205,38 @@ namespace sogen::ttd
             }
 
           private:
+            static constexpr size_t max_varint_size = 10;
+
             std::span<const std::byte> data_{};
             size_t offset_{};
+
+            uint64_t long_varint()
+            {
+                if (this->data_.size() - this->offset_ < max_varint_size)
+                {
+                    return read_varint([this] { return this->byte(); });
+                }
+                const auto* next = this->data_.data() + this->offset_;
+                const auto value = read_varint([&next] { return static_cast<uint8_t>(*next++); });
+                this->offset_ = static_cast<size_t>(next - this->data_.data());
+                return value;
+            }
+
+            template <typename NextByte>
+            static uint64_t read_varint(const NextByte& next_byte)
+            {
+                uint64_t value = 0;
+                for (unsigned shift = 0; shift < 64; shift += 7)
+                {
+                    const auto next = next_byte();
+                    value |= static_cast<uint64_t>(next & 0x7F) << shift;
+                    if (!(next & 0x80))
+                    {
+                        return value;
+                    }
+                }
+                throw std::runtime_error("Invalid TTD event chunk varint");
+            }
         };
 
         void put_text(std::vector<std::byte>& output, const std::string_view text)
@@ -310,6 +342,28 @@ namespace sogen::ttd
             uint64_t block{};
         };
 
+        // memcpy, inlined for the sizes most accesses have.
+        void copy_small(std::byte* target, const std::byte* source, const size_t size)
+        {
+            switch (size)
+            {
+            case 1:
+                *target = *source;
+                break;
+            case 4:
+                memcpy(target, source, 4);
+                break;
+            case 8:
+                memcpy(target, source, 8);
+                break;
+            default:
+                if (size)
+                {
+                    memcpy(target, source, size);
+                }
+            }
+        }
+
         // Resolves `size` bytes of a bulk block.
         using bulk_bytes = std::function<std::span<const std::byte>(const bulk_reference& reference, uint64_t size)>;
 
@@ -325,7 +379,7 @@ namespace sogen::ttd
                     auto& page = this->page_at(address);
                     const auto offset = static_cast<size_t>(address % known_page_size);
                     const auto count = std::min(data.size(), known_page_size - offset);
-                    memcpy(page.bytes.data() + offset, data.data(), count);
+                    copy_small(page.bytes.data() + offset, data.data(), count);
                     page.mark_valid(offset, count);
                     address += count;
                     data = data.subspan(count);
@@ -360,7 +414,7 @@ namespace sogen::ttd
                     {
                         return this->load_slow(address, output, resolve);
                     }
-                    memcpy(output.data(), page->bytes.data() + offset, count);
+                    copy_small(output.data(), page->bytes.data() + offset, count);
                     address += count;
                     output = output.subspan(count);
                 }
@@ -453,23 +507,35 @@ namespace sogen::ttd
             std::vector<std::unique_ptr<page>> pages_{};
             // Index in pages_ by page number.
             flat_map page_index_{};
-            uint64_t last_number_{UINT64_MAX};
-            page* last_page_{};
+
+            struct recent_page
+            {
+                uint64_t number{UINT64_MAX};
+                page* memory{};
+            };
+
+            // The last page found for each value of the low bits of the page number.
+            std::array<recent_page, 64> recent_pages_{};
+
+            recent_page& recent(const uint64_t number)
+            {
+                return this->recent_pages_[static_cast<size_t>(number % 64)];
+            }
 
             page* find_page(const uint64_t address)
             {
                 const auto number = address / known_page_size;
-                if (number != this->last_number_)
+                auto& recent = this->recent(number);
+                if (number != recent.number)
                 {
                     const auto* index = this->page_index_.find(number);
                     if (!index)
                     {
                         return nullptr;
                     }
-                    this->last_number_ = number;
-                    this->last_page_ = this->pages_[static_cast<size_t>(*index)].get();
+                    recent = {.number = number, .memory = this->pages_[static_cast<size_t>(*index)].get()};
                 }
-                return this->last_page_;
+                return recent.memory;
             }
 
             page& page_at(const uint64_t address)
@@ -480,10 +546,9 @@ namespace sogen::ttd
                 }
                 const auto number = address / known_page_size;
                 this->page_index_.set(number, this->pages_.size());
-                this->pages_.push_back(std::make_unique_for_overwrite<page>());
-                this->last_number_ = number;
-                this->last_page_ = this->pages_.back().get();
-                return *this->last_page_;
+                auto& added = *this->pages_.emplace_back(std::make_unique_for_overwrite<page>());
+                this->recent(number) = {.number = number, .memory = &added};
+                return added;
             }
         };
 
@@ -714,87 +779,164 @@ namespace sogen::ttd
         return raw;
     }
 
-    decoded_chunk decode_chunk(const std::span<const std::byte> compressed, const std::span<const code_entry> code,
-                               const bulk_resolver& bulk, const bool with_data)
+    namespace
     {
-        bulk_cursor cursor(bulk);
-        const bulk_bytes resolve_bulk = [&cursor](const bulk_reference& reference, const uint64_t size) {
-            return cursor.data(reference, size);
+        // What the decoder knows about an instruction address: its latest code entry and the latest address each kind of
+        // access from there had. This is the predictor's code_at and last_address_at, keyed so that most events need no
+        // hash lookup: execution mostly continues where it did the last time, and accesses belong to the last execution.
+        struct known_instruction
+        {
+            uint64_t address{};
+            uint64_t size{};
+            std::array<uint8_t, inline_data_limit> bytes{};
+            std::array<uint64_t, 4> last_addresses{};
+            size_t next{};
+            uint32_t accessed_kinds{};
+            bool has_code{};
         };
-        const auto raw = utils::compression::zstd::decompress(compressed);
-        chunk_header header{};
-        if (raw.size() < sizeof(header))
-        {
-            throw std::runtime_error("Truncated TTD event chunk");
-        }
-        memcpy(&header, raw.data(), sizeof(header));
-        std::span<const std::byte> rest = std::span(raw).subspan(sizeof(header));
-        std::array<stream_reader, stream_count> streams{};
-        for (size_t i = 0; i < stream_count; ++i)
-        {
-            if (header.stream_sizes[i] > rest.size())
-            {
-                throw std::runtime_error("Invalid TTD event chunk");
-            }
-            streams[i] = stream_reader(rest.first(static_cast<size_t>(header.stream_sizes[i])));
-            rest = rest.subspan(static_cast<size_t>(header.stream_sizes[i]));
-        }
-        if (!rest.empty() || header.event_count != header.stream_sizes[tag_stream])
-        {
-            throw std::runtime_error("Invalid TTD event chunk");
-        }
 
-        decoded_chunk chunk{};
-        chunk.events.resize(static_cast<size_t>(header.event_count));
-        predictor state{};
-        for (auto& event : chunk.events)
+        class instruction_table
         {
-            const auto tag = streams[tag_stream].byte();
-            const auto kind = static_cast<uint8_t>(tag & tag_kind_mask);
-            if (!valid_kind(kind) || (tag & ~(tag_kind_mask | tag_irregular_step | tag_extra)))
+          public:
+            instruction_table()
             {
-                throw std::runtime_error("Invalid TTD event tag");
+                this->add(0);
             }
-            event.kind = static_cast<access_kind>(kind);
-            const auto execute = event.kind == access_kind::execute;
-            event.step = state.step + ((tag & tag_irregular_step) ? streams[step_stream].varint() : regular_step_delta(event.kind));
-            state.step = event.step;
 
-            if (execute)
+            known_instruction& execute(const uint64_t address)
             {
-                event.ip = state.next_ip + unzigzag(streams[ip_stream].varint());
-                event.address = event.ip + unzigzag(streams[address_stream].varint());
-                uint64_t id{};
-                if (tag & tag_extra)
+                const auto expected = this->entries_[this->current_].next;
+                if (this->entries_[expected].address == address)
                 {
-                    id = state.next_code + unzigzag(streams[code_stream].varint());
-                    state.code_at.set(event.address, id);
-                    state.next_code = id + 1;
+                    this->current_ = expected;
                 }
                 else
                 {
-                    const auto* known = state.code_at.find(event.address);
-                    if (!known)
+                    const auto index = this->index_of(address);
+                    this->entries_[this->current_].next = index;
+                    this->current_ = index;
+                }
+                return this->entries_[this->current_];
+            }
+
+            known_instruction& at(const uint64_t address)
+            {
+                auto& current = this->entries_[this->current_];
+                return current.address == address ? current : this->entries_[this->index_of(address)];
+            }
+
+          private:
+            std::vector<known_instruction> entries_{};
+            flat_map index_{};
+            size_t current_{};
+
+            size_t add(const uint64_t address)
+            {
+                const auto index = this->entries_.size();
+                this->entries_.push_back({.address = address});
+                this->index_.set(address, index);
+                return index;
+            }
+
+            size_t index_of(const uint64_t address)
+            {
+                const auto* index = this->index_.find(address);
+                return index ? static_cast<size_t>(*index) : this->add(address);
+            }
+        };
+
+        std::array<stream_reader, stream_count> open_chunk(const std::span<const std::byte> raw)
+        {
+            chunk_header header{};
+            if (raw.size() < sizeof(header))
+            {
+                throw std::runtime_error("Truncated TTD event chunk");
+            }
+            memcpy(&header, raw.data(), sizeof(header));
+            auto rest = raw.subspan(sizeof(header));
+            std::array<stream_reader, stream_count> streams{};
+            for (size_t i = 0; i < stream_count; ++i)
+            {
+                if (header.stream_sizes[i] > rest.size())
+                {
+                    throw std::runtime_error("Invalid TTD event chunk");
+                }
+                streams[i] = stream_reader(rest.first(static_cast<size_t>(header.stream_sizes[i])));
+                rest = rest.subspan(static_cast<size_t>(header.stream_sizes[i]));
+            }
+            if (!rest.empty() || header.event_count != header.stream_sizes[tag_stream])
+            {
+                throw std::runtime_error("Invalid TTD event chunk");
+            }
+            return streams;
+        }
+
+        // Decodes every event into the element `output.next()` returns, then calls `output.done()`.
+        template <typename Output>
+        void decode_events(std::array<stream_reader, stream_count>& streams, const std::span<const code_entry> code,
+                           const bulk_resolver& bulk, const bool with_data, Output& output)
+        {
+            bulk_cursor cursor(bulk);
+            const bulk_bytes resolve_bulk = [&cursor](const bulk_reference& reference, const uint64_t size) {
+                return cursor.data(reference, size);
+            };
+            instruction_table instructions{};
+            predictor state{};
+            for (auto remaining = streams[tag_stream].size(); remaining; --remaining)
+            {
+                access_event& event = output.next();
+                const auto tag = streams[tag_stream].byte();
+                const auto kind = static_cast<uint8_t>(tag & tag_kind_mask);
+                if (!valid_kind(kind) || (tag & ~(tag_kind_mask | tag_irregular_step | tag_extra)))
+                {
+                    throw std::runtime_error("Invalid TTD event tag");
+                }
+                event.kind = static_cast<access_kind>(kind);
+                const auto execute = event.kind == access_kind::execute;
+                state.step += (tag & tag_irregular_step) ? streams[step_stream].varint() : regular_step_delta(event.kind);
+                event.step = state.step;
+
+                if (execute)
+                {
+                    event.ip = state.next_ip + unzigzag(streams[ip_stream].varint());
+                    event.address = event.ip + unzigzag(streams[address_stream].varint());
+                    auto& instruction = instructions.execute(event.address);
+                    if (tag & tag_extra)
+                    {
+                        const auto id = state.next_code + unzigzag(streams[code_stream].varint());
+                        state.next_code = id + 1;
+                        if (id >= code.size() || code[static_cast<size_t>(id)].address != event.address)
+                        {
+                            throw std::runtime_error("Invalid TTD code entry reference");
+                        }
+                        instruction.size = code[static_cast<size_t>(id)].size;
+                        instruction.bytes = code[static_cast<size_t>(id)].bytes;
+                        instruction.has_code = true;
+                    }
+                    else if (!instruction.has_code)
                     {
                         throw std::runtime_error("TTD execute event has no code entry");
                     }
-                    id = *known;
+                    event.size = instruction.size;
+                    event.payload = instruction.bytes;
+                    state.next_ip = event.ip + event.size;
+                    state.ip = event.ip;
+                    output.done();
+                    continue;
                 }
-                if (id >= code.size() || code[static_cast<size_t>(id)].address != event.address)
-                {
-                    throw std::runtime_error("Invalid TTD code entry reference");
-                }
-                event.size = code[static_cast<size_t>(id)].size;
-                event.payload = code[static_cast<size_t>(id)].bytes;
-                state.next_ip = event.ip + event.size;
-            }
-            else
-            {
+
                 event.ip = state.ip + unzigzag(streams[ip_stream].varint());
-                event.address = state.address_base(event) + unzigzag(streams[address_stream].varint());
+                state.ip = event.ip;
+                auto& instruction = instructions.at(event.ip);
+                auto& last_address_of_kind = state.last_address_of_kind[kind];
+                auto& last_address_here = instruction.last_addresses[static_cast<size_t>(std::countr_zero(kind))];
+                const auto address_base = (instruction.accessed_kinds & kind) ? last_address_here : last_address_of_kind;
+                event.address = address_base + unzigzag(streams[address_stream].varint());
+                instruction.accessed_kinds |= kind;
+                last_address_here = event.address;
+                last_address_of_kind = event.address;
                 event.size = streams[size_stream].varint();
-                std::span<const std::byte> data{};
-                const auto output = std::as_writable_bytes(std::span(event.payload));
+                event.payload = {};
                 if (event.size > inline_data_limit)
                 {
                     if (tag & tag_extra)
@@ -809,41 +951,103 @@ namespace sogen::ttd
                     memcpy(event.payload.data() + sizeof(reference.offset), &reference.block, sizeof(reference.block));
                     if (with_data)
                     {
-                        state.remember_deferred_access(event, reference);
+                        state.memory.store_deferred(event.address, event.size, reference);
                     }
-                    else
-                    {
-                        state.remember_access(event, {});
-                    }
-                    state.ip = event.ip;
+                    output.done();
                     continue;
                 }
+
+                const auto data = std::as_writable_bytes(std::span(event.payload)).first(static_cast<size_t>(event.size));
                 if (tag & tag_extra)
                 {
-                    if (event.kind != access_kind::read ||
-                        (with_data && !state.memory.load(event.address, output.first(static_cast<size_t>(event.size)), &resolve_bulk)))
+                    if (event.kind != access_kind::read || (with_data && !state.memory.load(event.address, data, &resolve_bulk)))
                     {
                         throw std::runtime_error("Invalid TTD known-value read");
                     }
-                    data = output.first(static_cast<size_t>(event.size));
                 }
                 else
                 {
-                    data = streams[data_stream].bytes(event.size);
-                    memcpy(event.payload.data(), data.data(), data.size());
+                    copy_small(data.data(), streams[data_stream].bytes(event.size).data(), data.size());
                 }
-                state.remember_access(event, with_data ? data : std::span<const std::byte>{});
+                if (with_data)
+                {
+                    state.memory.store(event.address, data);
+                }
+                output.done();
             }
-            state.ip = event.ip;
-        }
-        for (const auto& reader : streams)
-        {
-            if (!reader.done())
+            for (const auto& reader : streams)
             {
-                throw std::runtime_error("Invalid TTD event chunk");
+                if (!reader.done())
+                {
+                    throw std::runtime_error("Invalid TTD event chunk");
+                }
             }
         }
-        return chunk;
+    }
+
+    decoded_chunk decode_chunk(const std::span<const std::byte> compressed, const std::span<const code_entry> code,
+                               const bulk_resolver& bulk, const bool with_data, decoded_chunk reuse)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        auto streams = open_chunk(raw);
+        reuse.events.resize(streams[tag_stream].size());
+
+        struct
+        {
+            access_event* event{};
+
+            access_event& next() const
+            {
+                return *this->event;
+            }
+
+            void done()
+            {
+                ++this->event;
+            }
+        } output{.event = reuse.events.data()};
+
+        decode_events(streams, code, bulk, with_data, output);
+        return reuse;
+    }
+
+    std::vector<access_event> decode_matching_events(const std::span<const std::byte> compressed, const std::span<const code_entry> code,
+                                                     const bulk_resolver& bulk, const bool with_data, const uint64_t event_count,
+                                                     const uint64_t first, const uint64_t end, const event_filter& filter)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        auto streams = open_chunk(raw);
+
+        struct
+        {
+            const event_filter& filter;
+            uint64_t first{};
+            uint64_t end{};
+            uint64_t index{};
+            access_event event{};
+            std::vector<access_event> found{};
+
+            access_event& next()
+            {
+                return this->event;
+            }
+
+            void done()
+            {
+                if (this->index >= this->first && this->index < this->end && this->filter.matches(this->event))
+                {
+                    this->found.push_back(this->event);
+                }
+                ++this->index;
+            }
+        } output{.filter = filter, .first = first, .end = end};
+
+        decode_events(streams, code, bulk, with_data, output);
+        if (output.index != event_count)
+        {
+            throw std::runtime_error("Invalid TTD event chunk");
+        }
+        return std::move(output.found);
     }
 
     std::vector<std::byte> encode_page_block(const std::span<const page_entry> entries)
