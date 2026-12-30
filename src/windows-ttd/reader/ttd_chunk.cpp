@@ -2136,50 +2136,68 @@ namespace sogen::ttd
         return encoded;
     }
 
-    page_checkpoint decode_page_checkpoint(const std::span<const std::byte> encoded, const std::span<const std::byte> base_objects,
-                                           const std::span<const std::byte> bulk_reference)
+    namespace
     {
-        constexpr size_t checkpoint_page_size = 4096;
-        uint64_t objects_size{};
-        if (encoded.size() < sizeof(objects_size))
+        // The objects frame and the pages frame of a page checkpoint.
+        std::pair<std::span<const std::byte>, std::span<const std::byte>> page_checkpoint_frames(const std::span<const std::byte> encoded)
         {
-            throw std::runtime_error("Invalid TTD page checkpoint");
+            uint64_t objects_size{};
+            if (encoded.size() < sizeof(objects_size))
+            {
+                throw std::runtime_error("Invalid TTD page checkpoint");
+            }
+            memcpy(&objects_size, encoded.data(), sizeof(objects_size));
+            const auto frames = encoded.subspan(sizeof(objects_size));
+            if (objects_size > frames.size())
+            {
+                throw std::runtime_error("Invalid TTD page checkpoint");
+            }
+            return {frames.first(static_cast<size_t>(objects_size)), frames.subspan(static_cast<size_t>(objects_size))};
         }
-        memcpy(&objects_size, encoded.data(), sizeof(objects_size));
-        if (objects_size > encoded.size() - sizeof(objects_size))
-        {
-            throw std::runtime_error("Invalid TTD page checkpoint");
-        }
-        const auto objects = encoded.subspan(sizeof(objects_size), static_cast<size_t>(objects_size));
-        const auto pages = encoded.subspan(sizeof(objects_size) + static_cast<size_t>(objects_size));
+    }
 
-        page_checkpoint checkpoint{.objects = utils::compression::zstd::decompress_with_reference(objects, base_objects)};
-        const auto raw = bulk_reference.empty() ? utils::compression::zstd::decompress(pages)
-                                                : utils::compression::zstd::decompress_with_reference(pages, bulk_reference);
-        if (checkpoint.objects.empty() || raw.empty())
+    std::vector<std::byte> decode_page_checkpoint_objects(const std::span<const std::byte> encoded,
+                                                          const std::span<const std::byte> base_objects)
+    {
+        auto objects = utils::compression::zstd::decompress_with_reference(page_checkpoint_frames(encoded).first, base_objects);
+        if (objects.empty())
         {
             throw std::runtime_error("Cannot decompress TTD page checkpoint");
         }
-        stream_reader reader(raw);
+        return objects;
+    }
+
+    checkpoint_page_contents decode_page_checkpoint_contents(const std::span<const std::byte> encoded,
+                                                             const std::span<const std::byte> bulk_reference)
+    {
+        constexpr size_t checkpoint_page_size = 4096;
+        const auto compressed = page_checkpoint_frames(encoded).second;
+        checkpoint_page_contents decoded{.frame = bulk_reference.empty()
+                                                      ? utils::compression::zstd::decompress(compressed)
+                                                      : utils::compression::zstd::decompress_with_reference(compressed, bulk_reference)};
+        if (decoded.frame.empty())
+        {
+            throw std::runtime_error("Cannot decompress TTD page checkpoint");
+        }
+        stream_reader reader(decoded.frame);
         const auto count = reader.varint();
-        if (count > raw.size() / checkpoint_page_size)
+        if (count > decoded.frame.size() / checkpoint_page_size)
         {
             throw std::runtime_error("Invalid TTD page checkpoint");
         }
-        checkpoint.pages.resize(static_cast<size_t>(count));
+        decoded.pages.resize(static_cast<size_t>(count));
         uint64_t previous = 0;
-        for (auto& page : checkpoint.pages)
+        for (auto& page : decoded.pages)
         {
             page = previous + (reader.varint() * checkpoint_page_size);
             previous = page;
         }
-        const auto contents = reader.bytes(count * checkpoint_page_size);
+        (void)reader.bytes(count * checkpoint_page_size);
         if (!reader.done())
         {
             throw std::runtime_error("Invalid TTD page checkpoint");
         }
-        checkpoint.contents.assign(contents.begin(), contents.end());
-        return checkpoint;
+        return decoded;
     }
 
     std::vector<std::byte> encode_page_checkpoint_indices(const std::span<const uint64_t> indices)

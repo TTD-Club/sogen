@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #define XXH_INLINE_ALL
 #include <common/xxhash.h>
@@ -53,15 +54,12 @@ namespace sogen::ttd
             return magic[7] == '\0' ? first : (first * 10) + static_cast<uint32_t>(magic[7] - '0');
         }
 
-        // Consecutive page checkpoints applied to a full state (`base`, which must outlive it, with the memory manager's
-        // state at `base_memory_offset`). Each one decodes only its objects and pages; the state is built once, at the end.
-        struct page_chain;
-        std::shared_ptr<page_chain> start_page_chain(std::span<const std::byte> base, size_t base_memory_offset);
-        // Applies the next page checkpoint (`encoded`, whose objects hold the memory manager's state at `memory_offset`).
-        void apply_page_checkpoint(page_chain& chain, std::span<const std::byte> encoded, size_t memory_offset,
-                                   std::span<const std::byte> bulk_reference);
-        // The state of the last applied checkpoint, into `state`, whose allocation it reuses.
-        void finish_page_chain(const page_chain& chain, std::vector<std::byte>& state);
+        std::shared_ptr<const page_chain> start_page_chain(std::shared_ptr<const std::vector<std::byte>> state, size_t memory_offset);
+        std::shared_ptr<const page_chain> apply_page_checkpoint(const page_chain& before, std::span<const std::byte> encoded,
+                                                                size_t memory_offset, checkpoint_page_contents contents);
+        // The chain's whole state, into `state`, whose allocation it reuses.
+        void build_state(const page_chain& chain, std::vector<std::byte>& state);
+        std::vector<std::byte> joined(std::span<const bulk_block> blocks);
 
         // What an instruction does to control flow, from its bytes alone.
         struct branch_info
@@ -274,9 +272,10 @@ namespace sogen::ttd
 
     trace::trace(const std::filesystem::path& path)
         : file_(path, std::ios::binary),
+          read_ahead_file_(path, std::ios::binary),
           path_(path)
     {
-        if (!file_)
+        if (!file_ || !read_ahead_file_)
         {
             throw std::runtime_error("Cannot open TTD trace: " + path.string());
         }
@@ -907,17 +906,157 @@ namespace sogen::ttd
         }
     }
 
+    namespace
+    {
+        std::vector<std::byte> read_file_bytes(std::ifstream& file, const uint64_t offset, const uint64_t size)
+        {
+            std::vector<std::byte> bytes(static_cast<size_t>(size));
+            file.clear();
+            file.seekg(static_cast<std::streamoff>(offset));
+            file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!file)
+            {
+                throw std::runtime_error("Truncated TTD trace");
+            }
+            return bytes;
+        }
+    }
+
     std::vector<std::byte> trace::read_bytes(const uint64_t offset, const uint64_t size)
     {
-        std::vector<std::byte> bytes(static_cast<size_t>(size));
-        file_.clear();
-        file_.seekg(static_cast<std::streamoff>(offset));
-        file_.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!file_)
+        return read_file_bytes(file_, offset, size);
+    }
+
+    // Reads the file through a stream of its own, as its threads run while the trace uses its stream.
+    class chunk_read_ahead
+    {
+      public:
+        chunk_read_ahead(std::ifstream file, const std::span<const chunk_entry> chunks, const std::span<const code_entry> code,
+                         const std::span<const bulk_entry> bulk_table, const bool filtered_bulk)
+            : file_(std::move(file)),
+              chunks_(chunks),
+              code_(code),
+              bulk_table_(bulk_table),
+              filtered_bulk_(filtered_bulk)
         {
-            throw std::runtime_error("Truncated TTD trace");
         }
-        return bytes;
+
+        void stop()
+        {
+            decoding_.clear();
+            end_ = 0;
+        }
+
+        // Reads ahead up to `end`, exclusive, whenever advance is called.
+        void start(const uint32_t end)
+        {
+            stop();
+            end_ = end;
+        }
+
+        // Starts decoding the chunks from `next` on that are neither being decoded nor `cached`.
+        void advance(const uint32_t next, const std::function<bool(uint32_t)>& cached)
+        {
+            constexpr uint32_t distance = 3;
+            for (auto index = next; index < end_ && index - next < distance; ++index)
+            {
+                if (!decoding_.contains(index) && !cached(index))
+                {
+                    decoding_.emplace(index, utils::background_task([this, index] { return decode(index); }));
+                }
+            }
+        }
+
+        std::optional<decoded_chunk> take(const uint32_t index)
+        {
+            auto entry = decoding_.extract(index);
+            return entry ? std::optional(entry.mapped().get()) : std::nullopt;
+        }
+
+      private:
+        std::mutex mutex_{};
+        std::ifstream file_;
+        std::span<const chunk_entry> chunks_{};
+        std::span<const code_entry> code_{};
+        std::span<const bulk_entry> bulk_table_{};
+        bool filtered_bulk_{};
+        // The last block used: neighbouring chunks often share it.
+        std::pair<uint64_t, bulk_block> bulk_{};
+        uint32_t end_{};
+        // Last, so that its threads end before what they use does.
+        std::map<uint32_t, utils::background_task<decoded_chunk>> decoding_{};
+
+        std::vector<std::byte> read(const uint64_t offset, const uint64_t size)
+        {
+            return read_file_bytes(file_, offset, size);
+        }
+
+        bulk_block bulk(const uint64_t index)
+        {
+            const std::scoped_lock lock{mutex_};
+            if (!bulk_.second || bulk_.first != index)
+            {
+                if (index >= bulk_table_.size())
+                {
+                    throw std::runtime_error("Invalid TTD bulk block reference");
+                }
+                const auto& entry = bulk_table_[static_cast<size_t>(index)];
+                auto block = std::make_shared<std::vector<std::byte>>();
+                if (entry.size)
+                {
+                    *block = decode_bulk_block(read(entry.offset, entry.size), filtered_bulk_);
+                    if (block->empty())
+                    {
+                        throw std::runtime_error("Cannot decompress TTD bulk block");
+                    }
+                }
+                bulk_ = {index, std::move(block)};
+            }
+            return bulk_.second;
+        }
+
+        decoded_chunk decode(const uint32_t index)
+        {
+            const auto& entry = chunks_[index];
+            const auto compressed = [&] {
+                const std::scoped_lock lock{mutex_};
+                return read(entry.offset, entry.size);
+            }();
+            return decode_chunk(compressed, code_, [this](const uint64_t block) { return bulk(block); });
+        }
+    };
+
+    void trace::read_ahead(const uint64_t first, const uint64_t last)
+    {
+        if (!this->chunked() || chunks_.empty())
+        {
+            return;
+        }
+        const auto chunk_after = [this](const uint64_t step) {
+            return static_cast<uint32_t>(
+                std::ranges::partition_point(chunks_, [&](const chunk_entry& entry) { return entry.last_step <= step; }) - chunks_.begin());
+        };
+        if (!chunk_read_ahead_)
+        {
+            chunk_read_ahead_ = std::make_shared<chunk_read_ahead>(std::move(read_ahead_file_), chunks_, code_, bulk_table_, version_ >= 8);
+        }
+        chunk_read_ahead_->start(std::min(chunk_after(last) + 1, static_cast<uint32_t>(chunks_.size())));
+        advance_read_ahead(chunk_after(first));
+    }
+
+    void trace::advance_read_ahead(const uint32_t next)
+    {
+        chunk_read_ahead_->advance(next, [this](const uint32_t index) {
+            return std::ranges::find(chunk_cache_, index, &cached_chunk::index) != chunk_cache_.end();
+        });
+    }
+
+    void trace::stop_reading_ahead()
+    {
+        if (chunk_read_ahead_)
+        {
+            chunk_read_ahead_->stop();
+        }
     }
 
     std::shared_ptr<const decoded_chunk> trace::cached_chunk_at(const uint32_t index)
@@ -959,9 +1098,17 @@ namespace sogen::ttd
             return cached;
         }
         const auto& entry = chunks_.at(index);
-        auto decoded = std::make_shared<decoded_chunk>(decode_chunk(
-            read_bytes(entry.offset, entry.size), code_, [this](const uint64_t block) { return bulk(block); }, true,
-            make_chunk_room(entry.event_count)));
+        auto ahead = chunk_read_ahead_ ? chunk_read_ahead_->take(index) : std::nullopt;
+        if (chunk_read_ahead_)
+        {
+            advance_read_ahead(index + 1);
+        }
+        auto reuse = make_chunk_room(entry.event_count);
+        auto decoded =
+            std::make_shared<decoded_chunk>(ahead ? std::move(*ahead)
+                                                  : decode_chunk(
+                                                        read_bytes(entry.offset, entry.size), code_,
+                                                        [this](const uint64_t block) { return bulk(block); }, true, std::move(reuse)));
         if (decoded->events.size() != entry.event_count)
         {
             throw std::runtime_error("Invalid TTD event chunk");
@@ -1200,6 +1347,7 @@ namespace sogen::ttd
         checkpoint_cache_size_ = std::max<size_t>(count, 1);
         trim_checkpoints(state_cache_, checkpoint_cache_size_);
         trim_checkpoints(checkpoint_memory_cache_, checkpoint_cache_size_);
+        trim_page_chains();
     }
 
     std::shared_ptr<const std::vector<std::byte>> trace::checkpoint_state_at(const uint64_t index)
@@ -1212,6 +1360,17 @@ namespace sogen::ttd
         if (auto cached = cached_checkpoint(state_cache_, index))
         {
             return cached;
+        }
+        if (is_page_checkpoint(index))
+        {
+            if (const auto pages = checkpoint_pages_at(index))
+            {
+                std::vector<std::byte> state{};
+                build_state(*pages, state);
+                auto built = std::make_shared<const std::vector<std::byte>>(std::move(state));
+                cache_checkpoint(state_cache_, index, built, checkpoint_cache_size_);
+                return built;
+            }
         }
 
         // The chain of deltas back to a full state, or to the nearest state in the cache.
@@ -1231,32 +1390,21 @@ namespace sogen::ttd
         // A delta's reference is its base state followed by the bulk blocks in between. Each restored state is
         // decompressed with room for the next delta's blocks, so they can be appended in place instead of copying the
         // state into a new reference buffer.
-        const auto referenced_blocks = [this](const uint64_t current) {
-            const auto base = checkpoints_.at(static_cast<size_t>(current)).base;
-            if (base == no_base_checkpoint || current - base > bulk_reference_span)
-            {
-                return std::views::iota(uint64_t{0}, uint64_t{0});
-            }
-            return std::views::iota(base, current);
-        };
         // All deltas' blocks are decoded in parallel up front; decoding them one delta at a time took about half of a
         // restore.
         std::vector<uint64_t> needed{};
         for (const auto current : std::span(chain).first(chain.size() - (from_cache ? 1 : 0)))
         {
-            std::ranges::copy(referenced_blocks(current), std::back_inserter(needed));
+            std::ranges::copy(checkpoint_bulk_blocks(current), std::back_inserter(needed));
         }
         const auto decoded = bulk_blocks(needed);
         const auto blocks_between = [&](const uint64_t current) {
             std::vector<bulk_block> blocks{};
-            for (const auto block : referenced_blocks(current))
+            for (const auto block : checkpoint_bulk_blocks(current))
             {
                 blocks.push_back(decoded.at(block));
             }
             return blocks;
-        };
-        const auto is_page_checkpoint = [this](const uint64_t current) {
-            return !page_checkpoints_.empty() && page_checkpoints_[static_cast<size_t>(current)];
         };
         // A page checkpoint takes its blocks as a reference of their own.
         const auto appended_blocks = [&](const uint64_t current) {
@@ -1285,7 +1433,7 @@ namespace sogen::ttd
         std::vector<std::byte> next{};
         std::vector<bulk_block> between{};
         // Consecutive page checkpoints build the state once, after the last.
-        std::shared_ptr<page_chain> pages{};
+        std::shared_ptr<const page_chain> pages{};
         if (from_cache)
         {
             chain.pop_back();
@@ -1305,22 +1453,18 @@ namespace sogen::ttd
             chain.pop_back();
             if (is_page_checkpoint(current))
             {
-                std::vector<std::byte> reference{};
-                for (const auto& block : blocks_between(current))
-                {
-                    reference.insert(reference.end(), block->begin(), block->end());
-                }
                 if (!pages)
                 {
-                    pages = start_page_chain(state, static_cast<size_t>(checkpoint_memory_offsets_.at(static_cast<size_t>(entry.base))));
+                    pages = start_page_chain(std::make_shared<const std::vector<std::byte>>(std::exchange(state, {})),
+                                             static_cast<size_t>(checkpoint_memory_offsets_.at(static_cast<size_t>(entry.base))));
                 }
-                apply_page_checkpoint(*pages, compressed, static_cast<size_t>(checkpoint_memory_offsets_.at(static_cast<size_t>(current))),
-                                      reference);
+                pages = apply_page_checkpoint(*pages, compressed,
+                                              static_cast<size_t>(checkpoint_memory_offsets_.at(static_cast<size_t>(current))),
+                                              decode_page_checkpoint_contents(compressed, joined(blocks_between(current))));
                 if (chain.empty() || !is_page_checkpoint(chain.back()))
                 {
-                    finish_page_chain(*pages, next);
+                    build_state(*pages, state);
                     pages.reset();
-                    std::swap(state, next);
                 }
                 between = chain.empty() ? std::vector<bulk_block>{} : appended_blocks(chain.back());
                 continue;
@@ -2723,30 +2867,12 @@ namespace sogen::ttd
             return ranges;
         }
 
-        struct page_chain
+        // Where a page's contents are, null for a page of zeros.
+        struct page_source
         {
-            std::span<const std::byte> base{};
-            std::map<uint64_t, std::pair<uint64_t, size_t>> base_ranges{};
-            // The last applied checkpoint's state without memory contents, and its memory layout.
-            std::vector<std::byte> objects{};
-            memory_layout layout{};
-            // The applied checkpoints' page contents.
-            std::vector<std::vector<std::byte>> contents{};
-            // The pages that differ from the base: their contents, or null for a page of zeros.
-            std::unordered_map<uint64_t, const std::byte*> pages{};
+            uint64_t address{};
+            const std::byte* contents{};
         };
-
-        std::shared_ptr<page_chain> start_page_chain(const std::span<const std::byte> base, const size_t base_memory_offset)
-        {
-            auto chain = std::make_shared<page_chain>();
-            chain->base = base;
-            chain->layout = parse_memory_layout(base, base_memory_offset, true);
-            chain->base_ranges = parse_checkpoint_memory(base, base_memory_offset, true);
-            const auto contents_end = chain->layout.end + chain->layout.contents_size();
-            chain->objects.assign(base.begin(), base.begin() + static_cast<ptrdiff_t>(chain->layout.end));
-            chain->objects.insert(chain->objects.end(), base.begin() + static_cast<ptrdiff_t>(contents_end), base.end());
-            return chain;
-        }
 
         // The committed memory with contents (not MMIO) in `after` but not in `before`, as sorted [start, end) ranges.
         std::vector<std::pair<uint64_t, uint64_t>> newly_committed(const memory_layout& before, const memory_layout& after)
@@ -2789,95 +2915,336 @@ namespace sogen::ttd
             return result;
         }
 
-        void apply_page_checkpoint(page_chain& chain, const std::span<const std::byte> encoded, const size_t memory_offset,
-                                   const std::span<const std::byte> bulk_reference)
+        // The pages of `pages`, sorted by address, over those of `before`; the later of two entries for one page counts.
+        std::vector<page_source> merge_pages(const std::vector<page_source>& before, std::vector<page_source> pages)
         {
-            auto checkpoint = decode_page_checkpoint(encoded, chain.objects, bulk_reference);
-            auto layout = parse_memory_layout(checkpoint.objects, memory_offset, true);
-            // A page committed since the previous checkpoint holds zeros unless the checkpoint stores it.
-            for (const auto& [start, end] : newly_committed(chain.layout, layout))
+            std::ranges::stable_sort(pages, {}, &page_source::address);
+            std::vector<page_source> merged{};
+            merged.reserve(before.size() + pages.size());
+            auto old = before.begin();
+            for (const auto& page : pages)
             {
-                for (auto page = start; page < end; page += page_size)
+                while (old != before.end() && old->address < page.address)
                 {
-                    chain.pages[page] = nullptr;
+                    merged.push_back(*old++);
+                }
+                if (old != before.end() && old->address == page.address)
+                {
+                    ++old;
+                }
+                if (!merged.empty() && merged.back().address == page.address)
+                {
+                    merged.back() = page;
+                }
+                else
+                {
+                    merged.push_back(page);
                 }
             }
-            const auto& contents = chain.contents.emplace_back(std::move(checkpoint.contents));
-            for (size_t index = 0; index < checkpoint.pages.size(); ++index)
-            {
-                chain.pages[checkpoint.pages[index]] = contents.data() + (index * page_size);
-            }
-            chain.objects = std::move(checkpoint.objects);
-            chain.layout = std::move(layout);
+            merged.insert(merged.end(), old, before.end());
+            return merged;
         }
 
-        void finish_page_chain(const page_chain& chain, std::vector<std::byte>& state)
-        {
-            constexpr size_t no_contents = SIZE_MAX;
-            const auto& objects = chain.objects;
-            const auto& layout = chain.layout;
-            // Every byte is written below, so a reused allocation's old contents do not matter; a new one has slack for
-            // slowly growing states.
-            const auto state_size = objects.size() + layout.contents_size();
-            if (state.capacity() < state_size)
-            {
-                state = {};
-                state.reserve(state_size + state_size / 16);
-            }
-            state.resize(state_size);
-            memcpy(state.data(), objects.data(), layout.end);
-            auto* out = state.data() + layout.end;
+    }
 
+    // A full state, or page checkpoints applied to one. Each one adds only its objects and pages; the state is built on
+    // demand (build_state).
+    struct page_chain final : checkpoint_pages
+    {
+        std::shared_ptr<const std::vector<std::byte>> base{};
+        std::shared_ptr<const std::map<uint64_t, std::pair<uint64_t, size_t>>> base_ranges{};
+        // The state without memory contents, and its memory layout.
+        std::vector<std::byte> state_objects{};
+        memory_layout layout{};
+        // The layout's ranges with contents, by address.
+        std::vector<std::pair<uint64_t, uint64_t>> committed{};
+        // Keeps the contents of `pages` alive.
+        std::vector<std::shared_ptr<const checkpoint_page_contents>> contents{};
+        // The pages that differ from the base, by address.
+        std::vector<page_source> pages{};
+
+        std::span<const std::byte> objects() const override
+        {
+            return state_objects;
+        }
+
+        std::optional<const std::byte*> page(const uint64_t address) const override
+        {
+            const auto next = std::ranges::upper_bound(committed, address, {}, &std::pair<uint64_t, uint64_t>::first);
+            if (next == committed.begin() || address % page_size)
+            {
+                return std::nullopt;
+            }
+            const auto& [start, length] = *std::prev(next);
+            if (address - start >= length || length - (address - start) < page_size)
+            {
+                return std::nullopt;
+            }
+            return source(address, page_size);
+        }
+
+        // The `size` bytes (at most a page) at a committed page, null for zeros.
+        const std::byte* source(const uint64_t address, const size_t size) const
+        {
+            const auto changed = std::ranges::lower_bound(pages, address, {}, &page_source::address);
+            if (changed != pages.end() && changed->address == address)
+            {
+                return changed->contents;
+            }
             // Committed ranges are page-aligned, so a page lies in a single range of the base. A page that never
             // differed from the base stayed committed throughout, so the base has it.
-            const auto base_page = [&](const uint64_t address) -> const std::byte* {
-                auto range = chain.base_ranges.upper_bound(address);
-                if (range == chain.base_ranges.begin())
-                {
-                    return nullptr;
-                }
-                --range;
-                const auto& [length, offset] = range->second;
-                if (offset == no_contents || address - range->first >= length)
-                {
-                    return nullptr;
-                }
-                return chain.base.data() + offset + static_cast<size_t>(address - range->first);
-            };
+            constexpr size_t no_contents = SIZE_MAX;
+            auto range = base_ranges->upper_bound(address);
+            if (range == base_ranges->begin())
+            {
+                return nullptr;
+            }
+            --range;
+            const auto& [length, offset] = range->second;
+            const auto distance = address - range->first;
+            if (offset == no_contents || distance >= length)
+            {
+                return nullptr;
+            }
+            if (length - distance < size)
+            {
+                throw std::runtime_error("Invalid TTD page checkpoint");
+            }
+            return base->data() + offset + static_cast<size_t>(distance);
+        }
 
+        void set_objects(std::vector<std::byte> state, const size_t memory_offset)
+        {
+            state_objects = std::move(state);
+            layout = parse_memory_layout(state_objects, memory_offset, true);
+            committed.clear();
+            for (const auto& range : layout.committed)
+            {
+                if (!range.mmio && range.length)
+                {
+                    committed.emplace_back(range.address, range.length);
+                }
+            }
+            std::ranges::sort(committed);
+        }
+
+        size_t state_size() const
+        {
+            return state_objects.size() + layout.contents_size();
+        }
+
+        void build_state(std::vector<std::byte>& state) const
+        {
+            static constexpr std::array<std::byte, page_size> zeros{};
+            const auto size_needed = state_size();
+            state.clear();
+            if (state.capacity() < size_needed)
+            {
+                state = {};
+                // With slack for slowly growing states.
+                state.reserve(size_needed + size_needed / 16);
+            }
+            const auto contents_position = state_objects.begin() + static_cast<ptrdiff_t>(layout.end);
+            state.insert(state.end(), state_objects.begin(), contents_position);
             for (const auto& range : layout.committed)
             {
                 if (range.mmio)
                 {
                     continue;
                 }
-                *out++ = static_cast<std::byte>(static_cast<uint8_t>(range.length));
+                state.push_back(static_cast<std::byte>(static_cast<uint8_t>(range.length)));
                 for (uint64_t offset = 0; offset < range.length; offset += page_size)
                 {
-                    const auto address = range.address + offset;
                     const auto size = static_cast<size_t>(std::min(page_size, range.length - offset));
-                    const std::byte* source = nullptr;
-                    if (const auto changed = chain.pages.find(address); changed != chain.pages.end())
-                    {
-                        source = changed->second;
-                    }
-                    else
-                    {
-                        source = base_page(address);
-                    }
-                    if (source)
-                    {
-                        memcpy(out, source, size);
-                    }
-                    else
-                    {
-                        memset(out, 0, size);
-                    }
-                    out += size;
+                    const auto* bytes = source(range.address + offset, size);
+                    bytes = bytes ? bytes : zeros.data();
+                    state.insert(state.end(), bytes, bytes + size);
                 }
             }
-            memcpy(out, objects.data() + layout.end, objects.size() - layout.end);
+            state.insert(state.end(), contents_position, state_objects.end());
         }
+    };
+
+    namespace
+    {
+        // `state` is a full state with the memory manager's part at `memory_offset`.
+        std::shared_ptr<const page_chain> start_page_chain(std::shared_ptr<const std::vector<std::byte>> state, const size_t memory_offset)
+        {
+            auto chain = std::make_shared<page_chain>();
+            const auto layout = parse_memory_layout(*state, memory_offset, true);
+            chain->base_ranges = std::make_shared<const std::map<uint64_t, std::pair<uint64_t, size_t>>>(
+                parse_checkpoint_memory(*state, memory_offset, true));
+            const auto contents_begin = state->begin() + static_cast<ptrdiff_t>(layout.end);
+            const auto contents_end = contents_begin + static_cast<ptrdiff_t>(layout.contents_size());
+            std::vector<std::byte> objects(state->begin(), contents_begin);
+            objects.insert(objects.end(), contents_end, state->end());
+            chain->set_objects(std::move(objects), memory_offset);
+            chain->base = std::move(state);
+            return chain;
+        }
+
+        // The page checkpoint after `before`, whose objects hold the memory manager's state at `memory_offset`.
+        std::shared_ptr<const page_chain> apply_page_checkpoint(const page_chain& before, const std::span<const std::byte> encoded,
+                                                                const size_t memory_offset, checkpoint_page_contents contents)
+        {
+            auto chain = std::make_shared<page_chain>();
+            chain->base = before.base;
+            chain->base_ranges = before.base_ranges;
+            chain->contents = before.contents;
+            chain->set_objects(decode_page_checkpoint_objects(encoded, before.state_objects), memory_offset);
+
+            const auto& stored = *chain->contents.emplace_back(std::make_shared<const checkpoint_page_contents>(std::move(contents)));
+            std::vector<page_source> pages{};
+            pages.reserve(stored.pages.size());
+            // A page committed since the previous checkpoint holds zeros unless the checkpoint stores it.
+            for (const auto& [start, end] : newly_committed(before.layout, chain->layout))
+            {
+                for (auto page = start; page < end; page += page_size)
+                {
+                    pages.push_back({.address = page});
+                }
+            }
+            for (size_t index = 0; index < stored.pages.size(); ++index)
+            {
+                pages.push_back({.address = stored.pages[index], .contents = stored.contents(index)});
+            }
+            chain->pages = merge_pages(before.pages, std::move(pages));
+            return chain;
+        }
+
+        void build_state(const page_chain& chain, std::vector<std::byte>& state)
+        {
+            chain.build_state(state);
+        }
+
+        std::vector<std::byte> joined(const std::span<const bulk_block> blocks)
+        {
+            std::vector<std::byte> bytes{};
+            for (const auto& block : blocks)
+            {
+                bytes.insert(bytes.end(), block->begin(), block->end());
+            }
+            return bytes;
+        }
+    }
+
+    bool trace::is_page_checkpoint(const uint64_t index) const
+    {
+        return !page_checkpoints_.empty() && page_checkpoints_[static_cast<size_t>(index)];
+    }
+
+    std::ranges::iota_view<uint64_t, uint64_t> trace::checkpoint_bulk_blocks(const uint64_t index) const
+    {
+        const auto base = checkpoints_.at(static_cast<size_t>(index)).base;
+        if (base == no_base_checkpoint || index - base > bulk_reference_span)
+        {
+            return std::views::iota(uint64_t{0}, uint64_t{0});
+        }
+        return std::views::iota(base, index);
+    }
+
+    std::shared_ptr<const page_chain> trace::checkpoint_pages_at(const uint64_t index)
+    {
+        if (page_checkpoints_.empty() || version_ < 9)
+        {
+            return nullptr;
+        }
+
+        std::vector<uint64_t> missing{};
+        std::shared_ptr<const page_chain> pages{};
+        auto current = index;
+        while (is_page_checkpoint(current))
+        {
+            pages = cached_checkpoint(page_chain_cache_, current);
+            if (pages)
+            {
+                break;
+            }
+            missing.push_back(current);
+            current = checkpoints_[static_cast<size_t>(current)].base;
+        }
+        if (!pages)
+        {
+            if (checkpoints_[static_cast<size_t>(current)].base != no_base_checkpoint)
+            {
+                return nullptr;
+            }
+            if (!page_chain_base_.second || page_chain_base_.first != current)
+            {
+                page_chain_base_ = {current,
+                                    start_page_chain(checkpoint_state_at(current),
+                                                     static_cast<size_t>(checkpoint_memory_offsets_[static_cast<size_t>(current)]))};
+            }
+            pages = page_chain_base_.second;
+        }
+
+        std::vector<uint64_t> needed{};
+        for (const auto checkpoint : missing)
+        {
+            std::ranges::copy(checkpoint_bulk_blocks(checkpoint), std::back_inserter(needed));
+        }
+        const auto blocks = bulk_blocks(needed);
+
+        // Objects are deltas against the previous checkpoint's, but every checkpoint's pages decode on their own.
+        struct pending_checkpoint
+        {
+            uint64_t index{};
+            std::shared_ptr<const std::vector<std::byte>> encoded{};
+            utils::background_task<checkpoint_page_contents> contents{};
+        };
+
+        std::vector<pending_checkpoint> pending{};
+        for (const auto checkpoint : std::views::reverse(missing))
+        {
+            const auto& entry = checkpoints_[static_cast<size_t>(checkpoint)];
+            std::vector<bulk_block> references{};
+            for (const auto block : checkpoint_bulk_blocks(checkpoint))
+            {
+                references.push_back(blocks.at(block));
+            }
+            auto encoded = std::make_shared<const std::vector<std::byte>>(read_bytes(entry.offset, entry.size));
+            auto contents = utils::background_task(
+                [encoded, references = std::move(references)] { return decode_page_checkpoint_contents(*encoded, joined(references)); });
+            pending.push_back({.index = checkpoint, .encoded = std::move(encoded), .contents = std::move(contents)});
+        }
+        for (auto& checkpoint : pending)
+        {
+            pages = apply_page_checkpoint(*pages, *checkpoint.encoded,
+                                          static_cast<size_t>(checkpoint_memory_offsets_[static_cast<size_t>(checkpoint.index)]),
+                                          checkpoint.contents.get());
+            page_chain_cache_.emplace_back(checkpoint.index, pages);
+        }
+        trim_page_chains();
+        return pages;
+    }
+
+    void trace::trim_page_chains()
+    {
+        if (page_chain_cache_.empty())
+        {
+            return;
+        }
+        const auto largest_state =
+            std::ranges::max(page_chain_cache_ | std::views::transform([](const auto& entry) { return entry.second->state_size(); }));
+        const auto budget = checkpoint_cache_size_ * largest_state;
+        std::unordered_set<const checkpoint_page_contents*> counted{};
+        size_t used = 0;
+        // From the most recent on; the contents of a dropped checkpoint live on in later ones that use them.
+        const auto kept = std::ranges::find_if(std::views::reverse(page_chain_cache_), [&](const auto& entry) {
+            const auto& chain = *entry.second;
+            used += chain.state_objects.size() + (chain.pages.size() * sizeof(page_source));
+            for (const auto& contents : chain.contents)
+            {
+                used += counted.insert(contents.get()).second ? contents->frame.size() : 0;
+            }
+            return used > budget;
+        });
+        page_chain_cache_.erase(page_chain_cache_.begin(), kept.base());
+    }
+
+    std::shared_ptr<const checkpoint_pages> trace::checkpoint_pages_for_step(const uint64_t step)
+    {
+        return checkpoint_pages_at(checkpoint_index(checkpoint_step_for(step)));
     }
 
     std::shared_ptr<const trace::checkpoint_memory> trace::checkpoint_memory_at(const uint64_t index)
@@ -3002,6 +3369,17 @@ namespace sogen::ttd
             }
         }
         return false;
+    }
+
+    event_read_ahead::event_read_ahead(trace& recorded, const uint64_t first, const uint64_t last)
+        : trace_(recorded)
+    {
+        trace_.read_ahead(first, last);
+    }
+
+    event_read_ahead::~event_read_ahead()
+    {
+        trace_.stop_reading_ahead();
     }
 
     event_reader::event_reader(trace& recorded, const uint64_t first_number)

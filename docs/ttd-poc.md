@@ -856,10 +856,15 @@ ntdll function (`RtlAllocateHeap`, 3,144 calls on a page most chunks touch)
 take 0.16 s, all accesses of that page 0.31 s (1.4 s and 1.2 s on one thread).
 
 Seeks restore the nearest earlier state and replay from it with full verification
-(about 2.5-3M instructions/s). Without keyframes that state is a checkpoint:
-decoding one takes up to 18 zstd deltas against 64-98 MB states (about 0.1 s),
-loading it about 0.03 s (mappings that stay the same are kept and only changed
-pages written), and the replay up to 0.2 s (500,000 instructions). Keyframes
+(about 4-7M instructions/s, with the event chunks decoded ahead on other
+threads). Without keyframes that state is a checkpoint. A page checkpoint is
+restored by page, without building its whole state
+(`trace::checkpoint_pages_for_step`): checkpoints share the pages that are the
+same in them, so the reader keeps many decoded ones in the memory of
+`checkpoint_cache_size` whole states, and a later restore skips the pages the
+emulator is known to hold. The first restore of a checkpoint decodes up to 16
+deltas per power of 16 (tens of ms), later ones take 10-20 ms, mostly Unicorn
+remapping regions; the replay takes up to 0.15 s (500,000 instructions). Keyframes
 (`ttd_keyframes.hpp`) are replayed states kept in memory: guest memory as 4 KiB
 pages shared by content across keyframes, the rest of the state (handles,
 threads, modules) as a zstd delta against an earlier keyframe's. Restoring one

@@ -114,8 +114,8 @@ namespace sogen
         }
 
         // Promises that the callback of `hook`, a data hook from above, reads no CPU state (registers or the instruction
-        // pointer) and does not stop the emulation, so the backend need not make that state precise before each call.
-        // Backends without such a cost ignore it.
+        // pointer), so the backend need not make that state precise before each call. The callback may stop the emulation:
+        // that takes effect at the next instruction, with precise state. Backends without such a cost ignore it.
         virtual void hook_reads_no_cpu_state(emulator_hook* /*hook*/)
         {
         }

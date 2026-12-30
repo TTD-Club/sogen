@@ -557,6 +557,22 @@ namespace sogen::ttd
 
     namespace
     {
+        // Gives the emulator the state of the checkpoint a replay to `position` starts from, which it returns if the trace
+        // stores it by page.
+        std::shared_ptr<const checkpoint_pages> restore_checkpoint(windows_emulator& win_emu, trace& recorded, const uint64_t position)
+        {
+            auto checkpoint = recorded.checkpoint_pages_for_step(position);
+            if (checkpoint)
+            {
+                keyframes(recorded).restore_checkpoint(win_emu, *checkpoint);
+            }
+            else
+            {
+                snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(position).state);
+            }
+            return checkpoint;
+        }
+
         // Runs the emulator to `position` with one start() per checkpoint interval, as the recording ran: window input
         // is pumped at each boundary. Also stops at `keyframe_stops` (sorted) and calls `at_keyframe` there. Returns
         // whether it got there. With `control`, it also stops at every keyframe_interval to check it and report
@@ -645,10 +661,12 @@ namespace sogen::ttd
 
         // Replays from `from`, where the emulator holds the recorded state, to `position`. With `keyframes`, keeps states
         // on the way (see keyframe_stops) and finally notes what the emulator holds (keyframe_store::note_state);
-        // `exact_start` tells that the state at `from` was reached without substituting inputs.
+        // `exact_start` tells that the state at `from` was reached without substituting inputs, and `checkpoint` is the
+        // state at `from` if it was just restored from the trace.
         seek_result replay_range(windows_emulator& win_emu, trace& recorded, const uint64_t from, const uint64_t position,
-                                 const bool strict, const bool from_checkpoint, keyframe_store* keyframes = nullptr,
-                                 const bool exact_start = true, const bool every_interval = false, const operation_control& control = {})
+                                 const bool strict, const bool from_checkpoint, std::shared_ptr<const checkpoint_pages> checkpoint = {},
+                                 keyframe_store* keyframes = nullptr, const bool exact_start = true, const bool every_interval = false,
+                                 const operation_control& control = {})
         {
             try
             {
@@ -666,6 +684,7 @@ namespace sogen::ttd
                 // Keyframes captured on the way read only the memory the replay changed since the previous one.
                 std::vector<uint64_t> written_pages{};
                 std::vector<std::pair<uint64_t, uint64_t>> remapped{};
+                memory_changes before_baseline{};
                 auto baseline = from;
                 const auto incremental = keyframes && verifier.observes_all_writes();
                 if (incremental)
@@ -692,6 +711,11 @@ namespace sogen::ttd
                     std::ranges::sort(written_pages);
                     written_pages.erase(std::ranges::unique(written_pages).begin(), written_pages.end());
                 };
+                const auto changes_since_checkpoint = [&] {
+                    before_baseline.written_pages.insert(before_baseline.written_pages.end(), written_pages.begin(), written_pages.end());
+                    before_baseline.remapped.insert(before_baseline.remapped.end(), remapped.begin(), remapped.end());
+                    return std::move(before_baseline);
+                };
                 const auto at_stop = [&] {
                     if (verifier.diverged())
                     {
@@ -706,6 +730,10 @@ namespace sogen::ttd
                     else
                     {
                         keyframes->capture(win_emu, exact);
+                    }
+                    if (checkpoint)
+                    {
+                        before_baseline = changes_since_checkpoint();
                     }
                     baseline = win_emu.get_executed_instructions();
                     written_pages.clear();
@@ -724,7 +752,13 @@ namespace sogen::ttd
                 if (incremental)
                 {
                     sort_written_pages();
-                    keyframes->note_state(win_emu, baseline, std::move(written_pages), std::move(remapped));
+                    replayed_checkpoint replayed{};
+                    if (checkpoint)
+                    {
+                        replayed = {.pages = std::move(checkpoint), .changes = changes_since_checkpoint()};
+                    }
+                    keyframes->note_state(win_emu, baseline, {.written_pages = std::move(written_pages), .remapped = std::move(remapped)},
+                                          std::move(replayed));
                 }
                 return {
                     .checkpoint = from, .verified_events = verifier.verified_events(), .substituted_inputs = verifier.substituted_inputs()};
@@ -745,16 +779,21 @@ namespace sogen::ttd
         const auto checkpoint_step = recorded.checkpoint_step_for(position);
         auto from = checkpoint_step;
         auto exact = true;
+        std::shared_ptr<const checkpoint_pages> checkpoint{};
+        std::optional<event_read_ahead> read_ahead{};
         // A strict seek must check every input from the checkpoint on, so it starts only from exact keyframes.
         if (const auto keyframe = store.restore_latest(win_emu, checkpoint_step, position, strict))
         {
             std::tie(from, exact) = *keyframe;
+            read_ahead.emplace(recorded, from, position);
         }
         else
         {
-            snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(position).state);
+            read_ahead.emplace(recorded, from, position);
+            checkpoint = restore_checkpoint(win_emu, recorded, position);
         }
-        return replay_range(win_emu, recorded, from, position, strict, from == checkpoint_step, &store, exact, false, control);
+        return replay_range(win_emu, recorded, from, position, strict, from == checkpoint_step, std::move(checkpoint), &store, exact, false,
+                            control);
     }
 
     void prepare_keyframes(trace& recorded, const std::span<windows_emulator* const> emulators, const operation_control& control)
@@ -804,10 +843,10 @@ namespace sogen::ttd
                 {
                     trace reader(recorded.path());
                     share_keyframes(reader, recorded);
-                    snapshot::load_emulator_state(*emulator, *reader.checkpoint_for_step(first).state);
+                    restore_checkpoint(*emulator, reader, first);
                     auto& store = keyframes(reader);
                     store.capture(*emulator, true);
-                    replay_range(*emulator, reader, first, last, false, true, &store, true, true, worker_control);
+                    replay_range(*emulator, reader, first, last, false, true, {}, &store, true, true, worker_control);
                 }
                 catch (...)
                 {
@@ -868,7 +907,8 @@ namespace sogen::ttd
         {
             throw std::out_of_range("TTD position is beyond end of trace");
         }
-        return replay_range(win_emu, recorded, from, position, strict, false, nullptr, true, false, control);
+        const event_read_ahead read_ahead(recorded, from, position);
+        return replay_range(win_emu, recorded, from, position, strict, false, {}, nullptr, true, false, control);
     }
 
     seek_result replay_to_end(windows_emulator& win_emu, trace& recorded, const std::function<void()>& attach, const bool strict,
@@ -877,10 +917,11 @@ namespace sogen::ttd
         require_deterministic(win_emu);
         const auto start = recorded.start_position();
         const auto end = recorded.metadata().instruction_count;
+        const event_read_ahead read_ahead(recorded, start, end);
         if (restore)
         {
             prepare_emulator(win_emu, recorded);
-            snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(start).state);
+            restore_checkpoint(win_emu, recorded, start);
         }
         else
         {
