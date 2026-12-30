@@ -1,6 +1,7 @@
 #include "ttd_trace.hpp"
 #include "snapshot_format.hpp"
 
+#include <utils/background_task.hpp>
 #include <utils/compression.hpp>
 
 #include <algorithm>
@@ -9,7 +10,6 @@
 #include <cctype>
 #include <cstring>
 #include <deque>
-#include <future>
 #include <iomanip>
 #include <map>
 #include <mutex>
@@ -977,7 +977,7 @@ namespace sogen::ttd
             uint32_t index{};
             std::vector<std::byte> compressed{};
             decoded_chunk reuse{};
-            std::future<decoded_chunk> decoded{};
+            utils::background_task<decoded_chunk> decoded{};
         };
 
         std::mutex bulk_mutex{};
@@ -1008,8 +1008,8 @@ namespace sogen::ttd
             }
             for (auto& chunk : pending)
             {
-                chunk.decoded = std::async(
-                    std::launch::async, [&] { return decode_chunk(chunk.compressed, code_, shared_bulk, true, std::move(chunk.reuse)); });
+                chunk.decoded = utils::background_task(
+                    [&] { return decode_chunk(chunk.compressed, code_, shared_bulk, true, std::move(chunk.reuse)); });
             }
         }
         catch (const std::exception&)
@@ -1108,7 +1108,7 @@ namespace sogen::ttd
     std::unordered_map<uint64_t, bulk_block> trace::bulk_blocks(const std::span<const uint64_t> indexes)
     {
         std::unordered_map<uint64_t, bulk_block> blocks{};
-        std::vector<std::pair<uint64_t, std::future<std::vector<std::byte>>>> decoding{};
+        std::vector<std::pair<uint64_t, utils::background_task<std::vector<std::byte>>>> decoding{};
         for (const auto index : indexes)
         {
             if (index >= bulk_table_.size())
@@ -1125,10 +1125,10 @@ namespace sogen::ttd
                 blocks[index] = bulk(index);
                 continue;
             }
-            decoding.emplace_back(
-                index, std::async(std::launch::async, [compressed = read_bytes(entry.offset, entry.size), filtered = version_ >= 8] {
-                    return decode_bulk_block(compressed, filtered);
-                }));
+            decoding.emplace_back(index,
+                                  utils::background_task([compressed = read_bytes(entry.offset, entry.size), filtered = version_ >= 8] {
+                                      return decode_bulk_block(compressed, filtered);
+                                  }));
         }
         for (auto& [index, decoded] : decoding)
         {
@@ -1871,7 +1871,7 @@ namespace sogen::ttd
         struct pending_range
         {
             std::shared_ptr<const decoded_chunk> cached{};
-            std::future<std::vector<access_event>> decoding{};
+            utils::background_task<std::vector<access_event>> decoding{};
         };
 
         const auto start = [&](const number_range& range) -> pending_range {
@@ -1885,7 +1885,7 @@ namespace sogen::ttd
             {
                 return {.cached = std::move(cached)};
             }
-            return {.decoding = std::async(std::launch::async, [&, entry, compressed = read_chunk(entry), range] {
+            return {.decoding = utils::background_task([&, entry, compressed = read_chunk(entry), range] {
                         return decode_matching_events(compressed, code_, shared_bulk, with_data, entry.event_count,
                                                       range.begin - entry.first_event, range.end - entry.first_event, filter);
                     })};
