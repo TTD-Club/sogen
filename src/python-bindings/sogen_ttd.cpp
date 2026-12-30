@@ -32,8 +32,16 @@ namespace sogen::py
             uint64_t size{};
             // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
             access_kind kind{};
+            // Small accesses, nearly all of them, keep their bytes here and need no allocation.
+            std::array<std::byte, ttd::inline_data_limit> small_data{};
+            size_t small_size{};
+            std::vector<std::byte> large_data{};
+
             // Bytes read or written, or for an execute the instruction bytes.
-            std::vector<std::byte> data{};
+            std::span<const std::byte> data() const
+            {
+                return this->large_data.empty() ? std::span(this->small_data).first(this->small_size) : std::span(this->large_data);
+            }
 
             std::string repr() const
             {
@@ -98,17 +106,16 @@ namespace sogen::py
             ttd_event event(const ttd::access_event& event) const
             {
                 ttd_event result{.position = event.step, .ip = event.ip, .address = event.address, .size = event.size, .kind = event.kind};
-                if (event.kind == access_kind::execute)
+                const auto execute = event.kind == access_kind::execute;
+                const auto small = execute ? event.size < ttd::inline_data_limit : event.size <= ttd::inline_data_limit;
+                if (small && (execute ? this->native().has_instruction_bytes() : this->native().has_access_data()))
                 {
-                    if (this->native().has_instruction_bytes() && event.size < ttd::inline_data_limit)
-                    {
-                        const auto bytes = std::as_bytes(std::span(event.payload)).first(static_cast<size_t>(event.size));
-                        result.data.assign(bytes.begin(), bytes.end());
-                    }
+                    result.small_size = static_cast<size_t>(event.size);
+                    std::ranges::copy(std::as_bytes(std::span(event.payload)).first(result.small_size), result.small_data.begin());
                 }
-                else
+                else if (!execute)
                 {
-                    result.data = this->native().access_data(event);
+                    result.large_data = this->native().access_data(event);
                 }
                 return result;
             }
@@ -133,12 +140,13 @@ namespace sogen::py
                 for (const auto& access : this->native().accesses(address, size, 0, end, kinds))
                 {
                     auto event = this->event(access);
-                    for (size_t i = 0; i < event.data.size(); ++i)
+                    const auto data = event.data();
+                    for (size_t i = 0; i < data.size(); ++i)
                     {
                         const auto byte_address = event.address + i;
                         if (byte_address >= address && byte_address - address < size)
                         {
-                            value[static_cast<size_t>(byte_address - address)] = static_cast<uint8_t>(event.data[i]);
+                            value[static_cast<size_t>(byte_address - address)] = static_cast<uint8_t>(data[i]);
                         }
                     }
                     result.push_back({.event = std::move(event), .value = value});
@@ -377,7 +385,7 @@ namespace sogen::py
                 .def_ro("size", &ttd_event::size)
                 .def_ro("kind", &ttd_event::kind)
                 .def_prop_ro(
-                    "data", [](const ttd_event& self) { return to_bytes(self.data); },
+                    "data", [](const ttd_event& self) { return to_bytes(self.data()); },
                     "Bytes read or written; instruction bytes for executes")
                 .def("__repr__", &ttd_event::repr);
 

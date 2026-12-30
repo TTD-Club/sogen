@@ -167,8 +167,32 @@ namespace sogen::ttd
                                         const chunk_bulk_bytes& bulk);
     // Without `with_data`, reads and writes keep their positions, addresses, and sizes but not their bytes: no bulk block
     // is resolved, and reads predicted from known memory come out as zeros. Execute events are complete either way.
+    // The events take over the allocation of `reuse`.
     decoded_chunk decode_chunk(std::span<const std::byte> compressed, std::span<const code_entry> code, const bulk_resolver& bulk,
-                               bool with_data = true);
+                               bool with_data = true, decoded_chunk reuse = {});
+
+    struct event_filter
+    {
+        uint64_t kind_mask{};
+        // The memory an event must overlap, both ends included.
+        uint64_t first_address{};
+        uint64_t last_address{UINT64_MAX};
+        // An additional condition, unless empty.
+        std::function<bool(const access_event&)> condition{};
+
+        bool matches(const access_event& event) const
+        {
+            return (this->kind_mask & static_cast<uint64_t>(event.kind)) && event.size && event.address <= this->last_address &&
+                   this->first_address <= event.address + std::min(event.size - 1, UINT64_MAX - event.address) &&
+                   (!this->condition || this->condition(event));
+        }
+    };
+
+    // The events `first` to `end` - 1 of a chunk of `event_count` events that match `filter`, without storing the others;
+    // the whole chunk is checked as decode_chunk does.
+    std::vector<access_event> decode_matching_events(std::span<const std::byte> compressed, std::span<const code_entry> code,
+                                                     const bulk_resolver& bulk, bool with_data, uint64_t event_count, uint64_t first,
+                                                     uint64_t end, const event_filter& filter);
 
     // A page block stores page deltas, chunks (as deltas while the page repeats), and kinds as three streams.
     std::vector<std::byte> encode_page_block(std::span<const page_entry> entries);

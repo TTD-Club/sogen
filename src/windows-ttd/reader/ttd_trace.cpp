@@ -1,6 +1,7 @@
 #include "ttd_trace.hpp"
 #include "snapshot_format.hpp"
 
+#include <utils/background_task.hpp>
 #include <utils/compression.hpp>
 
 #include <algorithm>
@@ -8,10 +9,11 @@
 #include <bit>
 #include <cctype>
 #include <cstring>
-#include <future>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <ranges>
 #include <set>
 #include <sstream>
@@ -29,7 +31,13 @@ namespace sogen::ttd
     namespace
     {
         constexpr uint64_t page_size = 4096;
-        constexpr size_t cached_chunks = 4;
+        // The cache keeps this many decoded chunks whatever their size, and more while they fit in the byte limit (a chunk
+        // of 65,536 events takes 3.5 MiB).
+        constexpr size_t min_cached_chunks = 4;
+        constexpr size_t max_chunk_cache_bytes = size_t{56} * 1024 * 1024;
+        // Scans decode up to this many chunks at once; they must fit in the cache together with the current one.
+        constexpr size_t max_read_ahead = 8;
+        constexpr size_t cached_page_blocks = 32;
         constexpr size_t cached_bulk_blocks = bulk_reference_span + 1;
 
         // "SOGTTD" and the format version at the start of every trace file: one digit and a zero byte, or two digits.
@@ -912,26 +920,163 @@ namespace sogen::ttd
         return bytes;
     }
 
-    const decoded_chunk& trace::chunk(const uint32_t index)
+    std::shared_ptr<const decoded_chunk> trace::cached_chunk_at(const uint32_t index)
     {
-        const auto cached = std::ranges::find(chunk_cache_, index, &cached_chunk::index);
-        if (cached != chunk_cache_.end())
+        const auto cached = std::ranges::find(std::views::reverse(chunk_cache_), index, &cached_chunk::index);
+        if (cached == std::views::reverse(chunk_cache_).end())
         {
-            std::rotate(cached, cached + 1, chunk_cache_.end());
-            return chunk_cache_.back().chunk;
+            return nullptr;
+        }
+        std::rotate(std::prev(cached.base()), cached.base(), chunk_cache_.end());
+        return chunk_cache_.back().chunk;
+    }
+
+    decoded_chunk trace::make_chunk_room(const uint64_t event_count)
+    {
+        decoded_chunk reusable{};
+        auto bytes = event_count * sizeof(access_event);
+        for (const auto& cached : chunk_cache_)
+        {
+            bytes += cached.chunk->events.size() * sizeof(access_event);
+        }
+        while (chunk_cache_.size() >= min_cached_chunks && bytes > max_chunk_cache_bytes)
+        {
+            auto& oldest = chunk_cache_.front().chunk;
+            bytes -= oldest->events.size() * sizeof(access_event);
+            if (oldest.use_count() == 1)
+            {
+                reusable = std::move(*oldest);
+            }
+            chunk_cache_.erase(chunk_cache_.begin());
+        }
+        return reusable;
+    }
+
+    std::shared_ptr<const decoded_chunk> trace::chunk(const uint32_t index)
+    {
+        if (auto cached = cached_chunk_at(index))
+        {
+            return cached;
         }
         const auto& entry = chunks_.at(index);
-        auto decoded = decode_chunk(read_bytes(entry.offset, entry.size), code_, [this](const uint64_t block) { return bulk(block); });
-        if (decoded.events.size() != entry.event_count)
+        auto decoded = std::make_shared<decoded_chunk>(decode_chunk(
+            read_bytes(entry.offset, entry.size), code_, [this](const uint64_t block) { return bulk(block); }, true,
+            make_chunk_room(entry.event_count)));
+        if (decoded->events.size() != entry.event_count)
         {
             throw std::runtime_error("Invalid TTD event chunk");
         }
-        if (chunk_cache_.size() == cached_chunks)
+        chunk_cache_.push_back({.index = index, .chunk = decoded});
+        return decoded;
+    }
+
+    void trace::read_chunks_ahead(const std::span<const uint32_t> indexes)
+    {
+        struct pending_chunk
         {
-            chunk_cache_.erase(chunk_cache_.begin());
+            uint32_t index{};
+            std::vector<std::byte> compressed{};
+            decoded_chunk reuse{};
+            utils::background_task<decoded_chunk> decoded{};
+        };
+
+        std::mutex bulk_mutex{};
+        const bulk_resolver shared_bulk = [&](const uint64_t block) {
+            const std::scoped_lock lock(bulk_mutex);
+            return bulk(block);
+        };
+        std::vector<pending_chunk> pending{};
+        // Whatever fails here fails again, and is reported, when a scan gets to the chunk; it may stop before.
+        try
+        {
+            for (const auto index : indexes)
+            {
+                if (!cached_chunk_at(index))
+                {
+                    pending.push_back({.index = index, .compressed = read_bytes(chunks_[index].offset, chunks_[index].size)});
+                }
+            }
+            if (pending.size() < 2)
+            {
+                return;
+            }
+            uint64_t new_events = 0;
+            for (auto& chunk : pending)
+            {
+                new_events += chunks_[chunk.index].event_count;
+                chunk.reuse = make_chunk_room(new_events);
+            }
+            for (auto& chunk : pending)
+            {
+                chunk.decoded = utils::background_task(
+                    [&] { return decode_chunk(chunk.compressed, code_, shared_bulk, true, std::move(chunk.reuse)); });
+            }
         }
-        chunk_cache_.push_back({.index = index, .chunk = std::move(decoded)});
-        return chunk_cache_.back().chunk;
+        catch (const std::exception&)
+        {
+            return;
+        }
+        for (auto& chunk : pending)
+        {
+            try
+            {
+                auto decoded = std::make_shared<decoded_chunk>(chunk.decoded.get());
+                if (decoded->events.size() == chunks_[chunk.index].event_count)
+                {
+                    chunk_cache_.push_back({.index = chunk.index, .chunk = std::move(decoded)});
+                }
+            }
+            catch (const std::exception&)
+            {
+                continue;
+            }
+        }
+    }
+
+    trace::range_scan::range_scan(trace& recorded, std::vector<number_range> ranges, const bool backward)
+        : trace_(recorded),
+          ranges_(std::move(ranges))
+    {
+        if (backward)
+        {
+            std::ranges::reverse(ranges_);
+        }
+    }
+
+    std::span<const access_event> trace::range_scan::events(const size_t position)
+    {
+        const auto& range = ranges_.at(position);
+        const auto count = static_cast<size_t>(range.end - range.begin);
+        if (!trace_.chunked())
+        {
+            buffer_.resize(count);
+            trace_.read_events(range.begin, buffer_);
+            return buffer_;
+        }
+        const auto index = trace_.chunk_of(range.begin);
+        if (range.end > trace_.chunks_[index].first_event + trace_.chunks_[index].event_count)
+        {
+            throw std::runtime_error("TTD event range crosses a chunk");
+        }
+        chunk_ = trace_.cached_chunk_at(index);
+        if (!chunk_)
+        {
+            if (read_ahead_ > 1)
+            {
+                std::vector<uint32_t> indexes{};
+                for (const auto& next : std::span(ranges_).subspan(position, std::min(read_ahead_, ranges_.size() - position)))
+                {
+                    if (const auto next_index = trace_.chunk_of(next.begin); indexes.empty() || indexes.back() != next_index)
+                    {
+                        indexes.push_back(next_index);
+                    }
+                }
+                trace_.read_chunks_ahead(indexes);
+            }
+            read_ahead_ = std::min(read_ahead_ * 2, max_read_ahead);
+            chunk_ = trace_.chunk(index);
+        }
+        return std::span(chunk_->events).subspan(static_cast<size_t>(range.begin - trace_.chunks_[index].first_event), count);
     }
 
     bulk_block trace::bulk(const uint64_t index)
@@ -963,7 +1108,7 @@ namespace sogen::ttd
     std::unordered_map<uint64_t, bulk_block> trace::bulk_blocks(const std::span<const uint64_t> indexes)
     {
         std::unordered_map<uint64_t, bulk_block> blocks{};
-        std::vector<std::pair<uint64_t, std::future<std::vector<std::byte>>>> decoding{};
+        std::vector<std::pair<uint64_t, utils::background_task<std::vector<std::byte>>>> decoding{};
         for (const auto index : indexes)
         {
             if (index >= bulk_table_.size())
@@ -980,10 +1125,10 @@ namespace sogen::ttd
                 blocks[index] = bulk(index);
                 continue;
             }
-            decoding.emplace_back(
-                index, std::async(std::launch::async, [compressed = read_bytes(entry.offset, entry.size), filtered = version_ >= 8] {
-                    return decode_bulk_block(compressed, filtered);
-                }));
+            decoding.emplace_back(index,
+                                  utils::background_task([compressed = read_bytes(entry.offset, entry.size), filtered = version_ >= 8] {
+                                      return decode_bulk_block(compressed, filtered);
+                                  }));
         }
         for (auto& [index, decoded] : decoding)
         {
@@ -1438,7 +1583,7 @@ namespace sogen::ttd
         if (this->chunked())
         {
             const auto index = chunk_of(number);
-            return chunk(index).events.at(static_cast<size_t>(number - chunks_[index].first_event));
+            return chunk(index)->events.at(static_cast<size_t>(number - chunks_[index].first_event));
         }
         access_event event{};
         read_events(number, std::span(&event, 1));
@@ -1459,7 +1604,8 @@ namespace sogen::ttd
             {
                 const auto number = first_number + copied;
                 const auto index = chunk_of(number);
-                const auto& events = chunk(index).events;
+                const auto decoded = chunk(index);
+                const auto& events = decoded->events;
                 const auto start = static_cast<size_t>(number - chunks_[index].first_event);
                 const auto available = std::min(count - copied, events.size() - start);
                 std::copy_n(events.begin() + static_cast<ptrdiff_t>(start), available, output.begin() + static_cast<ptrdiff_t>(copied));
@@ -1503,7 +1649,8 @@ namespace sogen::ttd
                 return metadata_.event_count;
             }
             const auto index = static_cast<uint32_t>(first - chunks_.begin());
-            const auto& events = chunk(index).events;
+            const auto decoded = chunk(index);
+            const auto& events = decoded->events;
             const auto after = std::ranges::upper_bound(events, step, {}, &access_event::step);
             return chunks_[index].first_event + static_cast<uint64_t>(after - events.begin());
         }
@@ -1646,6 +1793,23 @@ namespace sogen::ttd
         return ranges;
     }
 
+    const std::vector<page_entry>& trace::page_entries(const size_t block)
+    {
+        const auto cached = std::ranges::find(page_block_cache_, block, &cached_page_block::index);
+        if (cached != page_block_cache_.end())
+        {
+            std::rotate(cached, std::next(cached), page_block_cache_.end());
+            return page_block_cache_.back().entries;
+        }
+        const auto& entry = page_blocks_[block];
+        auto entries = decode_page_block(read_bytes(entry.offset, entry.size), entry);
+        if (page_block_cache_.size() == cached_page_blocks)
+        {
+            page_block_cache_.erase(page_block_cache_.begin());
+        }
+        return page_block_cache_.emplace_back(cached_page_block{.index = block, .entries = std::move(entries)}).entries;
+    }
+
     std::vector<trace::number_range> trace::chunked_candidates(const uint64_t first_page, const uint64_t last_page,
                                                                const uint64_t kind_mask)
     {
@@ -1659,9 +1823,12 @@ namespace sogen::ttd
         std::vector<uint32_t> matches{};
         for (; block != page_blocks_.end() && block->first_page <= last_page; ++block)
         {
-            for (const auto& entry : decode_page_block(read_bytes(block->offset, block->size), *block))
+            const auto& entries = page_entries(static_cast<size_t>(block - page_blocks_.begin()));
+            for (auto position = std::ranges::lower_bound(entries, first_page, {}, &page_entry::page);
+                 position != entries.end() && position->page <= last_page; ++position)
             {
-                if (entry.page < first_page || entry.page > last_page || !(entry.kinds & kind_mask))
+                const auto& entry = *position;
+                if (!(entry.kinds & kind_mask))
                 {
                     continue;
                 }
@@ -1685,23 +1852,10 @@ namespace sogen::ttd
         return ranges;
     }
 
-    std::vector<access_event> trace::matching_events(const std::span<const number_range> ranges,
-                                                     const std::function<bool(const access_event&)>& matches, const bool with_data,
-                                                     const operation_control& control)
+    std::vector<access_event> trace::matching_events(const std::span<const number_range> ranges, const event_filter& filter,
+                                                     const bool with_data, const operation_control& control)
     {
         std::vector<access_event> result{};
-        const auto collect = [&](std::vector<access_event>& output, const std::span<const access_event> events, const uint64_t first_event,
-                                 const number_range& range) {
-            for (auto number = range.begin; number < range.end; ++number)
-            {
-                const auto& event = events[static_cast<size_t>(number - first_event)];
-                if (matches(event))
-                {
-                    output.push_back(event);
-                }
-            }
-        };
-
         // Workers resolve bulk blocks through the trace's cache and file, one at a time. The main thread reads chunks from
         // the same file while workers run, so it takes the lock for that too: seeks and reads from two threads interleaved.
         std::mutex file_mutex{};
@@ -1713,65 +1867,57 @@ namespace sogen::ttd
             const std::scoped_lock lock(file_mutex);
             return read_bytes(entry.offset, entry.size);
         };
-        const auto batch_size = static_cast<size_t>(std::max(1U, std::thread::hardware_concurrency()));
-        for (size_t first = 0; first < ranges.size(); first += batch_size)
+
+        struct pending_range
         {
-            const auto batch = ranges.subspan(first, std::min(batch_size, ranges.size() - first));
-            std::vector<std::future<std::vector<access_event>>> decoding(batch.size());
-            for (size_t i = 0; i < batch.size(); ++i)
+            std::shared_ptr<const decoded_chunk> cached{};
+            utils::background_task<std::vector<access_event>> decoding{};
+        };
+
+        const auto start = [&](const number_range& range) -> pending_range {
+            const auto index = chunk_of(range.begin);
+            const auto entry = chunks_[index];
+            if (range.end > entry.first_event + entry.event_count)
             {
-                const auto index = chunk_of(batch[i].begin);
-                if (batch[i].end > chunks_[index].first_event + chunks_[index].event_count)
-                {
-                    throw std::runtime_error("TTD event range crosses a chunk");
-                }
-                if (std::ranges::find(chunk_cache_, index, &cached_chunk::index) != chunk_cache_.end())
-                {
-                    continue;
-                }
-                const auto entry = chunks_[index];
-                decoding[i] = std::async(std::launch::async, [&, entry, compressed = read_chunk(entry), range = batch[i]] {
-                    const auto decoded = decode_chunk(compressed, code_, shared_bulk, with_data);
-                    if (decoded.events.size() != entry.event_count)
-                    {
-                        throw std::runtime_error("Invalid TTD event chunk");
-                    }
-                    std::vector<access_event> found{};
-                    collect(found, decoded.events, entry.first_event, range);
-                    return found;
-                });
+                throw std::runtime_error("TTD event range crosses a chunk");
             }
-            // Every worker finishes before the batch is left, also when one throws: they reference this frame.
-            std::exception_ptr error{};
-            for (size_t i = 0; i < batch.size(); ++i)
+            if (auto cached = cached_chunk_at(index))
             {
-                if (decoding[i].valid())
-                {
-                    try
-                    {
-                        auto found = decoding[i].get();
-                        result.insert(result.end(), found.begin(), found.end());
-                    }
-                    catch (...)
-                    {
-                        error = error ? error : std::current_exception();
-                    }
-                }
-                else if (!error)
-                {
-                    const auto index = chunk_of(batch[i].begin);
-                    const auto& cached = [&]() -> const decoded_chunk& {
-                        const std::scoped_lock lock(file_mutex);
-                        return chunk(index);
-                    }();
-                    collect(result, cached.events, chunks_[index].first_event, batch[i]);
-                }
+                return {.cached = std::move(cached)};
             }
-            if (error)
+            return {.decoding = utils::background_task([&, entry, compressed = read_chunk(entry), range] {
+                        return decode_matching_events(compressed, code_, shared_bulk, with_data, entry.event_count,
+                                                      range.begin - entry.first_event, range.end - entry.first_event, filter);
+                    })};
+        };
+
+        const auto workers = static_cast<size_t>(std::max(1U, std::thread::hardware_concurrency()));
+        std::deque<pending_range> pending{};
+        size_t started = 0;
+        for (size_t done = 0; done < ranges.size();)
+        {
+            for (; started < ranges.size() && pending.size() < workers; ++started)
             {
-                std::rethrow_exception(error);
+                pending.push_back(start(ranges[started]));
             }
-            control.report(first + batch.size(), ranges.size());
+            if (const auto& cached = pending.front().cached)
+            {
+                const auto& range = ranges[done];
+                const auto first = static_cast<size_t>(range.begin - chunks_[chunk_of(range.begin)].first_event);
+                const auto events = std::span(cached->events).subspan(first, static_cast<size_t>(range.end - range.begin));
+                std::ranges::copy_if(events, std::back_inserter(result), [&](const access_event& event) { return filter.matches(event); });
+            }
+            else
+            {
+                const auto found = pending.front().decoding.get();
+                result.insert(result.end(), found.begin(), found.end());
+            }
+            pending.pop_front();
+            ++done;
+            if (done % workers == 0 || done == ranges.size())
+            {
+                control.report(done, ranges.size());
+            }
         }
         return result;
     }
@@ -1860,15 +2006,16 @@ namespace sogen::ttd
             return std::nullopt;
         }
         const auto end_number = last_number == UINT64_MAX ? metadata_.event_count : last_number + 1;
-        for (const auto& range :
-             std::views::reverse(candidates(page, page, static_cast<uint64_t>(access_kind::write), first_number, end_number)))
+        range_scan scan(*this, candidates(page, page, static_cast<uint64_t>(access_kind::write), first_number, end_number), true);
+        for (size_t position = 0; position < scan.ranges().size(); ++position)
         {
-            for (auto number = range.end; number-- > range.begin;)
+            const auto events = scan.events(position);
+            for (auto index = events.size(); index-- > 0;)
             {
-                const auto event = event_at(number);
+                const auto& event = events[index];
                 if (event.kind == access_kind::write && event.address <= address && address - event.address < event.size)
                 {
-                    return number;
+                    return scan.ranges()[position].begin + index;
                 }
             }
         }
@@ -1886,27 +2033,19 @@ namespace sogen::ttd
         const auto first_number = first_event_at_or_after(first_step);
         const auto end_number = last_step == UINT64_MAX ? metadata_.event_count : first_event_after(last_step);
         const auto last = last_byte(address, size);
-        const auto ranges = candidates(address / page_size, last / page_size, kind_mask, first_number, end_number);
-        const auto matches = [&](const access_event& event) {
-            return (kind_mask & static_cast<uint64_t>(event.kind)) && overlaps(event.address, event.size, address, size);
-        };
+        auto ranges = candidates(address / page_size, last / page_size, kind_mask, first_number, end_number);
+        const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
         if (this->chunked())
         {
             // Execute events carry their bytes from the code table; only data accesses need the chunk's values.
-            return matching_events(ranges, matches, (kind_mask & ~static_cast<uint64_t>(access_kind::execute)) != 0, control);
+            return matching_events(ranges, filter, (kind_mask & ~static_cast<uint64_t>(access_kind::execute)) != 0, control);
         }
-        for (size_t done = 0; done < ranges.size(); ++done)
+        range_scan scan(*this, std::move(ranges), false);
+        for (size_t done = 0; done < scan.ranges().size(); ++done)
         {
-            const auto& range = ranges[done];
-            control.report(done, ranges.size());
-            for (auto number = range.begin; number < range.end; ++number)
-            {
-                const auto event = event_at(number);
-                if (matches(event))
-                {
-                    result.push_back(event);
-                }
-            }
+            control.report(done, scan.ranges().size());
+            std::ranges::copy_if(scan.events(done), std::back_inserter(result),
+                                 [&](const access_event& event) { return filter.matches(event); });
         }
         return result;
     }
@@ -1918,13 +2057,14 @@ namespace sogen::ttd
             return std::nullopt;
         }
         const auto last = last_byte(address, size);
-        for (const auto& range :
-             candidates(address / page_size, last / page_size, kind_mask, first_event_after(step), metadata_.event_count))
+        const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
+        range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, first_event_after(step), metadata_.event_count),
+                        false);
+        for (size_t position = 0; position < scan.ranges().size(); ++position)
         {
-            for (auto number = range.begin; number < range.end; ++number)
+            for (const auto& event : scan.events(position))
             {
-                const auto event = event_at(number);
-                if ((kind_mask & static_cast<uint64_t>(event.kind)) && overlaps(event.address, event.size, address, size))
+                if (filter.matches(event))
                 {
                     return event;
                 }
@@ -1940,13 +2080,13 @@ namespace sogen::ttd
             return std::nullopt;
         }
         const auto last = last_byte(address, size);
-        const auto ranges = candidates(address / page_size, last / page_size, kind_mask, 0, first_event_after(step - 1));
-        for (const auto& range : std::views::reverse(ranges))
+        const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
+        range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, 0, first_event_after(step - 1)), true);
+        for (size_t position = 0; position < scan.ranges().size(); ++position)
         {
-            for (auto number = range.end; number-- > range.begin;)
+            for (const auto& event : std::views::reverse(scan.events(position)))
             {
-                const auto event = event_at(number);
-                if ((kind_mask & static_cast<uint64_t>(event.kind)) && overlaps(event.address, event.size, address, size))
+                if (filter.matches(event))
                 {
                     return event;
                 }
@@ -2097,25 +2237,22 @@ namespace sogen::ttd
 
         // The latest write since the checkpoint settles a byte, walking back from the position, so a busy page stops
         // after a few writes; a byte whose latest write came before a later mapping change of it was lost to that.
-        const auto ranges =
-            candidates(address / page_size, last / page_size,
-                       static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write), after, boundary);
-        uint64_t done = 0;
-        for (const auto& candidate : std::views::reverse(ranges))
+        const event_filter writes{.kind_mask = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write),
+                                  .first_address = address,
+                                  .last_address = last};
+        range_scan scan(*this, candidates(address / page_size, last / page_size, writes.kind_mask, after, boundary), true);
+        for (size_t done = 0; unsettled && done < scan.ranges().size(); ++done)
         {
-            if (!unsettled)
+            control.report(done, scan.ranges().size());
+            const auto events = scan.events(done);
+            for (auto event_index = events.size(); unsettled && event_index-- > 0;)
             {
-                break;
-            }
-            control.report(done++, ranges.size());
-            for (auto number = candidate.end; unsettled && number-- > candidate.begin;)
-            {
-                const auto event = event_at(number);
-                if ((event.kind != access_kind::write && event.kind != access_kind::host_write) ||
-                    !overlaps(event.address, event.size, address, size))
+                const auto& event = events[event_index];
+                if (!writes.matches(event))
                 {
                     continue;
                 }
+                const auto number = scan.ranges()[done].begin + event_index;
                 std::vector<std::byte> data{};
                 for (auto byte = std::max(event.address, address); byte < std::min(event.address + event.size, address + size); ++byte)
                 {
@@ -2343,9 +2480,9 @@ namespace sogen::ttd
             const auto* bytes = reinterpret_cast<const std::byte*>(event.payload.data());
             return std::vector<std::byte>(bytes, bytes + event.size);
         };
-        const auto before = alias_candidates(aliases, kind_mask, 0, boundary);
-        const auto after = alias_candidates(aliases, kind_mask, boundary, metadata_.event_count);
-        const auto total = before.size() + after.size();
+        range_scan before(*this, alias_candidates(aliases, kind_mask, 0, boundary), true);
+        range_scan after(*this, alias_candidates(aliases, kind_mask, boundary, metadata_.event_count), false);
+        const auto total = before.ranges().size() + after.ranges().size();
         uint64_t done = 0;
 
         const auto aliases_during = [&](const number_range& range) {
@@ -2382,13 +2519,20 @@ namespace sogen::ttd
         };
 
         // The latest access up to the position shows a byte, unless its memory was mapped or unmapped since.
-        for (const auto& range : std::views::reverse(before))
+        for (size_t range_index = 0; range_index < before.ranges().size(); ++range_index)
         {
             control.report(done++, total);
-            const auto live = aliases_during(range);
-            for (auto number = range.end; unseen_before && number-- > range.begin;)
+            if (!unseen_before)
             {
-                const auto event = event_at(number);
+                continue;
+            }
+            const auto& range = before.ranges()[range_index];
+            const auto live = aliases_during(range);
+            const auto events = before.events(range_index);
+            for (auto event_index = events.size(); unseen_before && event_index-- > 0;)
+            {
+                const auto& event = events[event_index];
+                const auto number = range.begin + event_index;
                 std::vector<std::byte> data{};
                 visit_bytes(live, event, number, [&](const size_t index, const uint64_t byte, const size_t offset) {
                     if (seen_before[index])
@@ -2413,17 +2557,16 @@ namespace sogen::ttd
         }
 
         // Other bytes still hold what the first later access reads or executes, unless something changed them before.
-        for (const auto& range : after)
+        for (size_t range_index = 0; unsettled && range_index < after.ranges().size(); ++range_index)
         {
-            if (!unsettled)
-            {
-                break;
-            }
             control.report(done++, total);
+            const auto& range = after.ranges()[range_index];
             const auto live = aliases_during(range);
-            for (auto number = range.begin; unsettled && number < range.end; ++number)
+            const auto events = after.events(range_index);
+            for (size_t event_index = 0; unsettled && event_index < events.size(); ++event_index)
             {
-                const auto event = event_at(number);
+                const auto& event = events[event_index];
+                const auto number = range.begin + event_index;
                 const auto shows = event.kind == access_kind::read || event.kind == access_kind::execute;
                 std::vector<std::byte> data{};
                 visit_bytes(live, event, number, [&](const size_t index, const uint64_t byte, const size_t offset) {
@@ -2863,33 +3006,36 @@ namespace sogen::ttd
 
     event_reader::event_reader(trace& recorded, const uint64_t first_number)
         : trace_(recorded),
-          buffer_first_(first_number),
+          events_first_(first_number),
           last_number_(first_number ? first_number - 1 : 0)
     {
     }
 
     std::optional<access_event> event_reader::next(const uint64_t kind_mask)
     {
-        constexpr size_t buffer_events = 16384;
         while (true)
         {
-            if (position_ == buffer_.size())
+            while (position_ < events_.size())
             {
-                buffer_first_ += buffer_.size();
-                buffer_.resize(buffer_events);
-                buffer_.resize(trace_.read_events(buffer_first_, buffer_));
-                position_ = 0;
-                if (buffer_.empty())
+                const auto& event = events_[position_++];
+                if (kind_mask & static_cast<uint64_t>(event.kind))
                 {
-                    return std::nullopt;
+                    last_number_ = events_first_ + position_ - 1;
+                    return event;
                 }
             }
-            const auto& event = buffer_[position_];
-            last_number_ = buffer_first_ + position_++;
-            if (kind_mask & static_cast<uint64_t>(event.kind))
+            if (!events_.empty())
             {
-                return event;
+                last_number_ = events_first_ + events_.size() - 1;
             }
+            events_first_ += events_.size();
+            events_ = {};
+            position_ = 0;
+            if (events_first_ >= trace_.metadata().event_count)
+            {
+                return std::nullopt;
+            }
+            events_ = trace_.following_events(events_first_, *this);
         }
     }
 
@@ -2939,11 +3085,91 @@ namespace sogen::ttd
         }
     }
 
+    std::span<const access_event> trace::following_events(const uint64_t first_number, event_reader& reader)
+    {
+        constexpr size_t buffer_events = 16384;
+        if (!this->chunked())
+        {
+            reader.buffer_.resize(buffer_events);
+            return std::span(reader.buffer_).first(read_events(first_number, reader.buffer_));
+        }
+        const auto index = chunk_of(first_number);
+        reader.chunk_ = cached_chunk_at(index);
+        if (!reader.chunk_)
+        {
+            if (reader.read_ahead_ > 1)
+            {
+                std::vector<uint32_t> indexes(std::min(reader.read_ahead_, chunks_.size() - index));
+                std::iota(indexes.begin(), indexes.end(), index);
+                read_chunks_ahead(indexes);
+            }
+            reader.read_ahead_ = std::min(reader.read_ahead_ * 2, max_read_ahead);
+            reader.chunk_ = chunk(index);
+        }
+        return std::span(reader.chunk_->events).subspan(static_cast<size_t>(first_number - chunks_[index].first_event));
+    }
+
+    namespace
+    {
+        // Which bytes of memory were written, a bit each.
+        class written_memory
+        {
+          public:
+            void add(const uint64_t address, const uint64_t last)
+            {
+                visit_words(address, last, [&](const uint64_t page, const size_t word, const uint64_t mask) {
+                    const auto* index = this->page_index_.find(page);
+                    if (!index)
+                    {
+                        this->page_index_.set(page, this->pages_.size());
+                        this->pages_.emplace_back();
+                    }
+                    this->pages_[index ? static_cast<size_t>(*index) : this->pages_.size() - 1][word] |= mask;
+                    return false;
+                });
+            }
+
+            // The first written byte from `address` through `last`.
+            std::optional<uint64_t> find(const uint64_t address, const uint64_t last) const
+            {
+                std::optional<uint64_t> found{};
+                visit_words(address, last, [&](const uint64_t page, const size_t word, const uint64_t mask) {
+                    const auto* index = this->page_index_.find(page);
+                    const auto written = index ? this->pages_[static_cast<size_t>(*index)][word] & mask : 0;
+                    if (written)
+                    {
+                        found = page * page_size + word * 64 + static_cast<uint64_t>(std::countr_zero(written));
+                    }
+                    return written != 0;
+                });
+                return found;
+            }
+
+          private:
+            // Few pages, but each is found for many events.
+            std::vector<std::array<uint64_t, page_size / 64>> pages_{};
+            flat_map page_index_{};
+
+            // Calls visit(page number, word in the page, mask of the bytes) in address order until it returns true.
+            template <typename Visit>
+            static void visit_words(const uint64_t address, const uint64_t last, const Visit& visit)
+            {
+                for (auto word = address / 64;; ++word)
+                {
+                    const auto first_bit = word == address / 64 ? address % 64 : 0;
+                    const auto last_bit = word == last / 64 ? last % 64 : 63;
+                    const auto mask = (~uint64_t{0} << first_bit) & (~uint64_t{0} >> (63 - last_bit));
+                    if (visit(word / (page_size / 64), static_cast<size_t>(word % (page_size / 64)), mask) || word == last / 64)
+                    {
+                        return;
+                    }
+                }
+            }
+        };
+    }
+
     std::vector<self_modifying_hit> trace::self_modifying_code(const operation_control& control)
     {
-        using written_bytes = std::array<uint64_t, page_size / 64>;
-        std::unordered_map<uint64_t, written_bytes> written{};
-
         struct pending_hit
         {
             access_event execution;
@@ -2951,11 +3177,7 @@ namespace sogen::ttd
             uint64_t count;
         };
 
-        const auto is_written = [&](const uint64_t address) {
-            const auto page = written.find(address / page_size);
-            return page != written.end() && (page->second[(address % page_size) / 64] & (uint64_t{1} << (address % 64)));
-        };
-
+        written_memory written{};
         std::map<uint64_t, pending_hit> hits{};
         event_reader reader(*this);
         const auto kinds = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::execute);
@@ -2973,33 +3195,27 @@ namespace sogen::ttd
                 continue;
             }
             const auto last = last_byte(event->address, event->size);
-            for (uint64_t address = event->address;; ++address)
+            if (event->kind == access_kind::write)
             {
-                if (event->kind == access_kind::write)
-                {
-                    written[address / page_size][(address % page_size) / 64] |= uint64_t{1} << (address % 64);
-                }
-                else if (is_written(address))
-                {
-                    auto [it, inserted] =
-                        hits.try_emplace(event->address, pending_hit{.execution = *event, .writer_number = 0, .count = 0});
-                    if (inserted)
-                    {
-                        const auto writer = latest_write_to_byte(address / page_size, address, 0, reader.last_number());
-                        if (!writer)
-                        {
-                            throw std::runtime_error("TTD index is missing a recorded write");
-                        }
-                        it->second.writer_number = *writer;
-                    }
-                    ++it->second.count;
-                    break;
-                }
-                if (address == last)
-                {
-                    break;
-                }
+                written.add(event->address, last);
+                continue;
             }
+            const auto address = written.find(event->address, last);
+            if (!address)
+            {
+                continue;
+            }
+            auto [it, inserted] = hits.try_emplace(event->address, pending_hit{.execution = *event, .writer_number = 0, .count = 0});
+            if (inserted)
+            {
+                const auto writer = latest_write_to_byte(*address / page_size, *address, 0, reader.last_number());
+                if (!writer)
+                {
+                    throw std::runtime_error("TTD index is missing a recorded write");
+                }
+                it->second.writer_number = *writer;
+            }
+            ++it->second.count;
         }
         std::vector<self_modifying_hit> result{};
         result.reserve(hits.size());
@@ -3256,7 +3472,8 @@ namespace sogen::ttd
         std::vector<access_event> sites{};
         if (this->chunked())
         {
-            sites = matching_events(merged, wanted, false, control);
+            sites =
+                matching_events(merged, {.kind_mask = static_cast<uint64_t>(access_kind::execute), .condition = wanted}, false, control);
         }
         else
         {
