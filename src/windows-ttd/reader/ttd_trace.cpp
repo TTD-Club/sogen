@@ -1054,6 +1054,10 @@ namespace sogen::ttd
             return buffer_;
         }
         const auto index = trace_.chunk_of(range.begin);
+        if (range.end > trace_.chunks_[index].first_event + trace_.chunks_[index].event_count)
+        {
+            throw std::runtime_error("TTD event range crosses a chunk");
+        }
         chunk_ = trace_.cached_chunk_at(index);
         if (!chunk_)
         {
