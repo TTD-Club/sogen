@@ -513,6 +513,34 @@ namespace sogen::test
         EXPECT_TRUE(std::filesystem::is_regular_file(this->root / "c" / "gone" / "deeper" / "x.txt"));
     }
 
+    TEST_F(FileSystemTest, DirectoryHandleStateIgnoresEntriesAddedOnTheHost)
+    {
+        file_system fs{this->root, filesystem_mode::read_only};
+        const windows_path path{'c', {u"windows"}};
+        const auto host_directory = this->root / "c" / "windows";
+
+        const auto get_state = [](const guest_file& file) {
+            utils::buffer_serializer serializer{};
+            serializer.write(file);
+            return serializer.move_buffer();
+        };
+
+        const auto recorded = get_state(guest_file{fs, path});
+        for (size_t i = 0; i < 300; ++i)
+        {
+            write_host_file(host_directory / ("a-rather-long-file-name-to-grow-the-folder-" + std::to_string(i)), {});
+        }
+        std::filesystem::create_directory(host_directory / "subdirectory");
+
+        EXPECT_EQ(recorded, get_state(guest_file{fs, path}));
+
+        utils::buffer_deserializer deserializer{recorded};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{fs}; });
+        guest_file restored{};
+        deserializer.read(restored);
+        EXPECT_EQ(recorded, get_state(restored));
+    }
+
     TEST_F(FileSystemTest, SnapshotRestoreKeepsDeletePendingAndItsPosixOwner)
     {
         file_system saved_fs{this->root, filesystem_mode::read_write};
