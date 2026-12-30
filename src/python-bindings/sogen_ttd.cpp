@@ -832,6 +832,10 @@ namespace sogen::py
                     "has_checkpoint_memory", [](const ttd_trace& self) { return self.native().has_checkpoint_memory(); },
                     "Whether memory_at takes bytes no access shows from checkpoints")
                 .def_prop_ro(
+                    "has_section_views", [](const ttd_trace& self) { return self.native().has_section_views(); },
+                    "Whether the trace records which section views share memory; without it, memory_at misses writes made "
+                    "through another view of the same section")
+                .def_prop_ro(
                     "has_registry_hives", [](const ttd_trace& self) { return self.native().has_registry_hives(); },
                     "Whether the trace holds what the recording read of its registry hives: replays then need no hive files "
                     "(create_emulator(..., load_registry=False))")

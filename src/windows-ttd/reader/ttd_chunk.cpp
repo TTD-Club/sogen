@@ -1584,6 +1584,78 @@ namespace sogen::ttd
         return changes;
     }
 
+    std::vector<std::byte> encode_section_views(const std::span<const section_view> views)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, views.size());
+        section_view previous{};
+        for (const auto& view : views)
+        {
+            const auto unmapped = view.unmap_step != UINT64_MAX;
+            if (view.step < previous.step || view.event_number < previous.event_number ||
+                (unmapped && (view.unmap_step < view.step || view.unmap_event_number < view.event_number)))
+            {
+                throw std::runtime_error("Invalid TTD section view");
+            }
+            for (const auto value : {view.storage, view.offset, view.address, view.size, view.step - previous.step,
+                                     view.event_number - previous.event_number, unmapped ? view.unmap_step - view.step + 1 : 0})
+            {
+                put_varint(raw, value);
+            }
+            if (unmapped)
+            {
+                put_varint(raw, view.unmap_event_number - view.event_number);
+            }
+            previous = view;
+        }
+        return compress_table(raw, "section views");
+    }
+
+    std::vector<section_view> decode_section_views(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        const auto count = reader.varint();
+        // Every view takes at least seven bytes.
+        if (count > raw.size() / 7)
+        {
+            throw std::runtime_error("Invalid TTD section views");
+        }
+        const auto advance = [](const uint64_t value, const uint64_t delta) {
+            if (delta > UINT64_MAX - value)
+            {
+                throw std::runtime_error("Invalid TTD section view");
+            }
+            return value + delta;
+        };
+        std::vector<section_view> views(static_cast<size_t>(count));
+        section_view previous{};
+        for (auto& view : views)
+        {
+            for (auto* value : {&view.storage, &view.offset, &view.address, &view.size})
+            {
+                *value = reader.varint();
+            }
+            view.step = advance(previous.step, reader.varint());
+            view.event_number = advance(previous.event_number, reader.varint());
+            if (const auto steps = reader.varint())
+            {
+                view.unmap_step = advance(view.step, steps - 1);
+                view.unmap_event_number = advance(view.event_number, reader.varint());
+            }
+            if (!view.size || view.size > UINT64_MAX - view.offset || view.size > UINT64_MAX - view.address)
+            {
+                throw std::runtime_error("Invalid TTD section view");
+            }
+            previous = view;
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD section views");
+        }
+        return views;
+    }
+
     std::vector<std::byte> encode_module_machines(const std::span<const module_entry> modules)
     {
         std::vector<std::byte> raw{};

@@ -372,6 +372,12 @@ namespace sogen::ttd
     std::vector<std::byte> encode_mapping_changes(std::span<const mapping_change> changes);
     std::vector<mapping_change> decode_mapping_changes(std::span<const std::byte> compressed);
 
+    // The section views section is a zstd frame of varints: the count, then per view in mapping order its storage,
+    // offset, address and size, the step and event_number deltas to the previous view's mapping, and 0 for a view never
+    // unmapped, or else the distance from its mapping to its unmapping in steps plus one and in events.
+    std::vector<std::byte> encode_section_views(std::span<const section_view> views);
+    std::vector<section_view> decode_section_views(std::span<const std::byte> compressed);
+
     std::vector<std::byte> encode_threads(const thread_table& threads);
     thread_table decode_threads(std::span<const std::byte> compressed);
 

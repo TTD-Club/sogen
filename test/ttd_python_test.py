@@ -131,6 +131,24 @@ def main() -> None:
         else:
             raise AssertionError("run_to went on after the emulator ran")
 
+        # Section views: a write through one view shows in the others, without an access at their addresses.
+        assert trace.has_section_views
+        watched = int(re.search(r"ttd-views ([0-9A-Fa-f]+)", recording).group(1), 16)
+        stores = {}
+        for event in trace.events(kinds=ttd.WRITE):
+            if event.size == 8 and event.data[2:] == b"\0\0\0\0\xc7\x5e":
+                stores.setdefault(event.data[0], event)
+        assert sorted(stores) == [1, 2, 3, 4, 5, 6], stores
+        assert [number for number, event in stores.items() if event.address == watched] == [1], stores
+        view_offsets = {0: 2, 0x200: 3, 0x1000: 4, 0x10000: 5}
+        for position in (stores[2].position, stores[4].position, stores[5].position, stores[6].position):
+            replay.seek(position)
+            for offset, number in view_offsets.items():
+                shown = trace.memory_at(position, watched + offset, 8)
+                if stores[number].position <= position:
+                    assert bytes(shown) == stores[number].data, (position, hex(offset), shown)
+                assert None in shown or bytes(shown) == emulator.read_memory(watched + offset, 8), (position, hex(offset))
+
         # cpu_at: the registers at a position from the nearest register snapshot and a replay on a standalone CPU. They
         # equal a full replay's everywhere but right before a thread switch, where cpu_at already has the next
         # thread's registers. memory_at and read_memory: the bytes at a position from the recorded accesses.

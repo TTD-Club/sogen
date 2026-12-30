@@ -540,6 +540,15 @@ namespace sogen::ttd
                 memory_regions_ = decode_memory_regions(read_bytes(section.offset, section.size));
                 has_memory_regions_ = true;
             }
+            else if (section.type == section_type::section_views)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                section_views_ = decode_section_views(read_bytes(section.offset, section.size));
+                has_section_views_ = true;
+            }
             else if (section.type == section_type::checkpoint_memory)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -1957,8 +1966,100 @@ namespace sogen::ttd
         {
             return {};
         }
+
+        std::vector<const section_view*> views{};
+        for (const auto& view : section_views_)
+        {
+            if (view.step <= position && position < view.unmap_step && overlaps(view.address, view.size, address, size))
+            {
+                views.push_back(&view);
+            }
+        }
+        if (views.empty())
+        {
+            return memory_outside_sections(position, address, size, control);
+        }
+        std::ranges::sort(views, {}, &section_view::address);
+
+        struct memory_part
+        {
+            uint64_t index{};
+            uint64_t size{};
+            const section_view* view{};
+        };
+
+        std::vector<memory_part> parts{};
+        uint64_t covered = 0;
+        for (const auto* view : views)
+        {
+            const auto begin = view->address > address ? view->address - address : 0;
+            const auto end = std::min(size, view->address + view->size - address);
+            if (begin < covered)
+            {
+                throw std::runtime_error("TTD section views overlap");
+            }
+            if (begin > covered)
+            {
+                parts.push_back({.index = covered, .size = begin - covered});
+            }
+            parts.push_back({.index = begin, .size = end - begin, .view = view});
+            covered = end;
+        }
+        if (covered < size)
+        {
+            parts.push_back({.index = covered, .size = size - covered});
+        }
+
+        const auto read_part = [&](const memory_part& part, const operation_control& part_control) {
+            return part.view ? memory_from_section(position, *part.view, address + part.index, part.size, part_control)
+                             : memory_outside_sections(position, address + part.index, part.size, part_control);
+        };
+        if (parts.size() == 1)
+        {
+            return read_part(parts.front(), control);
+        }
+        const operation_control part_control{.interrupted = control.interrupted};
+        std::vector<std::optional<uint8_t>> value{};
+        value.reserve(static_cast<size_t>(size));
+        for (size_t done = 0; done < parts.size(); ++done)
+        {
+            control.report(done, parts.size());
+            const auto bytes = read_part(parts[done], part_control);
+            value.insert(value.end(), bytes.begin(), bytes.end());
+        }
+        return value;
+    }
+
+    std::vector<std::optional<uint8_t>> trace::memory_outside_sections(const uint64_t position, const uint64_t address, const uint64_t size,
+                                                                       const operation_control& control)
+    {
         return checkpoint_memory_offsets_.empty() ? memory_from_accesses(position, address, size, control)
                                                   : memory_from_checkpoint(position, address, size, control);
+    }
+
+    std::vector<std::optional<uint8_t>> trace::memory_from_section(const uint64_t position, const section_view& view,
+                                                                   const uint64_t address, const uint64_t size,
+                                                                   const operation_control& control)
+    {
+        const auto first = view.offset + (address - view.address);
+        std::vector<memory_alias> aliases{};
+        for (const auto& other : section_views_)
+        {
+            if (other.storage != view.storage || !overlaps(other.offset, other.size, first, size))
+            {
+                continue;
+            }
+            const auto begin = std::max(other.offset, first);
+            const auto end = std::min(other.offset + other.size, first + size);
+            aliases.push_back({.address = other.address + (begin - other.offset),
+                               .size = end - begin,
+                               .index = begin - first,
+                               .first_event = other.event_number,
+                               .end_event = other.unmap_event_number});
+        }
+        // An execute event has the bytes the backend ran, which it may have translated before a write through another view.
+        return memory_from_aliases(position, aliases, size, all_access_kinds & ~static_cast<uint64_t>(access_kind::execute), false,
+                                   control);
     }
 
     std::vector<std::optional<uint8_t>> trace::memory_from_checkpoint(const uint64_t position, const uint64_t address, const uint64_t size,
@@ -2165,6 +2266,67 @@ namespace sogen::ttd
     std::vector<std::optional<uint8_t>> trace::memory_from_accesses(const uint64_t position, const uint64_t address, const uint64_t size,
                                                                     const operation_control& control)
     {
+        const memory_alias alias{.address = address, .size = size, .end_event = metadata_.event_count};
+        auto value = memory_from_aliases(position, std::span(&alias, 1), size, all_access_kinds, true, control);
+        // What no access shows is what the checkpoint the position replays from holds, unless remapped since.
+        if (!checkpoint_memory_offsets_.empty() && std::ranges::any_of(value, [](const auto& byte) { return !byte; }))
+        {
+            fill_from_checkpoint(position, address, first_event_after(position), value);
+        }
+        return value;
+    }
+
+    std::vector<trace::number_range> trace::alias_candidates(const std::span<const memory_alias> aliases, const uint64_t kind_mask,
+                                                             const uint64_t first_number, const uint64_t end_number)
+    {
+        // Views that come and go tend to reuse the same addresses.
+        std::map<std::pair<uint64_t, uint64_t>, std::vector<number_range>> by_pages{};
+        std::vector<number_range> clipped{};
+        for (const auto& alias : aliases)
+        {
+            const auto first_event = std::max(first_number, alias.first_event);
+            const auto end_event = std::min(end_number, alias.end_event);
+            if (first_event >= end_event)
+            {
+                continue;
+            }
+            const std::pair pages{alias.address / page_size, last_byte(alias.address, alias.size) / page_size};
+            const auto [found, added] = by_pages.try_emplace(pages);
+            if (added)
+            {
+                found->second = candidates(pages.first, pages.second, kind_mask, first_number, end_number);
+            }
+            for (const auto& range : found->second)
+            {
+                const auto begin = std::max(range.begin, first_event);
+                const auto end = std::min(range.end, end_event);
+                if (begin < end)
+                {
+                    clipped.push_back({.begin = begin, .end = end});
+                }
+            }
+        }
+        std::ranges::sort(clipped, {}, &number_range::begin);
+
+        std::vector<number_range> ranges{};
+        for (const auto& range : clipped)
+        {
+            if (!ranges.empty() && range.begin < ranges.back().end)
+            {
+                ranges.back().end = std::max(ranges.back().end, range.end);
+            }
+            else
+            {
+                ranges.push_back(range);
+            }
+        }
+        return ranges;
+    }
+
+    std::vector<std::optional<uint8_t>> trace::memory_from_aliases(const uint64_t position, const std::span<const memory_alias> aliases,
+                                                                   const uint64_t size, const uint64_t kind_mask, const bool remappable,
+                                                                   const operation_control& control)
+    {
         std::vector<std::optional<uint8_t>> value(static_cast<size_t>(size));
         // Per byte: whether an access settled it, and whether the latest access up to the position was found (an older
         // one says less).
@@ -2181,45 +2343,72 @@ namespace sogen::ttd
             const auto* bytes = reinterpret_cast<const std::byte*>(event.payload.data());
             return std::vector<std::byte>(bytes, bytes + event.size);
         };
-        const auto last = last_byte(address, size);
-        const auto before = candidates(address / page_size, last / page_size, all_access_kinds, 0, boundary);
-        const auto after = candidates(address / page_size, last / page_size, all_access_kinds, boundary, metadata_.event_count);
+        const auto before = alias_candidates(aliases, kind_mask, 0, boundary);
+        const auto after = alias_candidates(aliases, kind_mask, boundary, metadata_.event_count);
         const auto total = before.size() + after.size();
         uint64_t done = 0;
+
+        const auto aliases_during = [&](const number_range& range) {
+            std::vector<const memory_alias*> live{};
+            for (const auto& alias : aliases)
+            {
+                if (alias.first_event < range.end && range.begin < alias.end_event)
+                {
+                    live.push_back(&alias);
+                }
+            }
+            return live;
+        };
+        // Calls visit(index, address, offset in the access) for each queried byte that event `number` accesses.
+        const auto visit_bytes = [kind_mask](const std::span<const memory_alias* const> live, const access_event& event,
+                                             const uint64_t number, const auto& visit) {
+            if (!(kind_mask & static_cast<uint64_t>(event.kind)))
+            {
+                return;
+            }
+            for (const auto* alias : live)
+            {
+                if (number < alias->first_event || number >= alias->end_event ||
+                    !overlaps(event.address, event.size, alias->address, alias->size))
+                {
+                    continue;
+                }
+                for (auto byte = std::max(event.address, alias->address);
+                     byte < std::min(event.address + event.size, alias->address + alias->size); ++byte)
+                {
+                    visit(static_cast<size_t>(alias->index + (byte - alias->address)), byte, static_cast<size_t>(byte - event.address));
+                }
+            }
+        };
 
         // The latest access up to the position shows a byte, unless its memory was mapped or unmapped since.
         for (const auto& range : std::views::reverse(before))
         {
             control.report(done++, total);
+            const auto live = aliases_during(range);
             for (auto number = range.end; unseen_before && number-- > range.begin;)
             {
                 const auto event = event_at(number);
-                if (!overlaps(event.address, event.size, address, size))
-                {
-                    continue;
-                }
                 std::vector<std::byte> data{};
-                for (auto byte = std::max(event.address, address); byte < std::min(event.address + event.size, address + size); ++byte)
-                {
-                    const auto index = static_cast<size_t>(byte - address);
+                visit_bytes(live, event, number, [&](const size_t index, const uint64_t byte, const size_t offset) {
                     if (seen_before[index])
                     {
-                        continue;
+                        return;
                     }
                     seen_before[index] = true;
                     --unseen_before;
-                    if (remapped(byte, number, boundary))
+                    if (remappable && remapped(byte, number, boundary))
                     {
-                        continue;
+                        return;
                     }
                     if (data.empty())
                     {
                         data = event_bytes(event);
                     }
-                    value[index] = static_cast<uint8_t>(data.at(static_cast<size_t>(byte - event.address)));
+                    value[index] = static_cast<uint8_t>(data.at(offset));
                     settled[index] = true;
                     --unsettled;
-                }
+                });
             }
         }
 
@@ -2231,41 +2420,30 @@ namespace sogen::ttd
                 break;
             }
             control.report(done++, total);
+            const auto live = aliases_during(range);
             for (auto number = range.begin; unsettled && number < range.end; ++number)
             {
                 const auto event = event_at(number);
-                if (!overlaps(event.address, event.size, address, size))
-                {
-                    continue;
-                }
                 const auto shows = event.kind == access_kind::read || event.kind == access_kind::execute;
                 std::vector<std::byte> data{};
-                for (auto byte = std::max(event.address, address); byte < std::min(event.address + event.size, address + size); ++byte)
-                {
-                    const auto index = static_cast<size_t>(byte - address);
+                visit_bytes(live, event, number, [&](const size_t index, const uint64_t byte, const size_t offset) {
                     if (settled[index])
                     {
-                        continue;
+                        return;
                     }
                     settled[index] = true;
                     --unsettled;
-                    if (!shows || remapped(byte, boundary, number))
+                    if (!shows || (remappable && remapped(byte, boundary, number)))
                     {
-                        continue;
+                        return;
                     }
                     if (data.empty())
                     {
                         data = event_bytes(event);
                     }
-                    value[index] = static_cast<uint8_t>(data.at(static_cast<size_t>(byte - event.address)));
-                }
+                    value[index] = static_cast<uint8_t>(data.at(offset));
+                });
             }
-        }
-
-        // What no access shows is what the checkpoint the position replays from holds, unless remapped since.
-        if (!checkpoint_memory_offsets_.empty() && std::ranges::any_of(value, [](const auto& byte) { return !byte; }))
-        {
-            fill_from_checkpoint(position, address, boundary, value);
         }
         return value;
     }

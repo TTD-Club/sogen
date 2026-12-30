@@ -770,7 +770,14 @@ found through the section table (24-byte entries `type, offset, size`):
   each external state. The third records every noninitial thread ID with its position and event number. This keeps
   managed child traces standalone-replayable and distinguishes mutations made before and after a checkpoint at the
   same instruction position.
-
+- Section views (type 31, size = compressed bytes; absent in older traces): every view of a section whose views share
+  host memory, mapped before or while recording. A write through one view changes the others without an event at their
+  addresses, so `memory_at` reads a view from the reads and writes through all views of the same section memory, unmapped
+  ones included. A zstd frame of varints: the count, then per view in mapping order the section memory's id, the offset in
+  it, address, size, the position and event-number deltas, and the distance in positions to its unmapping plus one (0:
+  never unmapped, else followed by the distance in events). In traces without it (`Trace.has_section_views`), `memory_at`
+  on one view misses writes through another. Address queries (`accesses`, `next_access`, ...) always match the address
+  an access used, not other views of the memory. Writes another process makes to a shared section are not recorded.
 
 Unknown section types are ignored, so sections can be added without a new
 version. The library reads versions 1-4 and 7-10 (`ttd::is_supported_trace_version`;
