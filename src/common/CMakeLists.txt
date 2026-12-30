@@ -25,3 +25,8 @@ if(WIN)
     iphlpapi
   )
 endif()
+
+if(MINGW)
+  # Take the wide directory functions from mingw_dirent.cpp instead of the MinGW runtime.
+  target_link_options(emulator-common INTERFACE "LINKER:--undefined=_wopendir")
+endif()

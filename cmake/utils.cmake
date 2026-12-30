@@ -558,3 +558,13 @@ macro(sogen_enable_sccache)
     endif()
   endif()
 endmacro()
+
+##########################################
+
+# libstdc++'s remove_all never returns when it reaches a path past MAX_PATH that Windows refuses to remove, so MinGW
+# programs ask for long paths, which Windows grants where the LongPathsEnabled policy is set.
+function(sogen_enable_long_paths target)
+  if(MINGW)
+    target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src/common/resources/long-path-aware.rc")
+  endif()
+endfunction()
