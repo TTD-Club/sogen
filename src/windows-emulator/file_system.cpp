@@ -3,6 +3,8 @@
 #include "filesystem/host_directory_provider.hpp"
 #include "filesystem/layered_provider.hpp"
 
+#include <utils/host_path.hpp>
+
 #include <sys/stat.h>
 
 namespace sogen
@@ -733,7 +735,7 @@ namespace sogen
             // The host's spelling of the trailing components that name the same entries.
             std::error_code ec{};
             const auto host_path = this->translate(windows_path{drive + u"\\" + std::u16string(spelled)}).value_or(std::filesystem::path{});
-            const auto canonical = host_path.empty() ? host_path : std::filesystem::canonical(host_path, ec);
+            const auto canonical = host_path.empty() ? host_path : utils::canonical(host_path, ec);
             if (!ec && !canonical.empty())
             {
                 std::vector<std::u16string> host_parts{};

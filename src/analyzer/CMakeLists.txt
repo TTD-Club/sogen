@@ -10,6 +10,7 @@ target_link_libraries(analyzer PRIVATE windows-analyzer linux-analyzer macos-ana
 
 set_property(GLOBAL PROPERTY VS_STARTUP_PROJECT analyzer)
 
+sogen_enable_long_paths(analyzer)
 sogen_strip_target(analyzer)
 sogen_sign_fex_host(analyzer HYPERVISOR)
 

@@ -7,6 +7,7 @@
 
 #include <platform/compiler.hpp>
 #include <platform/unicode.hpp>
+#include <utils/host_path.hpp>
 #include <utils/string.hpp>
 
 #ifdef OS_WINDOWS
@@ -337,44 +338,6 @@ namespace sogen
         }
 
 #ifdef OS_WINDOWS
-        // Win32 file functions reject a path past MAX_PATH, CreateDirectoryW already past MAX_PATH - 12, unless the
-        // process is long path aware, which in turn needs the LongPathsEnabled system policy. The extended-length
-        // prefix lifts the limit unconditionally. As in LLVM's widenPath, only a path that needs it gets it, so every
-        // other one keeps the form it is logged and compared in.
-        std::filesystem::path to_host_api_path(const std::filesystem::path& path)
-        {
-            constexpr size_t longest_plain_path = MAX_PATH - 12;
-            constexpr std::wstring_view extended_prefix = LR"(\\?\)";
-            constexpr std::wstring_view unc_prefix = LR"(\\)";
-            constexpr std::wstring_view extended_unc_prefix = LR"(\\?\UNC\)";
-
-            if (path.native().size() < longest_plain_path || path.native().starts_with(extended_prefix))
-            {
-                return path;
-            }
-
-            std::error_code ec{};
-            const auto native = std::filesystem::absolute(path, ec).lexically_normal().native();
-            if (ec)
-            {
-                return path;
-            }
-
-            if (native.starts_with(unc_prefix))
-            {
-                return std::wstring{extended_unc_prefix} + native.substr(unc_prefix.size());
-            }
-
-            return std::wstring{extended_prefix} + native;
-        }
-#else
-        std::filesystem::path to_host_api_path(const std::filesystem::path& path)
-        {
-            return path;
-        }
-#endif
-
-#ifdef OS_WINDOWS
         struct find_handle_deleter
         {
             void operator()(void* handle) const noexcept
@@ -518,7 +481,7 @@ namespace sogen
             return std::nullopt;
         }
 
-        return to_host_api_path(*host_path);
+        return utils::to_host_api_path(*host_path);
     }
 
     std::optional<std::filesystem::path> host_directory_provider::resolve_host_path(const windows_path& path) const
@@ -574,7 +537,7 @@ namespace sogen
             }
         }
 
-        auto resolved = weakly_canonical(candidate, ec);
+        auto resolved = utils::weakly_canonical(candidate, ec);
         if (ec)
         {
             return candidate;
@@ -852,7 +815,7 @@ namespace sogen
             std::filesystem::remove(*host_to, ec);
         }
 #endif
-        std::filesystem::rename(*host_from, *host_to, ec);
+        utils::rename(*host_from, *host_to, ec);
         return ec ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
     }
 
