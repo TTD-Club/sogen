@@ -4,6 +4,7 @@
 #include <disassembler.hpp>
 #include <memory_utils.hpp>
 
+#include <utils/background_task.hpp>
 #include <utils/compression.hpp>
 #include <utils/finally.hpp>
 
@@ -30,15 +31,8 @@ namespace sogen::ttd
         constexpr int code_table_compression_level = 9;
         constexpr size_t max_instruction_size = 15;
 
-        // The length of an instruction the backend executed without decoding it (size 0: it raises an exception), as
-        // capstone decodes it, or 1 when capstone cannot decode it either. Recording and replay both use this, so the
-        // execute event matches.
-        size_t executed_size(windows_emulator& emu, const uint64_t address, const size_t reported)
+        size_t decoded_size(windows_emulator& emu, const uint64_t address)
         {
-            if (reported)
-            {
-                return reported;
-            }
             auto& cpu = emu.active_x64_cpu();
             std::array<uint8_t, max_instruction_size> bytes{};
             size_t readable = 0;
@@ -50,6 +44,14 @@ namespace sogen::ttd
             const auto decoded =
                 decoder.disassemble(cpu, cpu.reg<uint16_t>(x86_register::cs), std::span(bytes).first(readable), 1, address);
             return decoded.empty() ? 1 : static_cast<size_t>(decoded[0].size);
+        }
+
+        // The length of an instruction the backend executed without decoding it (size 0: it raises an exception), as
+        // capstone decodes it, or 1 when capstone cannot decode it either. Recording and replay both use this, so the
+        // execute event matches.
+        size_t executed_size(windows_emulator& emu, const uint64_t address, const size_t reported)
+        {
+            return reported ? reported : decoded_size(emu, address);
         }
 
         uint64_t mix_position(uint64_t position)
@@ -65,12 +67,8 @@ namespace sogen::ttd
         // and replays run them here instead, before the backend does: the result derives from the position, with the
         // flags of a successful call. Both only exist with a register operand (0F C7 /6 and /7); with a LOCK or REP
         // prefix the backend raises #UD.
-        void run_random_instruction(windows_emulator& emu, const uint64_t address, const std::span<const uint8_t> instruction)
+        void run_random_candidate(windows_emulator& emu, const uint64_t address, const std::span<const uint8_t> instruction)
         {
-            if (instruction.size() < 3 || instruction[instruction.size() - 3] != 0x0F || instruction[instruction.size() - 2] != 0xC7)
-            {
-                return;
-            }
             constexpr std::array<uint8_t, 6> segment_prefixes{0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65};
             size_t offset = 0;
             size_t operand_size = 4;
@@ -128,6 +126,14 @@ namespace sogen::ttd
             constexpr uint32_t status_flags = 0x8D5;
             cpu.reg<uint32_t>(x86_register::eflags, (cpu.reg<uint32_t>(x86_register::eflags) & ~status_flags) | carry_flag);
             cpu.reg<uint64_t>(x86_register::rip, address + instruction.size());
+        }
+
+        void run_random_instruction(windows_emulator& emu, const uint64_t address, const std::span<const uint8_t> instruction)
+        {
+            if (instruction.size() >= 3 && instruction[instruction.size() - 3] == 0x0F && instruction[instruction.size() - 2] == 0xC7)
+            {
+                run_random_candidate(emu, address, instruction);
+            }
         }
 
         void run_random_instruction(windows_emulator& emu, const uint64_t address, const size_t size)
@@ -779,12 +785,10 @@ namespace sogen::ttd
         }
         if (size < inline_data_limit)
         {
-            const auto* cached = caches_instructions_ ? instruction_cache_.find(address) : nullptr;
-            if (cached && cached_instructions_[static_cast<size_t>(*cached)].size == size)
+            if (const auto* entry = caches_instructions_ ? find_cached_instruction(address, size) : nullptr)
             {
-                const auto& entry = cached_instructions_[static_cast<size_t>(*cached)];
-                event.payload = entry.bytes;
-                chunk_code_ids_.push_back(entry.code_id);
+                event.payload = entry->bytes;
+                chunk_code_ids_.push_back(entry->code_id);
             }
             else
             {
@@ -797,8 +801,14 @@ namespace sogen::ttd
                 chunk_code_ids_.push_back(code_id);
                 if (caches_instructions_)
                 {
+                    // Forgetting an address only reaches its latest entry.
+                    if (const auto* replaced = instruction_cache_.find(address))
+                    {
+                        cached_instructions_[static_cast<size_t>(*replaced)].size = 0;
+                    }
                     instruction_cache_.set(address, cached_instructions_.size());
-                    cached_instructions_.push_back({.size = size, .bytes = event.payload, .code_id = code_id});
+                    cached_instructions_.push_back({.address = address, .size = size, .bytes = event.payload, .code_id = code_id});
+                    previous_instruction_ = cached_instructions_.size() - 1;
                     const auto last = last_byte(address, size);
                     for (auto page = address / page_size; page <= last / page_size; ++page)
                     {
@@ -824,6 +834,32 @@ namespace sogen::ttd
         }
         push_event(event);
         return event.payload;
+    }
+
+    const recorder::cached_instruction* recorder::find_cached_instruction(const uint64_t address, const size_t size)
+    {
+        const auto matches = [&](const size_t index) {
+            return index < cached_instructions_.size() && cached_instructions_[index].address == address &&
+                   cached_instructions_[index].size == size;
+        };
+        auto* previous = previous_instruction_ < cached_instructions_.size() ? &cached_instructions_[previous_instruction_] : nullptr;
+        if (previous && matches(previous->next))
+        {
+            previous_instruction_ = previous->next;
+            return &cached_instructions_[previous_instruction_];
+        }
+
+        const auto* latest = instruction_cache_.find(address);
+        if (!latest || !matches(static_cast<size_t>(*latest)))
+        {
+            return nullptr;
+        }
+        previous_instruction_ = static_cast<size_t>(*latest);
+        if (previous)
+        {
+            previous->next = previous_instruction_;
+        }
+        return &cached_instructions_[previous_instruction_];
     }
 
     void recorder::forget_instructions(const uint64_t address, const uint64_t size)
@@ -1398,26 +1434,6 @@ namespace sogen::ttd
                                    .size = encoded.size()});
         }
         pages_ = {};
-        const auto code = utils::compression::zstd::compress(bytes_of(code_.entries()), code_table_compression_level);
-        if (code.empty())
-        {
-            throw std::runtime_error("Cannot compress TTD code table");
-        }
-        const auto manifest = encode_manifest(manifest_);
-        const auto syscalls = encode_syscalls(syscalls_);
-        const auto syscall_registers = encode_syscall_registers(syscalls_.entries, syscalls_.registers);
-        const auto modules = encode_modules(modules_);
-        const auto threads = encode_threads(threads_);
-        const auto exports = encode_exports(modules_);
-        const auto forwarders = encode_export_forwarders(modules_);
-        const auto snapshots = encode_register_snapshots(register_snapshots_);
-        const auto mappings = encode_mapping_changes(mapping_changes_);
-        const auto machines = encode_module_machines(modules_);
-        const auto stacks = encode_thread_stacks(thread_stacks_);
-        const auto regions = encode_memory_regions(memory_regions_);
-        const auto section_views = encode_section_views(section_views_);
-        const auto memory_offsets = encode_checkpoint_memory_offsets(checkpoint_memory_offsets_);
-        const auto page_checkpoints = encode_page_checkpoint_indices(page_checkpoint_indices_);
         // Everything this emulator read of its hives since it was created, which covers what a replay from any
         // checkpoint reads, even where this run found the data cached.
         std::vector<recorded_hive_file> hive_files{};
@@ -1429,15 +1445,51 @@ namespace sogen::ttd
                 file.ranges.emplace_back(offset, std::move(bytes));
             }
         }
-        const auto hives = encode_registry_hives(hive_files);
-        hive_files.clear();
-        const auto network = encode_network_inputs(network_inputs_);
-        network_inputs_ = {};
+
+        const auto encode = [](auto encoder) { return utils::background_task(std::move(encoder)); };
+        auto code_task =
+            encode([this] { return utils::compression::zstd::compress(bytes_of(code_.entries()), code_table_compression_level); });
+        auto syscalls_task = encode([this] { return encode_syscalls(syscalls_); });
+        auto syscall_registers_task = encode([this] { return encode_syscall_registers(syscalls_.entries, syscalls_.registers); });
+        auto modules_task = encode([this] { return encode_modules(modules_); });
+        auto exports_task = encode([this] { return encode_exports(modules_); });
+        auto forwarders_task = encode([this] { return encode_export_forwarders(modules_); });
+        auto snapshots_task = encode([this] { return encode_register_snapshots(register_snapshots_); });
+        auto regions_task = encode([this] { return encode_memory_regions(memory_regions_); });
+        auto hives_task = encode([&hive_files] { return encode_registry_hives(hive_files); });
+        auto network_task = encode([this] { return encode_network_inputs(network_inputs_); });
+        auto external_states_task = encode([this] { return encode_external_states(external_states_); });
+
+        const auto manifest = encode_manifest(manifest_);
+        const auto threads = encode_threads(threads_);
+        const auto mappings = encode_mapping_changes(mapping_changes_);
+        const auto machines = encode_module_machines(modules_);
+        const auto stacks = encode_thread_stacks(thread_stacks_);
+        const auto section_views = encode_section_views(section_views_);
+        const auto memory_offsets = encode_checkpoint_memory_offsets(checkpoint_memory_offsets_);
+        const auto page_checkpoints = encode_page_checkpoint_indices(page_checkpoint_indices_);
         const auto network_events = encode_native_network_records(network_events_);
-        network_events_ = {};
-        const auto external_states = encode_external_states(external_states_);
         const auto external_writes = encode_external_write_events(external_write_events_);
         const auto windows_inputs = encode_windows_replay_inputs(windows_replay_inputs_);
+
+        const auto code = code_task.get();
+        if (code.empty())
+        {
+            throw std::runtime_error("Cannot compress TTD code table");
+        }
+        const auto syscalls = syscalls_task.get();
+        const auto syscall_registers = syscall_registers_task.get();
+        const auto modules = modules_task.get();
+        const auto exports = exports_task.get();
+        const auto forwarders = forwarders_task.get();
+        const auto snapshots = snapshots_task.get();
+        const auto regions = regions_task.get();
+        const auto hives = hives_task.get();
+        const auto network = network_task.get();
+        const auto external_states = external_states_task.get();
+        hive_files.clear();
+        network_inputs_ = {};
+        network_events_ = {};
         const std::array sections{
             section_entry{.type = section_type::chunk_table, .offset = append_to_file(bytes_of(chunks_)), .size = chunks_.size()},
             section_entry{

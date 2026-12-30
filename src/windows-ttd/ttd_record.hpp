@@ -175,10 +175,13 @@ namespace sogen::ttd
         // every way code can change is observed: guest and host writes are recorded and mapping changes reported.
         struct cached_instruction
         {
+            uint64_t address{};
             uint64_t size{};
             std::array<uint8_t, inline_data_limit> bytes{};
             // The instruction's id in code_.
             uint64_t code_id{};
+            // Index in cached_instructions_ of the instruction that ran after this one last time.
+            size_t next{SIZE_MAX};
         };
 
         // The code id of each execute event in the open chunk, in order.
@@ -267,6 +270,8 @@ namespace sogen::ttd
         // Index in cached_instructions_ by address; a forgotten instruction keeps its entry with size 0.
         flat_map instruction_cache_{};
         std::vector<cached_instruction> cached_instructions_{};
+        size_t previous_instruction_{SIZE_MAX};
+        const cached_instruction* find_cached_instruction(uint64_t address, size_t size);
         // Index in cached_pages_ by page number: the cached instruction addresses in each page.
         flat_map cached_instructions_by_page_{};
         std::vector<std::vector<uint64_t>> cached_pages_{};
