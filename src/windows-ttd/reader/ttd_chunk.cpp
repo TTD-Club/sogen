@@ -85,6 +85,27 @@ namespace sogen::ttd
             return 0;
         }
 
+        // The first position from `position` on whose byte is in displacement_opcodes; it may lie beyond `end`. Needs 8
+        // readable bytes from every position before `end`.
+        size_t find_displacement_opcode(const uint8_t* bytes, size_t position, const size_t end)
+        {
+            constexpr uint64_t each_byte = 0x0101010101010101;
+            // Marks zero bytes. Only marks above the lowest one can be wrong.
+            const auto zero_bytes = [](const uint64_t value) { return (value - each_byte) & ~value & (each_byte * 0x80); };
+            for (; position < end; position += sizeof(uint64_t))
+            {
+                uint64_t value{};
+                memcpy(&value, bytes + position, sizeof(value));
+                const auto found = zero_bytes((value | each_byte) ^ (each_byte * 0xE9)) |
+                                   zero_bytes((value | (each_byte * 0x04)) ^ (each_byte * 0x4C)) | zero_bytes(~value);
+                if (found)
+                {
+                    return position + static_cast<size_t>(std::countr_zero(found)) / 8;
+                }
+            }
+            return position;
+        }
+
         // Turns relative displacements into block offsets (or back), so repeated targets become repeated bytes. Only
         // displacements in [-2^24, 2^24) are converted, into the same range, so the decoder finds the same ones. A
         // rejected candidate skips to its displacement's last byte, so no later conversion changes a byte the
@@ -98,7 +119,7 @@ namespace sogen::ttd
             }
             auto* bytes = reinterpret_cast<uint8_t*>(data.data());
             const auto end = data.size() - lookahead;
-            for (size_t i = 0; i < end;)
+            for (auto i = find_displacement_opcode(bytes, 0, end); i < end; i = find_displacement_opcode(bytes, i, end))
             {
                 const auto distance = displacement_at(bytes + i);
                 if (!distance)
