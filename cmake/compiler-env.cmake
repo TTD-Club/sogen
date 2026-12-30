@@ -261,9 +261,16 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
       SOGEN_EMSCRIPTEN_SUPPORT_NODEJS=1
     )
 
+    sogen_add_c_and_cxx_compile_options(
+      -pthread
+    )
+
     add_link_options(
       -lnodefs.js -sNODERAWFS=1
       -sENVIRONMENT=node
+      # Starting a worker needs the main thread's event loop, so main() runs on a thread of its own.
+      -pthread
+      -sPROXY_TO_PTHREAD
       --pre-js ${CMAKE_CURRENT_LIST_DIR}/misc/node-pre-script.js
     )
   else() 
