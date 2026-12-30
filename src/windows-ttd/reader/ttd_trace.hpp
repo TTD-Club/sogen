@@ -414,6 +414,20 @@ namespace sogen::ttd
             return has_memory_regions_;
         }
 
+        // The section views mapped while recording, in the order they were mapped; empty for traces recorded before they
+        // were (has_section_views).
+        std::span<const section_view> section_views() const
+        {
+            return section_views_;
+        }
+
+        // Whether the trace records section views. Without them, memory_at cannot tell that a write through one view
+        // changed another, and shows bytes from before the write there.
+        bool has_section_views() const
+        {
+            return has_section_views_;
+        }
+
         // Whether memory_at can take bytes no access shows from checkpoints (traces recorded with the checkpoint memory
         // section).
         bool has_checkpoint_memory() const
@@ -498,7 +512,10 @@ namespace sogen::ttd
         // Otherwise: each byte from the latest access at or before the position that shows it (a read, a write, a host
         // write, or executed bytes), else from the first later access if that one reads or executes it; an access
         // counts only when the memory was not mapped or unmapped between it and the position. Nothing for the rest.
-        // Traces without mapping changes cannot tell remapped memory apart. Progress counts candidate chunks.
+        // Traces without mapping changes cannot tell remapped memory apart.
+        // Section views (has_section_views) are read from the reads and writes through every view of the same section
+        // memory, also ones unmapped since. Progress counts candidate chunks, or the parts of a range that views only partly
+        // cover.
         std::vector<std::optional<uint8_t>> memory_at(uint64_t position, uint64_t address, uint64_t size,
                                                       const operation_control& control = {});
         // Progress counts events.
@@ -553,6 +570,8 @@ namespace sogen::ttd
         bool has_thread_stacks_{};
         memory_region_table memory_regions_{};
         bool has_memory_regions_{};
+        std::vector<section_view> section_views_{};
+        bool has_section_views_{};
         // Per checkpoint, where the memory manager's state begins in its decoded state; empty for traces without it.
         std::vector<uint64_t> checkpoint_memory_offsets_{};
         // Per checkpoint, whether it is a page checkpoint; empty for traces without any.
@@ -567,6 +586,30 @@ namespace sogen::ttd
         std::optional<windows_replay_inputs> windows_replay_inputs_{};
         native_network_records native_network_events_{};
 
+        // Part of the queried memory, [index, index + size), which events first_event to end_event - 1 access at `address`.
+        struct memory_alias
+        {
+            uint64_t address{};
+            uint64_t size{};
+            uint64_t index{};
+            uint64_t first_event{};
+            uint64_t end_event{};
+        };
+
+        // The events of `kind_mask` in [first_number, end_number) that may access an alias, as ascending ranges apart from
+        // each other.
+        std::vector<number_range> alias_candidates(std::span<const memory_alias> aliases, uint64_t kind_mask, uint64_t first_number,
+                                                   uint64_t end_number);
+        // `size` bytes from the accesses of `kind_mask` through `aliases`. With `remappable`, a mapping change at an accessed address
+        // ends what the access shows.
+        std::vector<std::optional<uint8_t>> memory_from_aliases(uint64_t position, std::span<const memory_alias> aliases, uint64_t size,
+                                                                uint64_t kind_mask, bool remappable, const operation_control& control);
+        // memory_at for a range inside `view`.
+        std::vector<std::optional<uint8_t>> memory_from_section(uint64_t position, const section_view& view, uint64_t address,
+                                                                uint64_t size, const operation_control& control);
+        // memory_at for a range outside section views.
+        std::vector<std::optional<uint8_t>> memory_outside_sections(uint64_t position, uint64_t address, uint64_t size,
+                                                                    const operation_control& control);
         // memory_at from the accesses to the memory, then the checkpoint for bytes they don't show.
         std::vector<std::optional<uint8_t>> memory_from_accesses(uint64_t position, uint64_t address, uint64_t size,
                                                                  const operation_control& control);

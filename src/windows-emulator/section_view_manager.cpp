@@ -267,6 +267,11 @@ namespace sogen
         {
             memory.set_region_mapped_filename(address, std::move(file_name));
         }
+        if (this->view_change_callback_)
+        {
+            this->view_change_callback_({.address = address, .storage_id = storage_id, .offset = offset, .size = size},
+                                        view_change::mapped);
+        }
         return address;
     }
 
@@ -313,6 +318,26 @@ namespace sogen
         return entry != this->views_.end() && size <= entry->second.size - (address - entry->first);
     }
 
+    std::vector<section_view_manager::mapped_view> section_view_manager::mapped_views() const
+    {
+        std::vector<mapped_view> result{};
+        result.reserve(this->views_.size());
+        for (const auto& [address, mapped] : this->views_)
+        {
+            result.push_back({.address = address, .storage_id = mapped.storage_id, .offset = mapped.offset, .size = mapped.size});
+        }
+        return result;
+    }
+
+    void section_view_manager::set_view_change_callback(view_change_callback callback)
+    {
+        if (callback && this->view_change_callback_)
+        {
+            throw std::logic_error("A section view change callback is already installed");
+        }
+        this->view_change_callback_ = std::move(callback);
+    }
+
     bool section_view_manager::unmap_view(memory_manager& memory, const uint64_t address, const bool preserve_placeholder)
     {
         const auto entry = this->find_view(address);
@@ -329,6 +354,11 @@ namespace sogen
         }
         this->views_.erase(entry);
         this->release_storage(mapped.storage_id);
+        if (this->view_change_callback_)
+        {
+            this->view_change_callback_({.address = base, .storage_id = mapped.storage_id, .offset = mapped.offset, .size = mapped.size},
+                                        view_change::unmapped);
+        }
 
         if (preserve_placeholder &&
             !memory.allocate_memory(base, static_cast<size_t>(mapped.size), memory_permission::none, true, memory_region_kind::placeholder))

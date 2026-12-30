@@ -255,6 +255,10 @@ namespace sogen::ttd
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
         // Lists the regions in [address, address + size) as they are now; at the start (`initial`), only reserved ones.
         void note_memory_regions(uint64_t address, uint64_t size, bool initial);
+        std::vector<section_view> section_views_{};
+        // Index in section_views_ of each mapped view by address.
+        std::unordered_map<uint64_t, size_t> mapped_section_views_{};
+        void note_section_view(const section_view_manager::mapped_view& view, section_view_manager::view_change change);
         // Returns whether the event's thread is another than the previous event's.
         bool note_thread(const access_event& event);
         void note_thread_stack(const emulator_thread& thread, const access_event& event);

@@ -6,6 +6,7 @@
 #include <memory_region.hpp>
 
 #include <compare>
+#include <functional>
 #include <list>
 #include <map>
 #include <optional>
@@ -37,6 +38,22 @@ namespace sogen
 
             bool operator==(const file_stamp&) const = default;
         };
+
+        struct mapped_view
+        {
+            uint64_t address{};
+            uint64_t storage_id{};
+            uint64_t offset{};
+            uint64_t size{};
+        };
+
+        enum class view_change
+        {
+            mapped,
+            unmapped,
+        };
+
+        using view_change_callback = std::function<void(const mapped_view&, view_change)>;
 
         static file_stamp get_file_stamp(const struct compat_stat& info);
 
@@ -76,6 +93,8 @@ namespace sogen
                           uint64_t highest_address, uint64_t address = 0);
         bool unmap_view(memory_manager& memory, uint64_t address, bool preserve_placeholder = false);
         bool contains(uint64_t address, uint64_t size) const;
+        std::vector<mapped_view> mapped_views() const;
+        void set_view_change_callback(view_change_callback callback);
 
         void serialize(utils::buffer_serializer& buffer, const memory_manager& memory) const;
         void capture_snapshot();
@@ -114,6 +133,7 @@ namespace sogen
         uint64_t kept_bytes_{};
         std::map<uint64_t, view> views_{};
         std::map<uint64_t, std::vector<basic_memory_region<nt_memory_permission>>> restored_protections_{};
+        view_change_callback view_change_callback_{};
 
         std::map<uint64_t, view>::const_iterator find_view(uint64_t address) const;
         static void alias_view(memory_manager& memory, uint64_t address, const view& mapped, const utils::shared_host_buffer& host_memory,

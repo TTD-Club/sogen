@@ -419,6 +419,14 @@ namespace sogen::ttd
         });
         emu_.memory.set_region_change_callback(
             [this](const uint64_t address, const uint64_t size) { note_memory_regions(address, size, false); });
+        for (const auto& view : emu_.process.section_views.mapped_views())
+        {
+            note_section_view(view, section_view_manager::view_change::mapped);
+        }
+        emu_.process.section_views.set_view_change_callback(
+            [this](const section_view_manager::mapped_view& view, const section_view_manager::view_change change) {
+                note_section_view(view, change);
+            });
         emu_.set_external_state_change_callback([this] { record_external_state(); });
         emu_.set_external_memory_write_callback([this] { record_external_write(); });
         emu_.process.set_thread_id_observer([this](const uint32_t id) { record_thread_id(id); });
@@ -649,6 +657,32 @@ namespace sogen::ttd
             }
             cursor = region_end;
         }
+    }
+
+    void recorder::note_section_view(const section_view_manager::mapped_view& view, const section_view_manager::view_change change)
+    {
+        const auto step = emu_.get_executed_instructions();
+        if (change == section_view_manager::view_change::mapped)
+        {
+            mapped_section_views_[view.address] = section_views_.size();
+            section_views_.push_back({.storage = view.storage_id,
+                                      .offset = view.offset,
+                                      .address = view.address,
+                                      .size = view.size,
+                                      .step = step,
+                                      .event_number = header_.event_count});
+            return;
+        }
+
+        const auto mapped = mapped_section_views_.find(view.address);
+        if (mapped == mapped_section_views_.end())
+        {
+            throw std::runtime_error("Unmapped a section view the TTD recording does not know");
+        }
+        auto& entry = section_views_[mapped->second];
+        entry.unmap_step = step;
+        entry.unmap_event_number = header_.event_count;
+        mapped_section_views_.erase(mapped);
     }
 
     void recorder::note_thread_stack(const emulator_thread& thread, const access_event& event)
@@ -1329,6 +1363,7 @@ namespace sogen::ttd
         block_hook_.remove();
         emu_.memory.set_mapping_change_callback({});
         emu_.memory.set_region_change_callback({});
+        emu_.process.section_views.set_view_change_callback({});
         emu_.set_external_state_change_callback({});
         emu_.set_external_memory_write_callback({});
         emu_.process.set_thread_id_observer({});
@@ -1380,6 +1415,7 @@ namespace sogen::ttd
         const auto machines = encode_module_machines(modules_);
         const auto stacks = encode_thread_stacks(thread_stacks_);
         const auto regions = encode_memory_regions(memory_regions_);
+        const auto section_views = encode_section_views(section_views_);
         const auto memory_offsets = encode_checkpoint_memory_offsets(checkpoint_memory_offsets_);
         const auto page_checkpoints = encode_page_checkpoint_indices(page_checkpoint_indices_);
         // Everything this emulator read of its hives since it was created, which covers what a replay from any
@@ -1424,6 +1460,7 @@ namespace sogen::ttd
             section_entry{.type = section_type::module_machines, .offset = append_to_file(machines), .size = machines.size()},
             section_entry{.type = section_type::thread_stacks, .offset = append_to_file(stacks), .size = stacks.size()},
             section_entry{.type = section_type::memory_regions, .offset = append_to_file(regions), .size = regions.size()},
+            section_entry{.type = section_type::section_views, .offset = append_to_file(section_views), .size = section_views.size()},
             section_entry{.type = section_type::checkpoint_memory, .offset = append_to_file(memory_offsets), .size = memory_offsets.size()},
             section_entry{.type = section_type::registry_hives, .offset = append_to_file(hives), .size = hives.size()},
             section_entry{.type = section_type::network_inputs, .offset = append_to_file(network), .size = network.size()},

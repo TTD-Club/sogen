@@ -155,6 +155,9 @@ namespace sogen::ttd
         // Windows-only replay provenance: exact process-manager input counts at checkpoints and external-state
         // boundaries, plus thread IDs allocated by the manager. Encoded by encode_windows_replay_inputs.
         windows_replay_inputs = 30,
+        // The views of sections that share memory between guest addresses (see section_view), encoded as described at
+        // encode_section_views; size = compressed bytes.
+        section_views = 31,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -390,6 +393,24 @@ namespace sogen::ttd
         uint64_t event_number{};
         uint64_t address{};
         uint64_t size{};
+    };
+
+    // While mapped, guest memory [address, address + size) was the bytes of section memory `storage` from `offset` on. A
+    // write through one view shows in every view of the same bytes, but its event only has the address written through.
+    // The section memory keeps its bytes while no view maps it, and its id is never reused.
+    struct section_view
+    {
+        uint64_t storage{};
+        uint64_t offset{};
+        uint64_t address{};
+        uint64_t size{};
+        // Mapped at position `step`, after `event_number` events; the start position and 0 for a view that existed when
+        // recording began.
+        uint64_t step{};
+        uint64_t event_number{};
+        // Where it was unmapped, UINT64_MAX for a view still mapped at the end.
+        uint64_t unmap_step{UINT64_MAX};
+        uint64_t unmap_event_number{UINT64_MAX};
     };
 
     // The CPU registers (the backend's save_registers, zstd-compressed) at position `step`, after `event_number` events.

@@ -2,7 +2,8 @@
 // into a known global, code written at runtime and then executed, a ud2 that raises an exception, RDRAND and RDSEED
 // results kept in a known global, a string that only exists transiently, the attributes of an input file the tests
 // create and delete (live host input), and a window that briefly waits for WM_APP (test/ttd_python_test.py injects
-// one). The addresses are printed so the tests can locate the matching trace events.
+// one), and a pagefile section written and read through different views. The addresses are printed so the tests can
+// locate the matching trace events.
 
 #include <array>
 #include <cstdint>
@@ -165,6 +166,73 @@ namespace
         return illegal_instruction_raised;
     }
 
+    struct file_mapping
+    {
+        HANDLE handle{CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 0x20000, nullptr)};
+
+        file_mapping() = default;
+        file_mapping(const file_mapping&) = delete;
+        file_mapping& operator=(const file_mapping&) = delete;
+
+        ~file_mapping()
+        {
+            CloseHandle(handle);
+        }
+
+        uint8_t* map(const DWORD offset, const size_t size) const
+        {
+            return static_cast<uint8_t*>(MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, offset, size));
+        }
+    };
+
+    void store(uint8_t* address, const uint64_t value)
+    {
+        *reinterpret_cast<volatile uint64_t*>(address) = value;
+    }
+
+    uint64_t load(const uint8_t* address)
+    {
+        return *reinterpret_cast<const volatile uint64_t*>(address);
+    }
+
+    // Views of one section share its memory, so most of these bytes change without an access at the address of the view
+    // the tests read them through.
+    bool use_section_views()
+    {
+        const file_mapping section{};
+        auto* const watched = section.map(0, 0x20000);
+        auto* const writer = section.map(0, 0x10000);
+        if (!watched || !writer)
+        {
+            return false;
+        }
+        printf("ttd-views %p %p\n", static_cast<void*>(watched), static_cast<void*>(writer));
+        fflush(stdout);
+
+        store(watched, 0x5EC7000000000001);
+        if (load(writer) != 0x5EC7000000000001)
+        {
+            return false;
+        }
+        store(writer, 0x5EC7000000000002);
+        store(writer + 0x200, 0x5EC7000000000003);
+        store(writer + 0x1000, 0x5EC7000000000004);
+
+        // The section keeps what a view wrote after the view is gone.
+        UnmapViewOfFile(writer);
+        auto* const upper = section.map(0x10000, 0x10000);
+        if (!upper)
+        {
+            return false;
+        }
+        store(upper, 0x5EC7000000000005);
+        UnmapViewOfFile(upper);
+        store(watched + 0x3000, 0x5EC7000000000006);
+        const auto last = load(watched + 0x10000);
+        UnmapViewOfFile(watched);
+        return last == 0x5EC7000000000005;
+    }
+
     // Live host input: ttd-input.txt next to the executable exists only when a test creates it.
     void read_input_attributes()
     {
@@ -280,6 +348,11 @@ int main(const int argc, char** argv)
     for (auto& character : transient)
     {
         character = 0;
+    }
+
+    if (!use_section_views())
+    {
+        return 12;
     }
 
     read_input_attributes();
