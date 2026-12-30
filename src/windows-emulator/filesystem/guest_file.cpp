@@ -71,6 +71,18 @@ namespace sogen
             recreate_folder(file_sys, path.parent());
             return file_sys.open(path, u"ab").file != nullptr;
         }
+
+        // Without the host's size and link count, which change whenever another program adds entries to the directory.
+        std::optional<struct compat_stat> stat_directory(const file_system& file_sys, const windows_path& path)
+        {
+            auto result = file_sys.stat(path);
+            if (result)
+            {
+                result->st_size = 0;
+                result->st_nlink = 1;
+            }
+            return result;
+        }
     }
 
     guest_file::guest_file(file_system& file_sys, const windows_path& path, std::u16string mode, std::unique_ptr<i_file> io,
@@ -85,7 +97,7 @@ namespace sogen
     {
         if (!this->io_)
         {
-            this->opened_stat_ = file_sys.stat(this->path_);
+            this->opened_stat_ = stat_directory(file_sys, this->path_);
         }
     }
 
@@ -283,7 +295,9 @@ namespace sogen
             const auto current = this->opened_stat_ ? this->file_sys_->stat(this->path_) : std::nullopt;
             if (current && current->st_ino == this->opened_stat_->st_ino && current->st_dev == this->opened_stat_->st_dev)
             {
-                this->opened_stat_ = current;
+                this->opened_stat_->st_atimespec = current->st_atimespec;
+                this->opened_stat_->st_mtimespec = current->st_mtimespec;
+                this->opened_stat_->st_ctimespec = current->st_ctimespec;
             }
             return;
         }
