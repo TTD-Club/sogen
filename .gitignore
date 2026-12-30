@@ -168,3 +168,6 @@ page/public/64/linux-analyzer.wasm
 __pycache__/
 devdocs/
 dist_local/
+
+# Personal instructions for Claude Code
+CLAUDE.local.md
