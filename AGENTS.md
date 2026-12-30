@@ -100,3 +100,16 @@ These apply whenever GitHub tooling (e.g. the `gh` CLI or a GitHub integration) 
   at the length of a normal PR description.
 - Do not add a Test, Testing or Validation section, or lists of test runs and results. The changed files and touched
   tests already show that.
+
+## TTD
+
+- Anything serialized into the emulator state must be the same in a recording and its replay. Do not store live host
+  details (sizes, link counts, times, directory listings), and do not refresh recorded values from the host on restore.
+- After changing serialized state, or syscalls that read host state, record a trace and replay it with
+  `--ttd-verify-checkpoints`, and run `test/ttd_python_test.py`.
+- Do not run two live-network `test-sample.exe` runs at once: they share UDP port 28970. Give checks that run in
+  parallel their own copy of the artifacts folder.
+
+## This fork
+
+- Pass `-R TTD-Club/sogen` to `gh`, which can otherwise pick the upstream repository.
