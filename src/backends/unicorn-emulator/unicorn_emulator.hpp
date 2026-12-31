@@ -684,6 +684,7 @@ namespace sogen::unicorn
 
             auto* result = this->add_hook(std::move(wrapper), std::move(hook));
             this->code_hook_ranges_[result] = {address, size};
+            this->discard_unhooked_translations(address, size);
             return result;
         }
 
@@ -798,6 +799,7 @@ namespace sogen::unicorn
 
             auto* result = this->add_hook(std::move(wrapper), std::move(hook));
             this->code_hook_ranges_[result] = {0, std::numeric_limits<uint64_t>::max()};
+            this->discard_unhooked_translations(0, std::numeric_limits<uint64_t>::max());
             return result;
         }
 
@@ -1077,6 +1079,19 @@ namespace sogen::unicorn
             else
             {
                 this->executable_.remove(address, address + size);
+            }
+        }
+
+        // Unicorn puts the calls of code hooks into the blocks it translates, so earlier blocks do not have a new hook's.
+        void discard_unhooked_translations(const uint64_t address, const uint64_t size)
+        {
+            if (!this->in_emulation_ && size == std::numeric_limits<uint64_t>::max())
+            {
+                uce(uc_ctl_flush_tb(this->uc_));
+            }
+            else
+            {
+                this->flush_translations(address, size);
             }
         }
 

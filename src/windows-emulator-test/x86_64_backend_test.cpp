@@ -746,6 +746,30 @@ namespace sogen::test
         EXPECT_EQ(reads, std::vector<uint64_t>{data_address});
     }
 
+    TEST_F(X8664BackendTest, ExecutionHooksSeeCodeThatRanBeforeTheyWereInstalled)
+    {
+        // nop; nop; syscall
+        load_code(std::array<uint8_t, 4>{0x90, 0x90, 0x0F, 0x05});
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+
+        std::vector<uint64_t> executed{};
+        std::vector<uint64_t> executed_at_second{};
+        machine->hook_memory_execution([&](cpu_interface&, const uint64_t address) { executed.push_back(address); });
+        machine->reg(x86_register::rip, code_address);
+        ASSERT_TRUE(run_to_syscall());
+        machine->hook_memory_execution(code_address + 1,
+                                       [&](cpu_interface&, const uint64_t address) { executed_at_second.push_back(address); });
+        machine->reg(x86_register::rip, code_address);
+        ASSERT_TRUE(run_to_syscall());
+
+        const std::vector<uint64_t> once{code_address, code_address + 1, code_address + 2};
+        auto twice = once;
+        twice.insert(twice.end(), once.begin(), once.end());
+        EXPECT_EQ(executed, twice);
+        EXPECT_EQ(executed_at_second, std::vector<uint64_t>{code_address + 1});
+    }
+
     TEST_F(X8664BackendTest, BasicBlockHooksReportEachBlockBeforeItRuns)
     {
         if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
