@@ -972,6 +972,33 @@ namespace sogen::test
         EXPECT_EQ(reads, (std::vector<uint64_t>{data_address}));
     }
 
+    TEST_F(X8664BackendTest, MemoryDataHooksReportTheBytesInMemoryForByteSwappingMoves)
+    {
+        load_code(std::array<uint8_t, 24>{0x48, 0x0F, 0x38, 0xF1, 0x01,       // movbe [rcx], rax
+                                          0x0F, 0x38, 0xF0, 0x51, 0x01,       // movbe edx, [rcx + 1]
+                                          0x66, 0x0F, 0x38, 0xF1, 0x41, 0x03, // movbe [rcx + 3], ax
+                                          0x0F, 0x05,                         // syscall
+                                          0x90, 0x90, 0x90, 0x90, 0x90, 0x90});
+        machine->reg(x86_register::rax, 0x1122334455667788ull);
+        machine->reg(x86_register::rcx, data_address);
+
+        std::array<std::byte, 8> written{};
+        std::vector<std::byte> read{};
+        machine->hook_memory_write_data(data_address, written.size(),
+                                        [&](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                                            std::ranges::copy(data, written.begin() + static_cast<ptrdiff_t>(address - data_address));
+                                        });
+        machine->hook_memory_read_data(data_address, written.size(), [&](cpu_interface&, uint64_t, const std::span<const std::byte> data) {
+            read.assign(data.begin(), data.end()); //
+        });
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::edx), 0x22334455u);
+        EXPECT_EQ(read, (std::vector{std::byte{0x22}, std::byte{0x33}, std::byte{0x44}, std::byte{0x55}}));
+        EXPECT_EQ(written, (machine->read_memory<std::array<std::byte, 8>>(data_address)));
+    }
+
     TEST_F(X8664BackendTest, ExecutionHooksPreserveFlagsBetweenInstructions)
     {
         // sub rdx, rcx; jb +7; mov eax, 1; syscall; mov eax, 2; syscall
@@ -1005,6 +1032,25 @@ namespace sogen::test
                 EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), expected);
             }
         }
+    }
+
+    TEST_F(X8664BackendTest, SavedRegistersDoNotDependOnExecutionHooks)
+    {
+        constexpr std::array<uint8_t, 14> code = {0xB8, 0x05, 0x00, 0x00, 0x00, // mov eax, 5
+                                                  0x83, 0xE8, 0x07,             // sub eax, 7
+                                                  0x89, 0xC1,                   // mov ecx, eax
+                                                  0x0F, 0x05,                   // syscall
+                                                  0x90, 0x90};
+        load_code(code);
+        stop_on_syscall();
+        const auto initial = machine->save_registers();
+        ASSERT_TRUE(run_to_syscall());
+        const auto unhooked = machine->save_registers();
+
+        machine->restore_registers(initial);
+        machine->hook_memory_execution([](cpu_interface&, uint64_t) {});
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(machine->save_registers(), unhooked);
     }
 
     TEST_F(X8664BackendTest, ExecutionHooksKeepRepeatedVectorOperationsIntact)
