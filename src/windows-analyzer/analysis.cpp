@@ -474,12 +474,44 @@ namespace sogen
             return false;
         }
 
+        bool traces_symbols(const analysis_context& c)
+        {
+            return c.symbols && c.symbols->use_for_trace();
+        }
+
+        // Symbols can be loaded after their code ran, and accessed imports expire after a number of instructions.
+        void update_watched_instructions(analysis_context& c)
+        {
+#if defined(OS_EMSCRIPTEN) && !defined(SOGEN_EMSCRIPTEN_SUPPORT_NODEJS)
+            constexpr auto handles_events = true;
+#else
+            constexpr auto handles_events = false;
+#endif
+            c.win_emu->watch_every_instruction(handles_events || c.settings->instruction_summary || traces_symbols(c) ||
+                                               !c.accessed_imports.empty());
+        }
+
+        // The instructions handle_instruction looks at even if they follow one of the same section.
+        bool is_watched_instruction(const analysis_context& c, const uint64_t address)
+        {
+            auto& modules = c.win_emu->mod_manager;
+            const auto* binary = modules.find_by_address(address);
+            if (!binary || (binary != modules.executable && !c.settings->verbose_logging && !c.settings->modules.contains(binary->name)))
+            {
+                return false;
+            }
+
+            return address == binary->entry_point || binary->address_names.contains(address);
+        }
+
         void update_import_access(analysis_context& c, const uint64_t address)
         {
             if (c.accessed_imports.empty())
             {
                 return;
             }
+
+            const auto update_watch = utils::finally([&c] { update_watched_instructions(c); });
 
             const auto& t = c.win_emu->current_thread();
             for (auto entry = c.accessed_imports.begin(); entry != c.accessed_imports.end();)
@@ -679,8 +711,7 @@ namespace sogen
             }
 
             const auto export_entry = binary->address_names.find(address);
-            const auto symbol_entry =
-                c.symbols && c.symbols->use_for_trace() ? binary->symbol_address_names.find(address) : binary->symbol_address_names.end();
+            const auto symbol_entry = traces_symbols(c) ? binary->symbol_address_names.find(address) : binary->symbol_address_names.end();
 
             std::optional<std::string_view> function_name{};
             if (symbol_entry != binary->symbol_address_names.end())
@@ -992,6 +1023,7 @@ namespace sogen
                     access.access_inst_count = t.executed_instructions;
 
                     c.accessed_imports.push_back(std::move(access));
+                    update_watched_instructions(c);
                 }));
         }
     }
@@ -1072,7 +1104,9 @@ namespace sogen
         cb.on_thread_switch = make_callback(c, handle_thread_switch);
         cb.on_thread_set_name = make_callback(c, handle_thread_set_name);
 
-        cb.on_instruction = make_callback(c, handle_instruction);
+        cb.on_watched_instruction = make_callback(c, handle_instruction);
+        cb.is_watched_instruction = [&c](const uint64_t address) { return is_watched_instruction(c, address); };
+        update_watched_instructions(c);
         cb.on_debug_string.add(make_callback(c, handle_debug_string));
         cb.on_generic_access = make_callback(c, handle_generic_access);
         cb.on_generic_activity = make_callback(c, handle_generic_activity);

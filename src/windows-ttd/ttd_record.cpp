@@ -9,6 +9,7 @@
 #include <utils/finally.hpp>
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <bit>
 #include <cctype>
@@ -19,6 +20,7 @@
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace sogen::ttd
 {
@@ -126,6 +128,19 @@ namespace sogen::ttd
             constexpr uint32_t status_flags = 0x8D5;
             cpu.reg<uint32_t>(x86_register::eflags, (cpu.reg<uint32_t>(x86_register::eflags) & ~status_flags) | carry_flag);
             cpu.reg<uint64_t>(x86_register::rip, address + instruction.size());
+        }
+
+        bool may_be_random_instruction(windows_emulator& emu, const uint64_t address)
+        {
+            std::array<uint8_t, max_instruction_size> bytes{};
+            for (size_t size = 0; size < bytes.size() && emu.emu().try_read_memory(address + size, &bytes[size], 1); ++size)
+            {
+                if (size > 0 && bytes[size - 1] == 0x0F)
+                {
+                    return bytes[size] == 0xC7;
+                }
+            }
+            return false;
         }
 
         void run_random_instruction(windows_emulator& emu, const uint64_t address, const std::span<const uint8_t> instruction)
@@ -322,6 +337,212 @@ namespace sogen::ttd
         }
     }
 
+    namespace
+    {
+        size_t padded_size(const size_t size)
+        {
+            return (size + 7) & ~size_t{7};
+        }
+
+        // The records of a chunk, and where in the instruction stream they begin. `end_instructions` instructions of the
+        // last block belong to the chunk.
+        struct logged_chunk
+        {
+            std::span<const std::byte> records{};
+            log_position begin{};
+            uint32_t end_instructions{};
+            chunk_bulk_bytes bulk{};
+            uint32_t index{};
+        };
+
+        // The access kinds of each page a chunk touches.
+        class chunk_page_set
+        {
+          public:
+            chunk_page_set()
+            {
+                this->recent_.fill(UINT64_MAX);
+            }
+
+            void note(const access_kind kind, const uint64_t address, const uint64_t size)
+            {
+                const auto last = last_byte(address, size) / page_size;
+                for (auto page = address / page_size; page <= last; ++page)
+                {
+                    // The last page of each kind, so repeated accesses skip the map.
+                    auto& recent = this->recent_[static_cast<size_t>(kind)];
+                    if (recent == page)
+                    {
+                        continue;
+                    }
+                    recent = page;
+                    this->kinds_.at_or_insert(page, 0) |= static_cast<uint64_t>(kind);
+                    this->pages_.push_back(page);
+                }
+            }
+
+            std::vector<page_entry> entries(const uint32_t chunk)
+            {
+                std::ranges::sort(this->pages_);
+                const auto repeated = std::ranges::unique(this->pages_);
+                this->pages_.erase(repeated.begin(), repeated.end());
+                std::vector<page_entry> result{};
+                result.reserve(this->pages_.size());
+                for (const auto page : this->pages_)
+                {
+                    result.push_back({.page = page, .chunk = chunk, .kinds = static_cast<uint32_t>(*this->kinds_.find(page))});
+                }
+                return result;
+            }
+
+          private:
+            flat_map kinds_{};
+            std::vector<uint64_t> pages_{};
+            std::array<uint64_t, 16> recent_{};
+        };
+
+        class logged_chunk_encoder
+        {
+          public:
+            explicit logged_chunk_encoder(const logged_chunk& chunk)
+                : encoder_(chunk.bulk),
+                  position_(chunk.begin)
+            {
+                const auto* const end = chunk.records.data() + chunk.records.size();
+                for (const auto* next = chunk.records.data(); next != end;)
+                {
+                    next = this->encode_record(next);
+                }
+                this->execute(chunk.end_instructions);
+            }
+
+            std::vector<std::byte> finish(const uint32_t chunk, std::vector<page_entry>& pages)
+            {
+                pages = this->pages_.entries(chunk);
+                return this->encoder_.finish();
+            }
+
+          private:
+            chunk_encoder encoder_;
+            chunk_page_set pages_{};
+            log_position position_{};
+
+            void execute(const uint32_t end)
+            {
+                auto& position = this->position_;
+                if (position.instructions >= end)
+                {
+                    return;
+                }
+                const auto& block = *position.block;
+                this->encoder_.execute({.addresses = block.addresses, .sizes = block.sizes, .code_ids = block.code_ids},
+                                       position.instructions, end, position.step + 1);
+                const auto first = block.addresses[position.instructions];
+                position.step += end - position.instructions;
+                position.instructions = end;
+                position.ip = block.addresses[end - 1];
+                this->pages_.note(access_kind::execute, first, position.ip + block.sizes[end - 1] - first);
+            }
+
+            void access(const access_kind kind, const uint64_t address, const uint64_t value, const size_t size)
+            {
+                access_event event{.step = this->position_.step, .ip = this->position_.ip, .address = address, .size = size, .kind = kind};
+                const auto unused_bits = 64 - size * 8;
+                const auto bytes = value << unused_bits >> unused_bits;
+                memcpy(event.payload.data(), &bytes, sizeof(bytes));
+                this->encoder_.access(event);
+                this->pages_.note(kind, address, size);
+            }
+
+            void enter_block(const log_record& record, const uint32_t instructions)
+            {
+                this->execute(record.count);
+                this->position_.block = reinterpret_cast<const executed_block*>(static_cast<uintptr_t>(record.address));
+                this->position_.instructions = instructions;
+            }
+
+            // Returns what follows the record.
+            const std::byte* encode_record(const std::byte* const data)
+            {
+                const auto& record = *reinterpret_cast<const log_record*>(data);
+                const auto* const next = data + sizeof(record);
+                switch (record.type())
+                {
+                case log_record_type::read:
+                case log_record_type::write: {
+                    if (record.instruction_index() != log_record::last_index)
+                    {
+                        this->execute(record.instruction_index() + 1);
+                    }
+                    const auto size = record.access_size();
+                    auto value = record.value;
+                    if (record.is_big_endian())
+                    {
+                        std::ranges::reverse(std::as_writable_bytes(std::span(&value, 1)).first(size));
+                    }
+                    this->access(record.type() == log_record_type::read ? access_kind::read : access_kind::write, record.address, value,
+                                 size);
+                    return next;
+                }
+                case log_record_type::block:
+                    this->enter_block(record, 0);
+                    return next;
+                case log_record_type::reported:
+                    this->enter_block(record, static_cast<uint32_t>(record.value) + 1);
+                    return next;
+                case log_record_type::fill:
+                    this->iterate(record, nullptr);
+                    return next;
+                case log_record_type::copy:
+                    this->iterate(record, next);
+                    return next + padded_size(record.count * record.access_size());
+                case log_record_type::reader:
+                    break;
+                }
+
+                this->execute(record.count);
+                access_event event{};
+                memcpy(&event, next, sizeof(event));
+                this->position_.step = event.step;
+                if (event.kind == access_kind::execute)
+                {
+                    this->position_.ip = event.address;
+                    this->encoder_.execute(event, record.value);
+                }
+                else
+                {
+                    this->encoder_.access(event);
+                }
+                this->pages_.note(event.kind, event.address, event.size);
+                return next + sizeof(event);
+            }
+
+            void iterate(const log_record& record, const std::byte* const copied)
+            {
+                this->execute(1);
+                const auto size = record.access_size();
+                for (size_t offset = 0; offset != record.count * size; offset += size)
+                {
+                    auto value = record.value;
+                    if (copied)
+                    {
+                        memcpy(&value, copied + offset, size);
+                        this->access(access_kind::read, record.value + offset, value, size);
+                    }
+                    this->access(access_kind::write, record.address + offset, value, size);
+                    this->position_.instructions = 0;
+                    this->execute(1);
+                }
+            }
+        };
+
+        std::vector<std::byte> encode_logged_chunk(const logged_chunk& chunk, std::vector<page_entry>& pages)
+        {
+            logged_chunk_encoder encoder(chunk);
+            return encoder.finish(chunk.index, pages);
+        }
+    }
+
     recorder::recorder(windows_emulator& emu, const std::filesystem::path& path, const uint64_t access_mask, manifest_entries manifest)
         : emu_(emu),
           path_(path),
@@ -342,8 +563,7 @@ namespace sogen::ttd
         }
         header_.access_mask = access_mask & all_access_kinds;
         write_object(file_, header_);
-        chunk_events_.reserve(events_per_chunk);
-        recent_page_of_kind_.fill(no_recent_page);
+        recent_written_pages_.fill(no_recent_page);
         tracks_instructions_ = (access_mask & static_cast<uint64_t>(access_kind::execute)) != 0;
         constexpr auto code_changes = static_cast<uint64_t>(access_kind::execute) | static_cast<uint64_t>(access_kind::write) |
                                       static_cast<uint64_t>(access_kind::host_write);
@@ -354,13 +574,20 @@ namespace sogen::ttd
         // This also makes the initial process/thread state explicit in the snapshot.
         emu_.setup_process_if_necessary();
         emu_.process.copies_file_views = true;
+        log_position_.step = emu_.get_executed_instructions();
+        use_new_event_memory();
         instruction_ip_ = emu_.active_cpu().read_instruction_pointer();
         // Before the first checkpoint, whose sockets are then recorded ones.
         network_recording_.tap = install_network_tap(emu_);
         network_recording_.tap->start_recording(network_inputs_);
 
         auto& cpu = emu_.emu();
-        if (access_mask & static_cast<uint64_t>(access_kind::write))
+        snapshots_registers_ = header_.access_mask == all_access_kinds && cpu.get_register_generation().has_value();
+        if (snapshots_registers_)
+        {
+            start_execution_log();
+        }
+        if (!logs_execution_ && access_mask & static_cast<uint64_t>(access_kind::write))
         {
             auto* hook =
                 cpu.hook_memory_write_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
@@ -369,7 +596,7 @@ namespace sogen::ttd
             write_hook_ = scoped_hook(cpu, hook);
             cpu.hook_reads_no_cpu_state(hook);
         }
-        if (access_mask & static_cast<uint64_t>(access_kind::read))
+        if (!logs_execution_ && access_mask & static_cast<uint64_t>(access_kind::read))
         {
             auto* hook =
                 cpu.hook_memory_read_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
@@ -378,20 +605,14 @@ namespace sogen::ttd
             read_hook_ = scoped_hook(cpu, hook);
             cpu.hook_reads_no_cpu_state(hook);
         }
-        // Without execute events, instructions are still looked at for RDRAND and RDSEED.
-        const auto record_execute = [this](const uint64_t address, const size_t size) {
-            const auto length = executed_size(emu_, address, size);
-            if (!tracks_instructions_)
-            {
-                run_random_instruction(emu_, address, length);
-                return;
-            }
-            const auto instruction = append_event(access_kind::execute, address, length);
-            run_random_instruction(emu_, address, std::span(instruction).first(std::min(length, instruction.size())));
-        };
+        const auto record_execute = [this](const uint64_t address, const size_t size) { record_instruction(address, size); };
         // With instruction precision the emulator already handles every instruction; its callback saves the backend a
         // second hook call per instruction.
-        if (emu_.uses_instruction_precision())
+        if (logs_execution_)
+        {
+            caches_instructions_ = false;
+        }
+        else if (emu_.uses_instruction_precision())
         {
             instruction_callback_ = instruction_callback(emu_.callbacks.on_instruction_executed, record_execute);
         }
@@ -408,8 +629,7 @@ namespace sogen::ttd
                     append_data_event(access_kind::host_write, address, data);
                 }));
         }
-        snapshots_registers_ = header_.access_mask == all_access_kinds && cpu.get_register_generation().has_value();
-        if (snapshots_registers_)
+        if (snapshots_registers_ && !logs_execution_)
         {
             // Within a translated block the backend may keep part of the CPU state (such as how to compute the flags)
             // outside the registers it saves, so snapshots are only taken where a block starts.
@@ -420,7 +640,7 @@ namespace sogen::ttd
         // Last, so a constructor that throws never leaves a callback behind.
         emu_.memory.set_mapping_change_callback([this](const uint64_t address, const uint64_t size) {
             mapping_changes_.push_back(
-                {.step = emu_.get_executed_instructions(), .event_number = header_.event_count, .address = address, .size = size});
+                {.step = emu_.get_executed_instructions(), .event_number = event_count(), .address = address, .size = size});
             forget_instructions(address, size);
         });
         emu_.memory.set_region_change_callback(
@@ -445,7 +665,7 @@ namespace sogen::ttd
                     return;
                 }
                 ui_inputs_.push_back({.checkpoint = checkpoints_.size() - 1,
-                                      .event_number = header_.event_count,
+                                      .event_number = event_count(),
                                       .step = emu_.get_executed_instructions(),
                                       .window = static_cast<uint64_t>(event.window),
                                       .message = event.message,
@@ -457,7 +677,7 @@ namespace sogen::ttd
             auto& cpu = emu_.active_x64_cpu();
             const auto* thread = emu_.vcpu(0).active_thread;
             open_syscall_ = open_syscall{
-                .entry = {.step = emu_.get_executed_instructions(), .event_number = header_.event_count},
+                .entry = {.step = emu_.get_executed_instructions(), .event_number = event_count()},
                 .registers = {.arguments = {cpu.reg<uint64_t>(x86_register::r10), cpu.reg<uint64_t>(x86_register::rdx),
                                             cpu.reg<uint64_t>(x86_register::r8), cpu.reg<uint64_t>(x86_register::r9)},
                               .stack_pointer = cpu.reg<uint64_t>(x86_register::rsp)},
@@ -479,7 +699,7 @@ namespace sogen::ttd
             }
             auto& entry = modules_[loaded->second];
             entry.unload_step = emu_.get_executed_instructions();
-            entry.unload_event_number = header_.event_count;
+            entry.unload_event_number = event_count();
             loaded_modules_.erase(loaded);
         });
         const auto first_step = emu_.get_executed_instructions();
@@ -493,13 +713,45 @@ namespace sogen::ttd
         }
     }
 
+    void recorder::record_instruction(const uint64_t address, const size_t reported_size)
+    {
+        const auto length = executed_size(emu_, address, reported_size);
+        // Without execute events, instructions are still looked at for RDRAND and RDSEED.
+        if (!tracks_instructions_)
+        {
+            run_random_instruction(emu_, address, length);
+            return;
+        }
+        const auto instruction = append_event(access_kind::execute, address, length);
+        run_random_instruction(emu_, address, std::span(instruction).first(std::min(length, instruction.size())));
+    }
+
+    void recorder::start_execution_log()
+    {
+        auto* log = emu_.start_execution_log({
+            .on_log =
+                [this] {
+                    count_events();
+                    make_event_room();
+                },
+            .on_instruction = [this](const uint64_t address, const size_t size) { record_instruction(address, size); },
+            .reports = [this](const uint64_t address) { return may_be_random_instruction(emu_, address); },
+        });
+        if (log)
+        {
+            *log = host_log_;
+            log_ = log;
+            logs_execution_ = true;
+        }
+    }
+
     void recorder::record_external_state()
     {
         auto state = snapshot::create_emulator_state_without_memory_contents(emu_, external_state_size_);
         external_state_size_ = state.size();
         external_states_.entries.push_back({
             .step = emu_.get_executed_instructions(),
-            .event_number = header_.event_count,
+            .event_number = event_count(),
             .state = std::move(state),
         });
         windows_replay_inputs_.external_states.push_back(
@@ -508,11 +760,11 @@ namespace sogen::ttd
 
     void recorder::record_external_write()
     {
-        if (!(header_.access_mask & static_cast<uint64_t>(access_kind::host_write)) || !header_.event_count)
+        if (!(header_.access_mask & static_cast<uint64_t>(access_kind::host_write)) || !event_count())
         {
             return;
         }
-        const auto event = header_.event_count - 1;
+        const auto event = event_count() - 1;
         if (!external_write_events_.events.empty() && external_write_events_.events.back() >= event)
         {
             throw std::runtime_error("External host-write events must be recorded once in order");
@@ -522,8 +774,7 @@ namespace sogen::ttd
 
     void recorder::record_thread_id(const uint32_t id)
     {
-        windows_replay_inputs_.thread_ids.push_back(
-            {.step = emu_.get_executed_instructions(), .event_number = header_.event_count, .id = id});
+        windows_replay_inputs_.thread_ids.push_back({.step = emu_.get_executed_instructions(), .event_number = event_count(), .id = id});
     }
 
     void recorder::add_module(const mapped_module& mod)
@@ -545,7 +796,7 @@ namespace sogen::ttd
         modules_.push_back({.base = mod.image_base,
                             .size = mod.size_of_image,
                             .load_step = emu_.get_executed_instructions(),
-                            .load_event_number = header_.event_count,
+                            .load_event_number = event_count(),
                             .name = mod.name,
                             .path = mod.module_path.string(),
                             .exports = std::move(exports),
@@ -631,7 +882,7 @@ namespace sogen::ttd
                 break;
             }
 
-            memory_region region{.step = step, .event_number = header_.event_count, .address = cursor, .size = region_end - cursor};
+            memory_region region{.step = step, .event_number = event_count(), .address = cursor, .size = region_end - cursor};
             if (info.is_reserved)
             {
                 region.allocation_base = info.allocation_base;
@@ -676,7 +927,7 @@ namespace sogen::ttd
                                       .address = view.address,
                                       .size = view.size,
                                       .step = step,
-                                      .event_number = header_.event_count});
+                                      .event_number = event_count()});
             return;
         }
 
@@ -687,7 +938,7 @@ namespace sogen::ttd
         }
         auto& entry = section_views_[mapped->second];
         entry.unmap_step = step;
-        entry.unmap_event_number = header_.event_count;
+        entry.unmap_event_number = event_count();
         mapped_section_views_.erase(mapped);
     }
 
@@ -721,7 +972,7 @@ namespace sogen::ttd
         auto [entry, registers, thread_id] = *open_syscall_;
         open_syscall_.reset();
         entry.id = id;
-        entry.event_count = header_.event_count - entry.event_number;
+        entry.event_count = event_count() - entry.event_number;
         entry.result = emu_.active_x64_cpu().reg<uint64_t>(x86_register::rax);
         if (!syscalls_.names.contains(id))
         {
@@ -764,6 +1015,8 @@ namespace sogen::ttd
         {
             return {};
         }
+        count_events();
+        make_event_room();
         // The backend reports an instruction before running it, with the instruction pointer at its address.
         instruction_ip_ = address;
         access_event event{.step = emu_.get_executed_instructions(), .ip = address, .address = address, .size = size, .kind = kind};
@@ -773,22 +1026,33 @@ namespace sogen::ttd
             // Those changes come from backend helpers (syscalls, CPUID, RDTSC) that bring the CPU state up to date first,
             // so the snapshot is complete even inside a translated block. A periodic snapshot waits for a block start,
             // where the backend has the whole state in its registers.
+            const auto at_block_start = logs_execution_ ? emu_.reports_block_start() : at_block_start_;
             const auto changed = register_snapshots_.empty() || host_changed_memory_ ||
                                  emu_.emu().get_register_generation() != snapshot_register_generation_;
             const auto due = !register_snapshots_.empty() && event.step - 1 - register_snapshots_.back().step >= register_snapshot_interval;
-            if (changed || (due && at_block_start_))
+            if (changed || (due && at_block_start))
             {
                 // The instruction is about to run, so the registers are those of the position before it.
                 snapshot_registers(event.step - 1);
+                if (logs_execution_)
+                {
+                    emu_.report_instruction(event.step + register_snapshot_interval);
+                }
+            }
+            else if (due && logs_execution_)
+            {
+                emu_.report_instruction(std::numeric_limits<uint64_t>::max());
+                emu_.report_next_block();
             }
             at_block_start_ = false;
         }
+        uint64_t code_id{};
         if (size < inline_data_limit)
         {
             if (const auto* entry = caches_instructions_ ? find_cached_instruction(address, size) : nullptr)
             {
                 event.payload = entry->bytes;
-                chunk_code_ids_.push_back(entry->code_id);
+                code_id = entry->code_id;
             }
             else
             {
@@ -797,8 +1061,7 @@ namespace sogen::ttd
                     throw std::runtime_error("Cannot read executed instruction bytes");
                 }
                 // Code ids follow the order of first execution across the whole trace.
-                const auto code_id = code_.id_of(event);
-                chunk_code_ids_.push_back(code_id);
+                code_id = code_.id_of(event);
                 if (caches_instructions_)
                 {
                     // Forgetting an address only reaches its latest entry.
@@ -830,9 +1093,9 @@ namespace sogen::ttd
         }
         else
         {
-            chunk_code_ids_.push_back(code_.id_of(event));
+            code_id = code_.id_of(event);
         }
-        push_event(event);
+        push_event(event, code_id);
         return event.payload;
     }
 
@@ -900,6 +1163,9 @@ namespace sogen::ttd
         {
             return;
         }
+        count_events();
+        // Before the data goes to the bulk block: this may close the chunk, which takes the data added until then.
+        make_event_room();
         // A guest access belongs to the instruction the execute hook just reported. Host writes happen outside guest
         // instructions (syscalls, exception dispatch), where the instruction pointer can differ.
         const auto ip =
@@ -908,7 +1174,14 @@ namespace sogen::ttd
         {
             forget_instructions(address, data.size());
         }
-        host_changed_memory_ |= kind == access_kind::host_write;
+        if (kind == access_kind::host_write)
+        {
+            host_changed_memory_ = true;
+            if (logs_execution_)
+            {
+                emu_.report_next_block();
+            }
+        }
         access_event event{.step = emu_.get_executed_instructions(), .ip = ip, .address = address, .size = data.size(), .kind = kind};
         if (data.size() <= inline_data_limit)
         {
@@ -931,7 +1204,7 @@ namespace sogen::ttd
         snapshot_register_generation_ = emu_.emu().get_register_generation();
         auto registers = std::make_shared<const std::vector<std::byte>>(emu_.active_cpu().save_registers());
         const auto index = static_cast<uint64_t>(register_snapshots_.size());
-        register_snapshot_entry entry{.step = position, .event_number = header_.event_count};
+        register_snapshot_entry entry{.step = position, .event_number = event_count()};
         if (index % register_snapshots_per_base == 0)
         {
             register_base_ = registers;
@@ -946,10 +1219,27 @@ namespace sogen::ttd
         register_snapshots_.push_back(entry);
     }
 
-    void recorder::push_event(const access_event& event)
+    void recorder::push_event(const access_event& event, const uint64_t code_id)
     {
-        chunk_events_.push_back(event);
-        ++header_.event_count;
+        // The instructions of the current block that began before the event.
+        const log_record record{
+            .value = code_id, .info = static_cast<uint32_t>(log_record_type::reader), .count = log_position_.instructions};
+        memcpy(log_->next, &record, sizeof(record));
+        memcpy(log_->next + sizeof(record), &event, sizeof(event));
+        log_->next += sizeof(record) + sizeof(event);
+        counted_ = log_->next;
+
+        count_event(event.step);
+        log_position_.step = event.step;
+        if (event.kind == access_kind::execute)
+        {
+            log_position_.ip = event.address;
+        }
+        if (event.kind == access_kind::write || event.kind == access_kind::host_write)
+        {
+            note_written_pages(event.address, event.size);
+        }
+
         // A thread's first instruction after a switch marks the switch; without execute events, any event does.
         if (event.kind == access_kind::execute)
         {
@@ -959,39 +1249,259 @@ namespace sogen::ttd
         {
             note_thread(event);
         }
-        const auto first_page = event.address / page_size;
-        const auto last_page = last_byte(event.address, event.size) / page_size;
-        auto& recent_page = recent_page_of_kind_[static_cast<size_t>(event.kind)];
-        if (first_page != last_page || recent_page != first_page)
-        {
-            for (auto page = first_page; page <= last_page; ++page)
-            {
-                const auto* kinds = chunk_pages_.find(page);
-                if (!kinds)
-                {
-                    chunk_page_list_.push_back(page);
-                }
-                chunk_pages_.set(page, (kinds ? *kinds : 0) | static_cast<uint64_t>(event.kind));
-            }
-            recent_page = first_page == last_page ? first_page : no_recent_page;
-        }
-        if (chunk_events_.size() == events_per_chunk)
+        if (chunk_event_count_ >= events_per_chunk)
         {
             flush_chunk();
         }
     }
 
-    void recorder::flush_chunk()
+    uint64_t recorder::event_count()
     {
-        if (chunk_events_.empty())
+        count_events();
+        return header_.event_count;
+    }
+
+    void recorder::use_new_event_memory()
+    {
+        event_memory memory{};
+        {
+            const std::lock_guard lock{event_memory_pool_->mutex};
+            if (!event_memory_pool_->free.empty())
+            {
+                memory = std::move(event_memory_pool_->free.back());
+                event_memory_pool_->free.pop_back();
+            }
+        }
+        if (!memory)
+        {
+            memory = std::make_unique_for_overwrite<event_memory::element_type>();
+        }
+
+        auto* const begin = reinterpret_cast<std::byte*>(memory->data());
+        *log_ = {.next = begin, .limit = begin + event_memory_size};
+        counted_ = begin;
+        chunk_begin_ = begin;
+        // Reused once encoded: fresh memory costs a page fault per page as it fills.
+        auto owned = std::make_unique<event_memory>(std::move(memory));
+        event_memory_ = std::shared_ptr<event_memory>(owned.release(), [pool = event_memory_pool_](event_memory* released) {
+            const std::unique_ptr<event_memory> freed(released);
+            const std::lock_guard lock{pool->mutex};
+            pool->free.push_back(std::move(*freed));
+        });
+    }
+
+    void recorder::make_event_room()
+    {
+        if (log_->limit - log_->next < static_cast<ptrdiff_t>(execution_log::min_space))
+        {
+            flush_chunk();
+            use_new_event_memory();
+        }
+    }
+
+    void recorder::count_event(const uint64_t step)
+    {
+        if (!chunk_event_count_)
+        {
+            chunk_first_step_ = step;
+        }
+        ++chunk_event_count_;
+        ++header_.event_count;
+        last_event_step_ = step;
+    }
+
+    void recorder::count_events()
+    {
+        if (!logs_execution_)
         {
             return;
         }
-        // The execute events' code ids were assigned as they were recorded; the rest of the encoding runs on a worker.
+        while (counted_ != log_->next)
+        {
+            auto& record = *reinterpret_cast<log_record*>(counted_);
+            counted_ += sizeof(record);
+            switch (record.type())
+            {
+            case log_record_type::read:
+            case log_record_type::write:
+                if (record.instruction_index() != log_record::last_index)
+                {
+                    count_instructions(record.instruction_index() + 1);
+                }
+                count_event(log_position_.step);
+                if (record.type() == log_record_type::write)
+                {
+                    note_written_pages(record.address, record.access_size());
+                }
+                break;
+            case log_record_type::block:
+                enter_block(record, 0);
+                break;
+            case log_record_type::reported:
+                enter_block(record, static_cast<uint32_t>(record.value) + 1);
+                break;
+            case log_record_type::fill:
+            case log_record_type::copy: {
+                count_instructions(1);
+                const auto size = record.count * record.access_size();
+                const auto copies = record.type() == log_record_type::copy;
+                const auto events = static_cast<uint64_t>(record.count) * (copies ? 3 : 2);
+                count_event(log_position_.step);
+                chunk_event_count_ += events - 1;
+                header_.event_count += events - 1;
+                log_position_.step += record.count;
+                last_event_step_ = log_position_.step;
+                note_written_pages(record.address, size);
+                counted_ += copies ? padded_size(size) : 0;
+                break;
+            }
+            case log_record_type::reader:
+                throw std::logic_error("Unexpected record in the execution log");
+            }
+            if (chunk_event_count_ >= events_per_chunk)
+            {
+                flush_chunk();
+            }
+        }
+        count_instructions(emu_.started_instructions());
+
+        // A reported instruction is counted before it is recorded.
+        const auto executed = emu_.get_executed_instructions();
+        if (log_position_.step != executed && log_position_.step + 1 != executed)
+        {
+            throw std::runtime_error("The execution log does not hold every instruction");
+        }
+    }
+
+    void recorder::count_instructions(const uint32_t end)
+    {
+        auto& position = log_position_;
+        if (position.instructions >= end)
+        {
+            return;
+        }
+        auto& block = *current_block_;
+        if (block.known_code_ids < end)
+        {
+            assign_code_ids(block, end);
+        }
+
+        const auto count = end - position.instructions;
+        count_event(position.step + 1);
+        chunk_event_count_ += count - 1;
+        header_.event_count += count - 1;
+        position.instructions = end;
+        position.step += count;
+        position.ip = block.addresses[end - 1];
+        last_event_step_ = position.step;
+    }
+
+    void recorder::enter_block(log_record& record, const uint32_t counted)
+    {
+        count_instructions(record.count);
+        current_block_ = executed_block_of(*reinterpret_cast<const logged_block*>(static_cast<uintptr_t>(record.address)));
+        log_position_.block = current_block_;
+        log_position_.instructions = counted;
+        // The block of the backend may be gone when a worker reads the record.
+        record.address = reinterpret_cast<uintptr_t>(current_block_);
+    }
+
+    executed_block* recorder::executed_block_of(const logged_block& block)
+    {
+        auto& tag = block.tags[0];
+        if (tag)
+        {
+            return reinterpret_cast<executed_block*>(static_cast<uintptr_t>(tag));
+        }
+
+        executed_block added{};
+        added.addresses.assign(block.addresses, block.addresses + block.count);
+        added.sizes.assign(block.sizes, block.sizes + block.count);
+        added.bytes.assign(block.bytes, block.bytes + std::accumulate(added.sizes.begin(), added.sizes.end(), size_t{}));
+        added.code_ids.resize(block.count);
+        if (!added.sizes.back())
+        {
+            const auto address = added.addresses.back();
+            const auto size = decoded_size(emu_, address);
+            added.sizes.back() = static_cast<uint8_t>(size);
+            const auto offset = added.bytes.size();
+            added.bytes.resize(offset + size);
+            if (!emu_.emu().try_read_memory(address, added.bytes.data() + offset, size))
+            {
+                throw std::runtime_error("Cannot read executed instruction bytes");
+            }
+        }
+
+        // Code that the backend translates again, such as code that is written repeatedly, must not take new memory.
+        auto& known_blocks = executed_blocks_at_[added.addresses.front()];
+        const auto known = std::ranges::find_if(known_blocks, [&](const executed_block* known_block) {
+            return known_block->addresses == added.addresses && known_block->sizes == added.sizes && known_block->bytes == added.bytes;
+        });
+        auto* const result = known != known_blocks.end() ? *known : &executed_blocks_.emplace_back(std::move(added));
+        if (known == known_blocks.end())
+        {
+            known_blocks.push_back(result);
+        }
+        tag = reinterpret_cast<uintptr_t>(result);
+        return result;
+    }
+
+    void recorder::assign_code_ids(executed_block& block, const uint32_t end)
+    {
+        auto offset = std::accumulate(block.sizes.begin(), block.sizes.begin() + static_cast<ptrdiff_t>(block.known_code_ids), size_t{});
+        for (auto& index = block.known_code_ids; index < end; ++index)
+        {
+            access_event event{.address = block.addresses[index], .size = block.sizes[index], .kind = access_kind::execute};
+            memcpy(event.payload.data(), block.bytes.data() + offset, static_cast<size_t>(event.size));
+            offset += static_cast<size_t>(event.size);
+            block.code_ids[index] = code_.id_of(event);
+        }
+    }
+
+    void recorder::note_written_pages(const uint64_t address, const uint64_t size)
+    {
+        if (!page_checkpoints_)
+        {
+            return;
+        }
+        const auto last = last_byte(address, size) / page_size;
+        for (auto page = address / page_size; page <= last; ++page)
+        {
+            auto& recent = recent_written_pages_[static_cast<size_t>(page % recent_written_pages_.size())];
+            if (recent == page)
+            {
+                continue;
+            }
+            recent = page;
+            if (!written_page_index_.find(page))
+            {
+                written_page_index_.set(page, 0);
+                written_pages_.push_back(page);
+            }
+        }
+    }
+
+    size_t recorder::begin_written_pages()
+    {
+        written_page_index_.clear();
+        recent_written_pages_.fill(no_recent_page);
+        return written_pages_.size();
+    }
+
+    size_t recorder::chunk_workers()
+    {
+        return std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 2, 16);
+    }
+
+    void recorder::flush_chunk()
+    {
+        if (!chunk_event_count_)
+        {
+            chunk_begin_ = counted_;
+            chunk_position_ = log_position_;
+            return;
+        }
         // The chunk's large accesses are the tail of the open bulk block, copied because the block keeps growing.
-        auto code_ids = std::move(chunk_code_ids_);
-        chunk_code_ids_ = {};
-        chunk_code_ids_.reserve(code_ids.size());
         chunk_bulk_bytes bulk{.block = bulk_table_.size(), .offset = chunk_bulk_start_};
         if (current_bulk_->size() > chunk_bulk_start_)
         {
@@ -1001,44 +1511,23 @@ namespace sogen::ttd
         chunk_bulk_start_ = current_bulk_->size();
 
         const auto index = static_cast<uint32_t>(chunks_.size());
-        chunks_.push_back({.first_event = header_.event_count - chunk_events_.size(),
-                           .event_count = chunk_events_.size(),
-                           .first_step = chunk_events_.front().step,
-                           .last_step = chunk_events_.back().step});
-        for (const auto page : chunk_page_list_)
-        {
-            pages_.push_back({.page = page, .chunk = index, .kinds = static_cast<uint32_t>(*chunk_pages_.find(page))});
-        }
-        // The next chunk fills an allocation an earlier chunk's encoding released, if there is one: a fresh one costs a page
-        // fault per page as it fills.
-        std::vector<access_event> next_events{};
-        {
-            const std::lock_guard lock{event_pool_->mutex};
-            if (!event_pool_->free.empty())
-            {
-                next_events = std::move(event_pool_->free.back());
-                event_pool_->free.pop_back();
-            }
-        }
-        next_events.clear();
-        next_events.reserve(events_per_chunk);
-        auto owned = std::make_unique<std::vector<access_event>>(std::move(chunk_events_));
-        const std::shared_ptr<const std::vector<access_event>> events(owned.release(),
-                                                                      [pool = event_pool_](std::vector<access_event>* released) {
-                                                                          const std::unique_ptr<std::vector<access_event>> freed(released);
-                                                                          const std::lock_guard lock{pool->mutex};
-                                                                          if (pool->free.size() < chunk_workers + 2)
-                                                                          {
-                                                                              pool->free.push_back(std::move(*freed));
-                                                                          }
-                                                                      });
-        chunk_events_ = std::move(next_events);
-        chunk_pages_.clear();
-        chunk_page_list_.clear();
-        recent_page_of_kind_.fill(no_recent_page);
-        chunk_compressor_.submit_job(index, [events, code_ids = std::move(code_ids), bulk = std::move(bulk)] {
-            return utils::compression::zstd::compress(encode_chunk(*events, code_ids, bulk), chunk_compression_level, 0);
+        chunks_.push_back({.first_event = header_.event_count - chunk_event_count_,
+                           .event_count = chunk_event_count_,
+                           .first_step = chunk_first_step_,
+                           .last_step = last_event_step_});
+        auto pages = std::make_shared<std::vector<page_entry>>();
+        chunk_pages_.push_back(pages);
+        logged_chunk chunk{.records = std::span(chunk_begin_, counted_),
+                           .begin = chunk_position_,
+                           .end_instructions = log_position_.instructions,
+                           .bulk = std::move(bulk),
+                           .index = index};
+        chunk_compressor_.submit_job(index, [memory = event_memory_, chunk = std::move(chunk), pages = std::move(pages)] {
+            return utils::compression::zstd::compress(encode_logged_chunk(chunk, *pages), chunk_compression_level, 0);
         });
+        chunk_begin_ = counted_;
+        chunk_position_ = log_position_;
+        chunk_event_count_ = 0;
         write_compressed(false);
     }
 
@@ -1119,25 +1608,21 @@ namespace sogen::ttd
         }
     }
 
-    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory) const
+    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory)
     {
         utils::buffer_serializer serializer{};
         emu_.serialize_without_memory_contents(serializer, memory_offset, capture_memory);
         return {.objects = std::make_shared<const std::vector<std::byte>>(serializer.move_buffer()),
-                .pages = pages_.size(),
+                .written_pages = begin_written_pages(),
                 .mapping_changes = mapping_changes_.size()};
     }
 
     std::vector<uint64_t> recorder::changed_pages(const page_checkpoint_base& base) const
     {
-        constexpr auto writes = static_cast<uint32_t>(access_kind::write) | static_cast<uint32_t>(access_kind::host_write);
         std::vector<uint64_t> written{};
-        for (const auto& entry : std::span(pages_).subspan(base.pages))
+        for (const auto page : std::span(written_pages_).subspan(base.written_pages))
         {
-            if (entry.kinds & writes)
-            {
-                written.push_back(entry.page * page_size);
-            }
+            written.push_back(page * page_size);
         }
         std::ranges::sort(written);
         written.erase(std::ranges::unique(written).begin(), written.end());
@@ -1227,7 +1712,7 @@ namespace sogen::ttd
 
     void recorder::write_checkpoint(const uint64_t step)
     {
-        checkpoint_state_boundaries_.push_back({.event_number = header_.event_count,
+        checkpoint_state_boundaries_.push_back({.event_number = event_count(),
                                                 .mapping_change_count = mapping_changes_.size(),
                                                 .memory_region_count = memory_regions_.regions.size()});
         windows_replay_inputs_.checkpoints.push_back(
@@ -1267,7 +1752,8 @@ namespace sogen::ttd
             objects->reserve(owned->size() - (contents_end - contents_begin));
             objects->insert(objects->end(), owned->begin(), owned->begin() + static_cast<ptrdiff_t>(contents_begin));
             objects->insert(objects->end(), owned->begin() + static_cast<ptrdiff_t>(contents_end), owned->end());
-            initial_page_base = {.objects = std::move(objects), .pages = pages_.size(), .mapping_changes = mapping_changes_.size()};
+            initial_page_base = {
+                .objects = std::move(objects), .written_pages = begin_written_pages(), .mapping_changes = mapping_changes_.size()};
         }
         checkpoint_memory_offsets_.push_back(memory_offset);
         const std::shared_ptr<const std::vector<std::byte>> state(owned.release(), [pool = state_pool_](std::vector<std::byte>* released) {
@@ -1338,6 +1824,7 @@ namespace sogen::ttd
             {
                 throw std::runtime_error("TTD checkpoints must have increasing instruction positions");
             }
+            count_events();
             flush_chunk();
             close_bulk_block();
             write_checkpoint(step);
@@ -1391,6 +1878,14 @@ namespace sogen::ttd
                 threads_.names[thread.id] = u16_to_u8(thread.name);
             }
         }
+        if (logs_execution_)
+        {
+            count_events();
+            host_log_ = *log_;
+            log_ = &host_log_;
+            logs_execution_ = false;
+            emu_.stop_execution_log();
+        }
         write_hook_.remove();
         read_hook_.remove();
         execute_hook_.remove();
@@ -1421,6 +1916,11 @@ namespace sogen::ttd
         recent_bulk_.clear();
         header_.instruction_count = emu_.get_executed_instructions();
 
+        for (auto& pages : chunk_pages_)
+        {
+            pages_.insert(pages_.end(), pages->begin(), pages->end());
+            pages.reset();
+        }
         std::ranges::sort(
             pages_, [](const page_entry& a, const page_entry& b) { return a.page < b.page || (a.page == b.page && a.chunk < b.chunk); });
         std::vector<page_block> page_blocks{};

@@ -797,14 +797,14 @@ namespace sogen
 
         struct instruction_tick_clock : utils::tick_clock
         {
-            const uint64_t* instructions_{};
+            std::function<uint64_t()> instructions_{};
             const uint64_t* idle_ticks_{};
             const system_time_point* system_start_{};
 
-            instruction_tick_clock(const uint64_t frequency, const uint64_t& instructions, const uint64_t& idle_ticks,
+            instruction_tick_clock(const uint64_t frequency, std::function<uint64_t()> instructions, const uint64_t& idle_ticks,
                                    const system_time_point& system_start)
                 : tick_clock(frequency),
-                  instructions_(&instructions),
+                  instructions_(std::move(instructions)),
                   idle_ticks_(&idle_ticks),
                   system_start_(&system_start)
             {
@@ -817,13 +817,13 @@ namespace sogen
 
             uint64_t ticks() override
             {
-                return *this->instructions_ + *this->idle_ticks_;
+                return this->instructions_() + *this->idle_ticks_;
             }
         };
 
-        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency, const uint64_t& instructions,
-                                                const uint64_t& idle_ticks, const utils::clock::system_time_point& relative_time_start,
-                                                const bool use_relative_time)
+        std::unique_ptr<utils::clock> get_clock(emulator_interfaces& interfaces, const uint64_t frequency,
+                                                std::function<uint64_t()> instructions, const uint64_t& idle_ticks,
+                                                const utils::clock::system_time_point& relative_time_start, const bool use_relative_time)
         {
             if (interfaces.clock)
             {
@@ -832,7 +832,7 @@ namespace sogen
 
             if (use_relative_time)
             {
-                return std::make_unique<instruction_tick_clock>(frequency, instructions, idle_ticks, relative_time_start);
+                return std::make_unique<instruction_tick_clock>(frequency, std::move(instructions), idle_ticks, relative_time_start);
             }
 
             return std::make_unique<utils::clock>();
@@ -999,8 +999,9 @@ namespace sogen
           emu_(validate_machine(std::move(emu), settings, interfaces.clock != nullptr)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
-          clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->relative_time_frequency_, this->executed_instructions_,
-                                                             this->idle_ticks_, this->relative_time_start_, settings.use_relative_time))),
+          clock_(std::make_unique<scheduler_clock>(get_clock(
+              interfaces, this->relative_time_frequency_, [this] { return this->get_executed_instructions(); }, this->idle_ticks_,
+              this->relative_time_start_, settings.use_relative_time))),
           network_mode_(settings.network),
           dns_lookup_(get_dns_lookup(interfaces, settings.network)),
           socket_factory_(get_socket_factory(interfaces, settings.network)),
@@ -1606,6 +1607,130 @@ namespace sogen
     void windows_emulator::before_next_instruction(std::function<void()> callback)
     {
         this->before_next_instruction_ = std::move(callback);
+        if (this->instruction_tracker_)
+        {
+            this->instruction_tracker_->set_budget();
+        }
+    }
+
+    execution_log* windows_emulator::start_execution_log(execution_log_reader reader)
+    {
+        if (!this->instruction_tracker_)
+        {
+            return nullptr;
+        }
+
+        // Before the log starts: that translates the code again, which asks the reader.
+        auto& tracker = *this->instruction_tracker_;
+        tracker.reader = std::move(reader);
+        auto* started_log = tracker.counter->start_log([&tracker] { tracker.reader.on_log(); });
+        if (!started_log)
+        {
+            tracker.reader = {};
+        }
+        return started_log;
+    }
+
+    void windows_emulator::stop_execution_log()
+    {
+        auto& tracker = *this->instruction_tracker_;
+        tracker.counter->stop_log();
+        tracker.reader = {};
+        tracker.next_report = std::numeric_limits<uint64_t>::max();
+    }
+
+    uint32_t windows_emulator::started_instructions() const
+    {
+        return this->instruction_tracker_->counter->started_instructions();
+    }
+
+    void windows_emulator::report_next_block() const
+    {
+        this->instruction_tracker_->counter->report_next_block();
+    }
+
+    void windows_emulator::report_instruction(const uint64_t number) const
+    {
+        this->instruction_tracker_->next_report = number;
+        this->instruction_tracker_->set_budget();
+    }
+
+    bool windows_emulator::reports_block_start() const
+    {
+        return this->instruction_tracker_->counter->reports_block_start();
+    }
+
+    void windows_emulator::watch_every_instruction(const bool enabled)
+    {
+        this->watches_every_instruction_ = enabled;
+        this->update_instruction_reports();
+    }
+
+    void windows_emulator::instruction_tracker::sync() const
+    {
+        const auto executed = this->counter->take();
+        if (executed.count == 0)
+        {
+            return;
+        }
+
+        auto& thread = this->emu->vcpus_[0]->thread();
+        thread.executed_instructions += executed.count;
+        thread.previous_ip = executed.previous_ip;
+        thread.current_ip = executed.current_ip;
+        this->emu->executed_instructions_ += executed.count;
+        this->emu->process.accumulated_thread_cycles += executed.count;
+    }
+
+    void windows_emulator::instruction_tracker::set_budget() const
+    {
+        this->sync();
+        if (this->emu->before_next_instruction_)
+        {
+            this->counter->set_budget(0);
+            return;
+        }
+
+        const auto& thread = this->emu->vcpus_[0]->thread();
+        const auto slice = MAX_INSTRUCTIONS_PER_TIME_SLICE - 1 - thread.executed_instructions % MAX_INSTRUCTIONS_PER_TIME_SLICE;
+        const auto executed = this->emu->executed_instructions_;
+        const auto until_target = this->target > executed ? this->target - executed : 0;
+        const auto until_report = this->next_report > executed ? this->next_report - executed - 1 : 0;
+        this->counter->set_budget(std::min({slice, until_target, until_report}));
+    }
+
+    void windows_emulator::update_instruction_reports() const
+    {
+        if (!this->instruction_tracker_)
+        {
+            return;
+        }
+
+        const auto* thread = this->vcpus_[0]->active_thread;
+        this->instruction_tracker_->counter->report_every_instruction(this->watches_every_instruction_ || this->callbacks.on_instruction ||
+                                                                      this->callbacks.on_instruction_executed ||
+                                                                      (thread && thread->steps_on_branches));
+    }
+
+    instruction_class windows_emulator::classify_instruction(const uint64_t address)
+    {
+        constexpr uint64_t no_module = 1;
+        const auto& reader = this->instruction_tracker_->reader;
+        const auto report = address == this->process.zw_callback_return || this->callbacks.is_watched_instruction(address) ||
+                            (reader.reports && reader.reports(address));
+
+        const auto* mod = this->mod_manager.find_by_address(address);
+        if (!mod)
+        {
+            return {.region = no_module, .report = report};
+        }
+
+        const auto section = std::ranges::find_if(mod->sections, [&](const mapped_section& entry) {
+            return is_within_start_and_length(address, entry.region.start, entry.region.length); //
+        });
+        // Distinct from a section at the image base.
+        const auto headers = mod->image_base + 1;
+        return {.region = section == mod->sections.end() ? headers : section->region.start, .report = report};
     }
 
     void windows_emulator::cancel_before_next_instruction()
@@ -1615,6 +1740,12 @@ namespace sogen
 
     void windows_emulator::on_instruction_execution(vcpu_context& vcpu, const uint64_t address, const size_t size)
     {
+        if (this->instruction_tracker_ && this->executed_instructions_ >= this->instruction_tracker_->target)
+        {
+            vcpu.cpu.stop();
+            return;
+        }
+
         auto& thread = vcpu.thread();
 
         if (!thread.callback_stack.empty() && address == this->process.zw_callback_return)
@@ -1646,8 +1777,34 @@ namespace sogen
             this->track_section_first_execution(address);
         }
 
+        if (this->instruction_tracker_)
+        {
+            this->instruction_tracker_->set_budget();
+        }
+
         this->callbacks.on_instruction(address);
+        this->callbacks.on_watched_instruction(address);
         this->callbacks.on_instruction_executed(address, size);
+        if (this->instruction_tracker_ && this->instruction_tracker_->reader.on_instruction)
+        {
+            this->instruction_tracker_->reader.on_instruction(address, size);
+        }
+    }
+
+    void windows_emulator::run_counted(vcpu_context& vcpu, const uint64_t target_instructions)
+    {
+        auto& tracker = *this->instruction_tracker_;
+        const auto& thread = vcpu.thread();
+        tracker.counter->resume(thread.previous_ip, thread.current_ip);
+        tracker.target = target_instructions;
+        tracker.set_budget();
+        this->update_instruction_reports();
+
+        const auto sync = utils::finally([&tracker] {
+            tracker.sync();
+            tracker.target = std::numeric_limits<uint64_t>::max();
+        });
+        vcpu.cpu.start(0);
     }
 
     bool windows_emulator::uses_section_first_execution_hooks() const
@@ -1906,6 +2063,14 @@ namespace sogen
                 const auto keep = utils::finally([this] { this->kernel_lock_.keep(); });
                 execute();
             };
+            if (auto counter = this->emu().count_instructions(
+                    on_instruction, [this](const uint64_t address) { return this->classify_instruction(address); }))
+            {
+                this->instruction_tracker_ =
+                    std::make_unique<instruction_tracker>(instruction_tracker{.emu = this, .counter = std::move(counter)});
+                return;
+            }
+
             // The metadata hook also gives instruction sizes to on_instruction_executed; backends without one report 0.
             try
             {
@@ -2518,7 +2683,14 @@ namespace sogen
                     this->kernel_lock_.release_kept();
                     this->keeping_kernel_lock_ = false;
                 });
-                vcpu.cpu.start(count);
+                if (this->instruction_tracker_)
+                {
+                    this->run_counted(vcpu, use_count ? target_instructions : std::numeric_limits<uint64_t>::max());
+                }
+                else
+                {
+                    vcpu.cpu.start(count);
+                }
             }
             lock.lock();
 

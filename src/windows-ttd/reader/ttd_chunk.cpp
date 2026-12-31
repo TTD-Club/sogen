@@ -167,6 +167,70 @@ namespace sogen::ttd
             output.push_back(static_cast<std::byte>(value));
         }
 
+        // Grows like a vector, but checks for room once per value.
+        class encoded_stream
+        {
+          public:
+            void put(const uint8_t byte)
+            {
+                this->make_room(1);
+                this->bytes_[this->size_++] = static_cast<std::byte>(byte);
+            }
+
+            void put(const std::span<const std::byte> data)
+            {
+                this->make_room(data.size());
+                memcpy(this->bytes_.data() + this->size_, data.data(), data.size());
+                this->size_ += data.size();
+            }
+
+            void fill(const uint8_t byte, const size_t count)
+            {
+                this->make_room(count);
+                memset(this->bytes_.data() + this->size_, byte, count);
+                this->size_ += count;
+            }
+
+            void put_varint(uint64_t value)
+            {
+                constexpr size_t max_varint_size = 10;
+                this->make_room(max_varint_size);
+                while (value >= 0x80)
+                {
+                    this->bytes_[this->size_++] = static_cast<std::byte>((value & 0x7F) | 0x80);
+                    value >>= 7;
+                }
+                this->bytes_[this->size_++] = static_cast<std::byte>(value);
+            }
+
+            const std::byte* data() const
+            {
+                return this->bytes_.data();
+            }
+
+            size_t size() const
+            {
+                return this->size_;
+            }
+
+          private:
+            std::vector<std::byte> bytes_{};
+            size_t size_{};
+
+            void make_room(const size_t count)
+            {
+                if (this->bytes_.size() - this->size_ < count)
+                {
+                    this->grow(count);
+                }
+            }
+
+            void grow(const size_t count)
+            {
+                this->bytes_.resize(std::max({size_t{4096}, this->bytes_.size() * 2, this->size_ + count}));
+            }
+        };
+
         class stream_reader
         {
           public:
@@ -610,27 +674,6 @@ namespace sogen::ttd
             {
                 return (event.ip << 4) | static_cast<uint64_t>(event.kind);
             }
-
-            uint64_t address_base(const access_event& event) const
-            {
-                const auto* entry = this->last_address_at.find(site(event));
-                return entry ? *entry : this->last_address_of_kind[static_cast<size_t>(event.kind)];
-            }
-
-            void remember_access(const access_event& event, const std::span<const std::byte> data)
-            {
-                this->last_address_at.set(site(event), event.address);
-                this->last_address_of_kind[static_cast<size_t>(event.kind)] = event.address;
-                this->memory.store(event.address, data);
-            }
-
-            // remember_access for a large access, whose bytes stay in their bulk block until a load needs them.
-            void remember_deferred_access(const access_event& event, const bulk_reference& reference)
-            {
-                this->last_address_at.set(site(event), event.address);
-                this->last_address_of_kind[static_cast<size_t>(event.kind)] = event.address;
-                this->memory.store_deferred(event.address, event.size, reference);
-            }
         };
 
         uint64_t regular_step_delta(const access_kind kind)
@@ -700,89 +743,164 @@ namespace sogen::ttd
         return id;
     }
 
-    std::vector<std::byte> encode_chunk(const std::span<const access_event> events, const std::span<const uint64_t> code_ids,
-                                        const chunk_bulk_bytes& bulk)
+    struct chunk_encoder::state
     {
-        std::array<std::vector<std::byte>, stream_count> streams{};
-        streams[tag_stream].reserve(events.size());
-        predictor state{};
-        size_t next_code_id = 0;
-        const auto bulk_data = [&](const bulk_reference& reference, const uint64_t size) {
-            const auto available = bulk.bytes ? bulk.bytes->size() : 0;
-            if (reference.block != bulk.block || reference.offset < bulk.offset || size > available ||
-                reference.offset - bulk.offset > available - size)
+        struct known_run
+        {
+            const uint64_t* addresses{};
+            size_t end{};
+            uint64_t code_changes{};
+        };
+
+        chunk_bulk_bytes bulk{};
+        std::array<encoded_stream, stream_count> streams{};
+        predictor known{};
+        uint64_t event_count{};
+        // How often another instruction replaced one at its address.
+        uint64_t code_changes{};
+        // Runs whose first instructions the decoder knows.
+        std::array<known_run, 512> known_runs{};
+
+        uint8_t begin_event(const access_kind kind, const uint64_t step)
+        {
+            ++this->event_count;
+            auto tag = static_cast<uint8_t>(kind);
+            const auto step_delta = step - this->known.step;
+            if (step_delta != regular_step_delta(kind))
+            {
+                tag |= tag_irregular_step;
+                this->streams[step_stream].put_varint(step_delta);
+            }
+            this->known.step = step;
+            return tag;
+        }
+
+        void execute(const uint64_t step, const uint64_t ip, const uint64_t address, const uint64_t size, const uint64_t code_id)
+        {
+            auto tag = this->begin_event(access_kind::execute, step);
+            this->streams[ip_stream].put_varint(zigzag(ip - this->known.next_ip));
+            this->streams[address_stream].put_varint(zigzag(address - ip));
+            const auto* previous = this->known.code_at.find(address);
+            if (!previous || *previous != code_id)
+            {
+                this->code_changes += previous != nullptr;
+                tag |= tag_extra;
+                this->streams[code_stream].put_varint(zigzag(code_id - this->known.next_code));
+                this->known.code_at.set(address, code_id);
+                this->known.next_code = code_id + 1;
+            }
+            this->known.next_ip = ip + size;
+            this->known.ip = ip;
+            this->streams[tag_stream].put(tag);
+        }
+
+        std::span<const std::byte> bulk_data(const bulk_reference& reference, const uint64_t size) const
+        {
+            const auto available = this->bulk.bytes ? this->bulk.bytes->size() : 0;
+            if (reference.block != this->bulk.block || reference.offset < this->bulk.offset || size > available ||
+                reference.offset - this->bulk.offset > available - size)
             {
                 throw std::runtime_error("Invalid TTD bulk data reference");
             }
-            return std::span(*bulk.bytes).subspan(static_cast<size_t>(reference.offset - bulk.offset), static_cast<size_t>(size));
-        };
+            return std::span(*this->bulk.bytes)
+                .subspan(static_cast<size_t>(reference.offset - this->bulk.offset), static_cast<size_t>(size));
+        }
+    };
 
-        for (const auto& event : events)
+    chunk_encoder::chunk_encoder(chunk_bulk_bytes bulk)
+        : state_(std::make_unique<state>())
+    {
+        this->state_->bulk = std::move(bulk);
+    }
+
+    chunk_encoder::~chunk_encoder() = default;
+
+    void chunk_encoder::execute(const access_event& event, const uint64_t code_id)
+    {
+        this->state_->execute(event.step, event.ip, event.address, event.size, code_id);
+    }
+
+    void chunk_encoder::execute(const code_run& run, const size_t first, const size_t end, const uint64_t step)
+    {
+        if (first >= end)
         {
-            auto tag = static_cast<uint8_t>(event.kind);
-            const auto execute = event.kind == access_kind::execute;
-            const auto step_delta = event.step - state.step;
-            if (step_delta != regular_step_delta(event.kind))
+            return;
+        }
+        auto& state = *this->state_;
+        auto& known = state.known;
+        const auto* const addresses = run.addresses.data();
+        const auto hash = reinterpret_cast<uintptr_t>(addresses) * 0x9E3779B97F4A7C15ULL;
+        auto& entry = state.known_runs[static_cast<size_t>(hash >> 32) % state.known_runs.size()];
+        const auto is_known = entry.addresses == addresses && entry.code_changes == state.code_changes;
+        if (!is_known || entry.end < end || step != known.step + 1)
+        {
+            for (auto i = first; i < end; ++i)
             {
-                tag |= tag_irregular_step;
-                put_varint(streams[step_stream], step_delta);
+                state.execute(step + (i - first), addresses[i], addresses[i], run.sizes[i], run.code_ids[i]);
             }
-            state.step = event.step;
-
-            if (execute)
+            const auto known_end = is_known ? entry.end : 0;
+            if (first <= known_end)
             {
-                put_varint(streams[ip_stream], zigzag(event.ip - state.next_ip));
-                put_varint(streams[address_stream], zigzag(event.address - event.ip));
-                if (next_code_id == code_ids.size())
-                {
-                    throw std::runtime_error("Missing TTD code id");
-                }
-                const auto id = code_ids[next_code_id++];
-                const auto* known = state.code_at.find(event.address);
-                if (!known || *known != id)
-                {
-                    tag |= tag_extra;
-                    put_varint(streams[code_stream], zigzag(id - state.next_code));
-                    state.code_at.set(event.address, id);
-                    state.next_code = id + 1;
-                }
-                state.next_ip = event.ip + event.size;
+                entry = {.addresses = addresses, .end = std::max(known_end, end), .code_changes = state.code_changes};
+            }
+            return;
+        }
+
+        const auto count = end - first;
+        state.streams[ip_stream].put_varint(zigzag(addresses[first] - known.next_ip));
+        state.streams[ip_stream].fill(0, count - 1);
+        state.streams[address_stream].fill(0, count);
+        state.streams[tag_stream].fill(static_cast<uint8_t>(access_kind::execute), count);
+        state.event_count += count;
+        known.step += count;
+        known.ip = addresses[end - 1];
+        known.next_ip = known.ip + run.sizes[end - 1];
+    }
+
+    void chunk_encoder::access(const access_event& event)
+    {
+        auto& state = *this->state_;
+        auto& known = state.known;
+        auto tag = state.begin_event(event.kind, event.step);
+        auto& last_address =
+            known.last_address_at.at_or_insert(predictor::site(event), known.last_address_of_kind[static_cast<size_t>(event.kind)]);
+        state.streams[ip_stream].put_varint(zigzag(event.ip - known.ip));
+        state.streams[address_stream].put_varint(zigzag(event.address - last_address));
+        state.streams[size_stream].put_varint(event.size);
+        last_address = event.address;
+        known.last_address_of_kind[static_cast<size_t>(event.kind)] = event.address;
+        if (event.size > inline_data_limit)
+        {
+            const auto reference = bulk_reference_of(event);
+            const auto data = state.bulk_data(reference, event.size);
+            state.streams[bulk_stream].put_varint(zigzag(reference.block - known.bulk_block_index));
+            state.streams[bulk_stream].put_varint(zigzag(reference.offset - known.bulk_offset_base(reference.block)));
+            known.remember_bulk(reference, event.size);
+            known.memory.store(event.address, data);
+        }
+        else
+        {
+            const auto data = std::as_bytes(std::span(event.payload)).first(static_cast<size_t>(event.size));
+            std::array<std::byte, inline_data_limit> stored{};
+            if (event.kind == access_kind::read && known.memory.load(event.address, std::span(stored).first(data.size())) &&
+                std::memcmp(stored.data(), data.data(), data.size()) == 0)
+            {
+                tag |= tag_extra;
             }
             else
             {
-                put_varint(streams[ip_stream], zigzag(event.ip - state.ip));
-                put_varint(streams[address_stream], zigzag(event.address - state.address_base(event)));
-                put_varint(streams[size_stream], event.size);
-                std::span<const std::byte> data{};
-                if (event.size > inline_data_limit)
-                {
-                    const auto reference = bulk_reference_of(event);
-                    data = bulk_data(reference, event.size);
-                    put_varint(streams[bulk_stream], zigzag(reference.block - state.bulk_block_index));
-                    put_varint(streams[bulk_stream], zigzag(reference.offset - state.bulk_offset_base(reference.block)));
-                    state.remember_bulk(reference, event.size);
-                }
-                else
-                {
-                    data = std::as_bytes(std::span(event.payload)).first(static_cast<size_t>(event.size));
-                    std::array<std::byte, inline_data_limit> known{};
-                    if (event.kind == access_kind::read && state.memory.load(event.address, std::span(known).first(data.size())) &&
-                        std::ranges::equal(std::span(known).first(data.size()), data))
-                    {
-                        tag |= tag_extra;
-                    }
-                    else
-                    {
-                        streams[data_stream].insert(streams[data_stream].end(), data.begin(), data.end());
-                    }
-                }
-                state.remember_access(event, data);
+                state.streams[data_stream].put(data);
+                known.memory.store(event.address, data);
             }
-            state.ip = event.ip;
-            streams[tag_stream].push_back(static_cast<std::byte>(tag));
         }
+        known.ip = event.ip;
+        state.streams[tag_stream].put(tag);
+    }
 
-        chunk_header header{.event_count = events.size()};
+    std::vector<std::byte> chunk_encoder::finish()
+    {
+        const auto& streams = this->state_->streams;
+        chunk_header header{.event_count = this->state_->event_count};
         size_t raw_size = sizeof(header);
         for (size_t i = 0; i < stream_count; ++i)
         {
@@ -793,11 +911,32 @@ namespace sogen::ttd
         raw.reserve(raw_size);
         const auto* header_bytes = reinterpret_cast<const std::byte*>(&header);
         raw.insert(raw.end(), header_bytes, header_bytes + sizeof(header));
-        for (const auto& bytes : streams)
+        for (const auto& stream : streams)
         {
-            raw.insert(raw.end(), bytes.begin(), bytes.end());
+            raw.insert(raw.end(), stream.data(), stream.data() + stream.size());
         }
         return raw;
+    }
+
+    std::vector<std::byte> encode_chunk(const std::span<const access_event> events, const std::span<const uint64_t> code_ids,
+                                        const chunk_bulk_bytes& bulk)
+    {
+        chunk_encoder encoder(bulk);
+        size_t next_code_id = 0;
+        for (const auto& event : events)
+        {
+            if (event.kind != access_kind::execute)
+            {
+                encoder.access(event);
+                continue;
+            }
+            if (next_code_id == code_ids.size())
+            {
+                throw std::runtime_error("Missing TTD code id");
+            }
+            encoder.execute(event, code_ids[next_code_id++]);
+        }
+        return encoder.finish();
     }
 
     namespace

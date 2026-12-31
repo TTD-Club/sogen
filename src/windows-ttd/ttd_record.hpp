@@ -84,6 +84,27 @@ namespace sogen::ttd
     using module_callback = scoped_callback<void(mapped_module& mod)>;
     using instruction_callback = scoped_callback<void(uint64_t address, size_t size)>;
 
+    // A run of instructions the backend translated, as the workers that encode events see it.
+    struct executed_block
+    {
+        std::vector<uint64_t> addresses{};
+        std::vector<uint8_t> sizes{};
+        std::vector<uint8_t> bytes{};
+        // Assigned in the order of first execution, which is why only the first ones may be there yet.
+        std::vector<uint64_t> code_ids{};
+        size_t known_code_ids{};
+    };
+
+    // Where in the instruction stream a position in the execution log is.
+    struct log_position
+    {
+        const executed_block* block{};
+        // How many instructions of the block have passed.
+        uint32_t instructions{};
+        uint64_t step{};
+        uint64_t ip{};
+    };
+
     class recorder
     {
       public:
@@ -106,7 +127,6 @@ namespace sogen::ttd
         // block level made no measurable difference.
         static constexpr int chunk_compression_level = 3;
         static constexpr int bulk_compression_level = 19;
-        static constexpr size_t chunk_workers = 4;
         static constexpr size_t bulk_workers = 4;
         static constexpr size_t max_pending_compressions = 16;
         // A state delta takes about 120 ms at full size, longer than recording the 500,000 instructions between
@@ -122,7 +142,6 @@ namespace sogen::ttd
         std::vector<page_entry> pages_{};
         std::vector<checkpoint_entry> checkpoints_{};
         code_table code_{};
-        std::vector<access_event> chunk_events_{};
         std::vector<bulk_entry> bulk_table_{};
         manifest_entries manifest_{};
         std::shared_ptr<std::vector<std::byte>> current_bulk_{std::make_shared<std::vector<std::byte>>()};
@@ -134,7 +153,7 @@ namespace sogen::ttd
             [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level, 0); }, bulk_workers,
             max_pending_compressions};
         // Encodes and compresses chunks (see flush_chunk).
-        background_compressor chunk_compressor_{{}, chunk_workers, max_pending_compressions};
+        background_compressor chunk_compressor_{{}, chunk_workers(), 2 * chunk_workers()};
         background_compressor checkpoint_compressor_{{}, checkpoint_workers, max_pending_checkpoints};
 
         // Register snapshots (see register_snapshot_entry), taken when every access kind is recorded and the backend
@@ -147,26 +166,20 @@ namespace sogen::ttd
         std::optional<uint64_t> snapshot_register_generation_{};
         bool host_changed_memory_{};
         std::shared_ptr<const std::vector<std::byte>> register_base_{};
-        background_compressor register_compressor_{{}, 1, max_pending_register_snapshots};
+        static constexpr size_t register_workers = 4;
+        background_compressor register_compressor_{{}, register_workers, max_pending_register_snapshots};
         bool at_block_start_{};
         scoped_hook block_hook_{};
         std::vector<mapping_change> mapping_changes_{};
         void snapshot_registers(uint64_t position);
-        // The access kinds of each page the open chunk touches, and those pages in first-touch order.
-        flat_map chunk_pages_{};
-        std::vector<uint64_t> chunk_page_list_{};
-
-        // Event allocations released by encoded chunks, reused for later chunks.
-        struct event_pool
-        {
-            std::mutex mutex{};
-            std::vector<std::vector<access_event>> free{};
-        };
-
-        std::shared_ptr<event_pool> event_pool_{std::make_shared<event_pool>()};
         static constexpr uint64_t no_recent_page = UINT64_MAX;
-        // Per access kind, the last single page entered into chunk_pages_, so repeated accesses skip the map.
-        std::array<uint64_t, 16> recent_page_of_kind_{};
+        // Each chunk's entries for pages_, filled in by the worker that encodes it.
+        std::vector<std::shared_ptr<std::vector<page_entry>>> chunk_pages_{};
+        // With page checkpoints, the pages guest and host writes changed, each at least once per page_checkpoint_base.
+        std::vector<uint64_t> written_pages_{};
+        flat_map written_page_index_{};
+        std::array<uint64_t, 64> recent_written_pages_{};
+        void note_written_pages(uint64_t address, uint64_t size);
         // With execute events recorded, the address of the instruction running now, which guest accesses share.
         bool tracks_instructions_{};
         uint64_t instruction_ip_{};
@@ -183,9 +196,6 @@ namespace sogen::ttd
             // Index in cached_instructions_ of the instruction that ran after this one last time.
             size_t next{SIZE_MAX};
         };
-
-        // The code id of each execute event in the open chunk, in order.
-        std::vector<uint64_t> chunk_code_ids_{};
 
         // Host window events, when the emulator has a recordable UI backend.
         recordable_ui_backend* ui_{};
@@ -287,18 +297,20 @@ namespace sogen::ttd
         bool page_checkpoints_{};
         std::vector<uint64_t> page_checkpoint_indices_{};
 
-        // A checkpoint that page checkpoints are based on: its state without memory contents, and the sizes of pages_
+        // A checkpoint that page checkpoints are based on: its state without memory contents, and the sizes of written_pages_
         // and mapping_changes_ when it was taken.
         struct page_checkpoint_base
         {
             std::shared_ptr<const std::vector<std::byte>> objects{};
-            size_t pages{};
+            size_t written_pages{};
             size_t mapping_changes{};
         };
 
         // Entry k: as base_states_.
         std::vector<page_checkpoint_base> page_bases_{};
-        page_checkpoint_base current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory = {}) const;
+        page_checkpoint_base current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory = {});
+        // The size of written_pages_, after which every page is entered again.
+        size_t begin_written_pages();
         // The addresses of the committed pages that guest or host writes or mapping changes touched since `base`.
         std::vector<uint64_t> changed_pages(const page_checkpoint_base& base) const;
         void write_page_checkpoint(uint64_t step);
@@ -319,10 +331,53 @@ namespace sogen::ttd
         scoped_hook host_write_hook_{};
         bool finished_{};
 
+        // Events reach the workers that encode them as the log of the backend, which holds the events of the host and of
+        // backends without a log as records of their own. Here they are only counted.
+        static constexpr size_t event_memory_size = size_t{1536} * 1024;
+        using event_memory = std::unique_ptr<std::array<uint64_t, (event_memory_size + execution_log::reserve) / sizeof(uint64_t)>>;
+
+        struct event_memory_pool
+        {
+            std::mutex mutex{};
+            std::vector<event_memory> free{};
+        };
+
+        std::shared_ptr<event_memory_pool> event_memory_pool_{std::make_shared<event_memory_pool>()};
+        std::shared_ptr<event_memory> event_memory_{};
+        execution_log host_log_{};
+        execution_log* log_{&host_log_};
+        bool logs_execution_{};
+        // Up to where the events are counted, and where those of the open chunk begin.
+        std::byte* counted_{};
+        const std::byte* chunk_begin_{};
+        log_position log_position_{};
+        log_position chunk_position_{};
+        uint64_t chunk_event_count_{};
+        uint64_t chunk_first_step_{};
+        uint64_t last_event_step_{};
+        std::deque<executed_block> executed_blocks_{};
+        std::unordered_map<uint64_t, std::vector<executed_block*>> executed_blocks_at_{};
+        executed_block* current_block_{};
+
+        void record_instruction(uint64_t address, size_t reported_size);
+        void start_execution_log();
+        void use_new_event_memory();
+        void make_event_room();
+        // Counts what was logged since the last call.
+        void count_events();
+        void count_event(uint64_t step);
+        void count_instructions(uint32_t end);
+        void enter_block(log_record& record, uint32_t counted);
+        executed_block* executed_block_of(const logged_block& block);
+        void assign_code_ids(executed_block& block, uint32_t end);
+        // Of everything that executed so far.
+        uint64_t event_count();
+
         std::array<uint8_t, inline_data_limit> append_event(access_kind kind, uint64_t address, size_t size);
         void append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data);
-        void push_event(const access_event& event);
+        void push_event(const access_event& event, uint64_t code_id = 0);
         void flush_chunk();
+        static size_t chunk_workers();
         void close_bulk_block();
         void write_compressed(bool wait);
         void write_checkpoint(uint64_t step);

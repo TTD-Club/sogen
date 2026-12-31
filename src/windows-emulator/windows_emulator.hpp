@@ -63,6 +63,10 @@ namespace sogen
         utils::callback_list<void(std::string_view message)> on_debug_string{};
         utils::callback_list<void(const mapped_module& mod, const mapped_section& section, uint64_t address)> on_section_first_execution{};
         opt_func<void(uint64_t address)> on_instruction{};
+        // With instruction precision, at least the instructions that enter a module section (or leave all modules) and those
+        // is_watched_instruction names. The backend may ask for the latter only once per address.
+        opt_func<void(uint64_t address)> on_watched_instruction{};
+        opt_func<bool(uint64_t address)> is_watched_instruction{};
         // Each counted instruction with instruction precision, as it is about to run: its address and length (0 when the
         // backend cannot tell).
         utils::callback_list<void(uint64_t address, size_t size)> on_instruction_executed{};
@@ -678,10 +682,12 @@ namespace sogen
                   previous_(emu.dispatch_vcpu_)
             {
                 emu.dispatch_vcpu_ = &vcpu;
+                emu.sync_executed_instructions();
             }
 
             ~scoped_dispatch()
             {
+                this->emu_->update_instruction_reports();
                 this->emu_->dispatch_vcpu_ = this->previous_;
             }
 
@@ -785,12 +791,13 @@ namespace sogen
 
         uint64_t get_executed_instructions() const
         {
+            this->sync_executed_instructions();
             return this->executed_instructions_;
         }
 
         uint64_t virtual_time_ticks() const
         {
-            return this->executed_instructions_ + this->idle_ticks_;
+            return this->get_executed_instructions() + this->idle_ticks_;
         }
 
         uint64_t virtual_time_frequency() const
@@ -886,7 +893,28 @@ namespace sogen
         // Runs once immediately before the next instruction is accounted or executed. Intended for snapshots that
         // must include host-side setup completed while the process was stopped.
         void before_next_instruction(std::function<void()> callback);
+        // Calls on_watched_instruction for every instruction.
+        void watch_every_instruction(bool enabled);
         void cancel_before_next_instruction();
+
+        // Receives everything the guest executes, see instruction_counter::start_log.
+        struct execution_log_reader
+        {
+            std::function<void()> on_log{};
+            // Instructions that are reported instead of logged: at least those report_next_block and report_instruction
+            // name and those `reports` returns true for, which the backend may ask only once per address.
+            std::function<void(uint64_t address, size_t size)> on_instruction{};
+            std::function<bool(uint64_t address)> reports{};
+        };
+
+        // Returns null if the backend has no such log.
+        execution_log* start_execution_log(execution_log_reader reader);
+        void stop_execution_log();
+        uint32_t started_instructions() const;
+        void report_next_block() const;
+        // By its number in the instruction count.
+        void report_instruction(uint64_t number) const;
+        bool reports_block_start() const;
 
         void start(size_t count = 0);
         void stop();
@@ -1076,6 +1104,7 @@ namespace sogen
 
         vcpu_context& active_vcpu() const
         {
+            this->sync_executed_instructions();
             return this->dispatch_vcpu_ ? *this->dispatch_vcpu_ : *this->vcpus_[0];
         }
 
@@ -1097,6 +1126,34 @@ namespace sogen
             this->executed_section_size_ = 0;
         }
 
+        // Counts instructions for the emulator where the backend can: until they are synchronized here, the counts and
+        // addresses of the thread and the process are behind.
+        struct instruction_tracker
+        {
+            windows_emulator* emu{};
+            std::unique_ptr<instruction_counter> counter{};
+            uint64_t target{std::numeric_limits<uint64_t>::max()};
+            uint64_t next_report{std::numeric_limits<uint64_t>::max()};
+            execution_log_reader reader{};
+
+            void sync() const;
+            void set_budget() const;
+        };
+
+        std::unique_ptr<instruction_tracker> instruction_tracker_{};
+        bool watches_every_instruction_{false};
+
+        void sync_executed_instructions() const
+        {
+            if (this->instruction_tracker_)
+            {
+                this->instruction_tracker_->sync();
+            }
+        }
+
+        void update_instruction_reports() const;
+        instruction_class classify_instruction(uint64_t address);
+
         emulator_hook* rdtsc_hook_{};
         emulator_hook* rdtscp_hook_{};
 
@@ -1110,6 +1167,7 @@ namespace sogen
         void vcpu_worker(vcpu_context& vcpu);
         void on_instruction_execution(vcpu_context& vcpu, uint64_t address, size_t size);
         void on_basic_block_execution(vcpu_context& vcpu, const basic_block& block);
+        void run_counted(vcpu_context& vcpu, uint64_t target_instructions);
 
         bool uses_section_first_execution_hooks() const;
         void clear_section_first_execution_hooks();

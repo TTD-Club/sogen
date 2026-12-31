@@ -1053,6 +1053,50 @@ namespace sogen::test
         EXPECT_EQ(machine->save_registers(), unhooked);
     }
 
+    TEST_F(X8664BackendTest, CountedExecutionStopsAtAnyInstructionOfALongBlock)
+    {
+        constexpr size_t block_size = 600;
+        std::vector<uint8_t> code{};
+        for (size_t i = 0; i < block_size; ++i)
+        {
+            code.insert(code.end(), {0x48, 0x01, 0x01}); // add [rcx], rax
+        }
+        machine->write_memory(code_address, code.data(), code.size());
+
+        uint64_t executed{};
+        uint64_t target{};
+        std::unique_ptr<instruction_counter> counter{};
+        counter = machine->count_instructions(
+            [&](cpu_interface& cpu, uint64_t, size_t) {
+                executed += counter->take().count;
+                if (executed == target)
+                {
+                    cpu.stop();
+                    return;
+                }
+                ++executed;
+                counter->set_budget(target - executed);
+            },
+            [](uint64_t) { return instruction_class{.region = 1}; });
+        if (!counter)
+        {
+            GTEST_SKIP() << "The backend does not count instructions";
+        }
+
+        machine->reg(x86_register::rcx, data_address);
+        machine->reg(x86_register::rax, uint64_t{1});
+        for (target = 1; target < block_size; ++target)
+        {
+            executed = 0;
+            machine->reg(x86_register::rip, code_address);
+            machine->write_memory<uint64_t>(data_address, 0);
+            counter->resume(code_address, code_address);
+            counter->set_budget(target);
+            machine->start();
+            ASSERT_EQ(machine->read_memory<uint64_t>(data_address), target);
+        }
+    }
+
     TEST_F(X8664BackendTest, ExecutionHooksKeepRepeatedVectorOperationsIntact)
     {
         // pcmpeqb xmm0, xmm0; pmovmskb eax, xmm0; pmovmskb edx, xmm0; syscall
