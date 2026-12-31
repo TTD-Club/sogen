@@ -746,6 +746,30 @@ namespace sogen::test
         EXPECT_EQ(reads, std::vector<uint64_t>{data_address});
     }
 
+    TEST_F(X8664BackendTest, ExecutionHooksSeeCodeThatRanBeforeTheyWereInstalled)
+    {
+        // nop; nop; syscall
+        load_code(std::array<uint8_t, 4>{0x90, 0x90, 0x0F, 0x05});
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+
+        std::vector<uint64_t> executed{};
+        std::vector<uint64_t> executed_at_second{};
+        machine->hook_memory_execution([&](cpu_interface&, const uint64_t address) { executed.push_back(address); });
+        machine->reg(x86_register::rip, code_address);
+        ASSERT_TRUE(run_to_syscall());
+        machine->hook_memory_execution(code_address + 1,
+                                       [&](cpu_interface&, const uint64_t address) { executed_at_second.push_back(address); });
+        machine->reg(x86_register::rip, code_address);
+        ASSERT_TRUE(run_to_syscall());
+
+        const std::vector<uint64_t> once{code_address, code_address + 1, code_address + 2};
+        auto twice = once;
+        twice.insert(twice.end(), once.begin(), once.end());
+        EXPECT_EQ(executed, twice);
+        EXPECT_EQ(executed_at_second, std::vector<uint64_t>{code_address + 1});
+    }
+
     TEST_F(X8664BackendTest, BasicBlockHooksReportEachBlockBeforeItRuns)
     {
         if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
@@ -948,6 +972,33 @@ namespace sogen::test
         EXPECT_EQ(reads, (std::vector<uint64_t>{data_address}));
     }
 
+    TEST_F(X8664BackendTest, MemoryDataHooksReportTheBytesInMemoryForByteSwappingMoves)
+    {
+        load_code(std::array<uint8_t, 24>{0x48, 0x0F, 0x38, 0xF1, 0x01,       // movbe [rcx], rax
+                                          0x0F, 0x38, 0xF0, 0x51, 0x01,       // movbe edx, [rcx + 1]
+                                          0x66, 0x0F, 0x38, 0xF1, 0x41, 0x03, // movbe [rcx + 3], ax
+                                          0x0F, 0x05,                         // syscall
+                                          0x90, 0x90, 0x90, 0x90, 0x90, 0x90});
+        machine->reg(x86_register::rax, 0x1122334455667788ull);
+        machine->reg(x86_register::rcx, data_address);
+
+        std::array<std::byte, 8> written{};
+        std::vector<std::byte> read{};
+        machine->hook_memory_write_data(data_address, written.size(),
+                                        [&](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                                            std::ranges::copy(data, written.begin() + static_cast<ptrdiff_t>(address - data_address));
+                                        });
+        machine->hook_memory_read_data(data_address, written.size(), [&](cpu_interface&, uint64_t, const std::span<const std::byte> data) {
+            read.assign(data.begin(), data.end()); //
+        });
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::edx), 0x22334455u);
+        EXPECT_EQ(read, (std::vector{std::byte{0x22}, std::byte{0x33}, std::byte{0x44}, std::byte{0x55}}));
+        EXPECT_EQ(written, (machine->read_memory<std::array<std::byte, 8>>(data_address)));
+    }
+
     TEST_F(X8664BackendTest, ExecutionHooksPreserveFlagsBetweenInstructions)
     {
         // sub rdx, rcx; jb +7; mov eax, 1; syscall; mov eax, 2; syscall
@@ -980,6 +1031,69 @@ namespace sogen::test
                 }
                 EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), expected);
             }
+        }
+    }
+
+    TEST_F(X8664BackendTest, SavedRegistersDoNotDependOnExecutionHooks)
+    {
+        constexpr std::array<uint8_t, 14> code = {0xB8, 0x05, 0x00, 0x00, 0x00, // mov eax, 5
+                                                  0x83, 0xE8, 0x07,             // sub eax, 7
+                                                  0x89, 0xC1,                   // mov ecx, eax
+                                                  0x0F, 0x05,                   // syscall
+                                                  0x90, 0x90};
+        load_code(code);
+        stop_on_syscall();
+        const auto initial = machine->save_registers();
+        ASSERT_TRUE(run_to_syscall());
+        const auto unhooked = machine->save_registers();
+
+        machine->restore_registers(initial);
+        machine->hook_memory_execution([](cpu_interface&, uint64_t) {});
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(machine->save_registers(), unhooked);
+    }
+
+    TEST_F(X8664BackendTest, CountedExecutionStopsAtAnyInstructionOfALongBlock)
+    {
+        constexpr size_t block_size = 600;
+        std::vector<uint8_t> code{};
+        for (size_t i = 0; i < block_size; ++i)
+        {
+            code.insert(code.end(), {0x48, 0x01, 0x01}); // add [rcx], rax
+        }
+        machine->write_memory(code_address, code.data(), code.size());
+
+        uint64_t executed{};
+        uint64_t target{};
+        std::unique_ptr<instruction_counter> counter{};
+        counter = machine->count_instructions(
+            [&](cpu_interface& cpu, uint64_t, size_t) {
+                executed += counter->take().count;
+                if (executed == target)
+                {
+                    cpu.stop();
+                    return;
+                }
+                ++executed;
+                counter->set_budget(target - executed);
+            },
+            [](uint64_t) { return instruction_class{.region = 1}; });
+        if (!counter)
+        {
+            GTEST_SKIP() << "The backend does not count instructions";
+        }
+
+        machine->reg(x86_register::rcx, data_address);
+        machine->reg(x86_register::rax, uint64_t{1});
+        for (target = 1; target < block_size; ++target)
+        {
+            executed = 0;
+            machine->reg(x86_register::rip, code_address);
+            machine->write_memory<uint64_t>(data_address, 0);
+            counter->resume(code_address, code_address);
+            counter->set_budget(target);
+            machine->start();
+            ASSERT_EQ(machine->read_memory<uint64_t>(data_address), target);
         }
     }
 

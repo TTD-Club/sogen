@@ -348,6 +348,165 @@ namespace sogen::unicorn
         return megabytes << 20;
     }
 
+    class unicorn_instruction_counter final : public instruction_counter
+    {
+      public:
+        unicorn_instruction_counter(uc_engine* uc, uc_insn_counter& state, bool& reports_register_changes)
+            : uc_(uc),
+              state_(&state),
+              reports_register_changes_(&reports_register_changes)
+        {
+        }
+
+        executed_instructions take() override
+        {
+            auto& state = *this->state_;
+            const auto remaining = state.budget - static_cast<int32_t>(state.started);
+            const auto count = std::exchange(state.base, remaining) - remaining;
+            if (count == 0)
+            {
+                return {};
+            }
+
+            const auto* const current = state.pcs + state.started - 1;
+            const auto previous = state.started == 1 ? *(state.previous_pcs + state.previous_started - 1) : *(current - 1);
+            return {.count = static_cast<uint64_t>(count), .current_ip = *current, .previous_ip = previous};
+        }
+
+        void resume(const uint64_t previous_ip, const uint64_t current_ip) override
+        {
+            if (this->on_log_)
+            {
+                this->on_log_();
+            }
+            else if (this->log_)
+            {
+                this->remove_log();
+            }
+
+            auto& state = *this->state_;
+            const auto every = state.every;
+            state = {};
+            state.every = every;
+            state.last_pcs[0] = previous_ip;
+            state.last_pcs[1] = current_ip;
+            state.pcs = std::end(state.last_pcs);
+            state.previous_pcs = state.pcs;
+        }
+
+        void set_budget(const uint64_t instructions) override
+        {
+            constexpr uint64_t max_budget = 1 << 30;
+            auto& state = *this->state_;
+            state.base = static_cast<int32_t>(std::min(instructions, max_budget));
+            state.budget = state.base + static_cast<int32_t>(state.started);
+        }
+
+        void report_every_instruction(const bool enabled) override
+        {
+            if (enabled && !this->state_->every)
+            {
+                this->report_next_block();
+            }
+            this->state_->every = enabled;
+        }
+
+        void report_next_block() override
+        {
+            this->state_->region = 0;
+        }
+
+        bool reports_block_start() const override
+        {
+            return this->state_->starts_block;
+        }
+
+        execution_log* start_log(std::function<void()> on_log) override
+        {
+            if (!this->log_ && uc_log_execution(this->uc_, &unicorn_instruction_counter::on_log, this, &this->log_) != UC_ERR_OK)
+            {
+                this->log_ = nullptr;
+                return nullptr;
+            }
+
+            this->on_log_ = std::move(on_log);
+            *this->reports_register_changes_ = true;
+            return reinterpret_cast<execution_log*>(this->log_);
+        }
+
+        void stop_log() override
+        {
+            this->on_log_ = {};
+            *this->reports_register_changes_ = false;
+            this->remove_log();
+            if (this->log_)
+            {
+                this->discarded_records_ = std::make_unique_for_overwrite<discarded_log>();
+                this->discard_log();
+            }
+        }
+
+        uint32_t started_instructions() const override
+        {
+            return this->state_->started;
+        }
+
+      private:
+        uc_engine* uc_{};
+        uc_insn_counter* state_{};
+        bool* reports_register_changes_{};
+        uc_execution_log* log_{};
+        std::function<void()> on_log_{};
+        using discarded_log = std::array<uint8_t, UC_LOG_MIN_SPACE + UC_LOG_BLOCK_SPACE>;
+        std::unique_ptr<discarded_log> discarded_records_{};
+
+        // Fails while translated code runs, which still logs. resume() tries again.
+        void remove_log()
+        {
+            if (this->log_ && uc_log_execution(this->uc_, nullptr, nullptr, nullptr) == UC_ERR_OK)
+            {
+                this->log_ = nullptr;
+                this->discarded_records_ = {};
+            }
+        }
+
+        void discard_log()
+        {
+            this->log_->next = this->discarded_records_->data();
+            this->log_->limit = this->log_->next + UC_LOG_MIN_SPACE;
+        }
+
+        static void on_log(uc_engine*, void* user_data)
+        {
+            auto& self = *static_cast<unicorn_instruction_counter*>(user_data);
+            if (self.on_log_)
+            {
+                self.on_log_();
+            }
+            else
+            {
+                self.discard_log();
+            }
+        }
+    };
+
+    static_assert(sizeof(execution_log) == sizeof(uc_execution_log) && offsetof(execution_log, next) == offsetof(uc_execution_log, next) &&
+                  offsetof(execution_log, limit) == offsetof(uc_execution_log, limit) && execution_log::reserve == UC_LOG_BLOCK_SPACE &&
+                  execution_log::min_space == UC_LOG_MIN_SPACE);
+    static_assert(sizeof(logged_block) == sizeof(uc_counted_block) && offsetof(logged_block, count) == offsetof(uc_counted_block, count) &&
+                  offsetof(logged_block, addresses) == offsetof(uc_counted_block, pcs) &&
+                  offsetof(logged_block, sizes) == offsetof(uc_counted_block, sizes) &&
+                  offsetof(logged_block, bytes) == offsetof(uc_counted_block, bytes) &&
+                  offsetof(logged_block, tags) == offsetof(uc_counted_block, tags));
+    static_assert(sizeof(log_record) == sizeof(uc_log_record) && offsetof(log_record, address) == offsetof(uc_log_record, address) &&
+                  offsetof(log_record, value) == offsetof(uc_log_record, value) &&
+                  offsetof(log_record, info) == offsetof(uc_log_record, info) &&
+                  offsetof(log_record, count) == offsetof(uc_log_record, count));
+    static_assert(static_cast<int>(log_record_type::read) == UC_LOG_READ && static_cast<int>(log_record_type::write) == UC_LOG_WRITE &&
+                  static_cast<int>(log_record_type::block) == UC_LOG_BLOCK &&
+                  static_cast<int>(log_record_type::reported) == UC_LOG_REPORTED &&
+                  static_cast<int>(log_record_type::fill) == UC_LOG_FILL && static_cast<int>(log_record_type::copy) == UC_LOG_COPY);
+
     // Memory, hooks, context and lifecycle shared by every Unicorn guest architecture. Instruction
     // hooks, segmentation and system-register behavior belong to the architecture adapters.
     template <typename Base>
@@ -447,7 +606,7 @@ namespace sogen::unicorn
         size_t write_raw_register(const int reg, const void* value, const size_t size) override
         {
             auto result_size = size;
-            ++this->register_generation_;
+            this->note_register_change();
             uce(uc_reg_write2(*this, reg, value, &result_size));
 
             if (size < result_size)
@@ -585,6 +744,11 @@ namespace sogen::unicorn
         {
             function_wrapper<void, uc_engine*, uint64_t, size_t> wrapper(
                 [c = std::move(callback), this](uc_engine*, const uint64_t address, const size_t size) {
+                    if (this->counter_state_ && this->counter_state_->restarted)
+                    {
+                        return;
+                    }
+
                     basic_block block{};
                     block.address = address;
                     block.size = size;
@@ -684,6 +848,7 @@ namespace sogen::unicorn
 
             auto* result = this->add_hook(std::move(wrapper), std::move(hook));
             this->code_hook_ranges_[result] = {address, size};
+            this->discard_unhooked_translations(address, size);
             return result;
         }
 
@@ -772,21 +937,7 @@ namespace sogen::unicorn
         emulator_hook* hook_memory_execution_metadata(memory_execution_metadata_callback callback) override
         {
             auto exec_wrapper = [c = std::move(callback), this](uc_engine*, const uint64_t address, const uint32_t size) {
-                const auto generation = this->register_generation_;
-                this->run_hook_guarded([&] { c(*this, address, size == detail::unknown_instruction_size ? 0 : size); });
-                if (this->hook_exception_ || this->register_generation_ == generation)
-                {
-                    return;
-                }
-
-                // A callback that moved the instruction pointer (like the emulator's thread switches) takes effect
-                // as with hook_memory_execution.
-                const auto new_ip = this->read_instruction_pointer();
-                if (new_ip != address)
-                {
-                    this->violation_ip_ = new_ip;
-                    uce(uc_emu_stop(*this));
-                }
+                this->run_execution_callback(c, address, size == detail::unknown_instruction_size ? 0 : size);
             };
 
             function_wrapper<void, uc_engine*, uint64_t, uint32_t> wrapper(std::move(exec_wrapper));
@@ -798,7 +949,33 @@ namespace sogen::unicorn
 
             auto* result = this->add_hook(std::move(wrapper), std::move(hook));
             this->code_hook_ranges_[result] = {0, std::numeric_limits<uint64_t>::max()};
+            this->discard_unhooked_translations(0, std::numeric_limits<uint64_t>::max());
             return result;
+        }
+
+        std::unique_ptr<instruction_counter> count_instructions(memory_execution_metadata_callback callback,
+                                                                instruction_classifier classify) override
+        {
+            this->count_callback_ = std::move(callback);
+            this->instruction_classifier_ = std::move(classify);
+
+            const auto on_instruction = [](uc_engine*, const uint64_t address, const uint32_t size, void* user_data) {
+                auto& self = *static_cast<unicorn_emulator*>(user_data);
+                self.run_execution_callback(self.count_callback_, address, size);
+            };
+            const auto classify_instruction = [](uc_engine*, const uint64_t address, bool* report, void* user_data) {
+                const auto result = static_cast<unicorn_emulator*>(user_data)->instruction_classifier_(address);
+                *report = result.report;
+                return result.region;
+            };
+
+            const auto result = uc_count_instructions(*this, on_instruction, classify_instruction, this, &this->counter_state_);
+            if (result == UC_ERR_ARCH)
+            {
+                return nullptr;
+            }
+            uce(result);
+            return std::make_unique<unicorn_instruction_counter>(*this, *this->counter_state_, this->reports_register_changes_);
         }
 
         // Unicorn restores the precise instruction pointer before every read and write hook: about a quarter of a
@@ -872,7 +1049,7 @@ namespace sogen::unicorn
             }
 
             this->touch_memory();
-            ++this->register_generation_;
+            this->note_register_change();
             this->violation_ip_ = std::nullopt;
             const detail::uc_context_serializer serializer(this->uc_, is_snapshot);
             serializer.deserialize(buffer);
@@ -915,7 +1092,7 @@ namespace sogen::unicorn
             }
 
             utils::buffer_deserializer buffer{register_data};
-            ++this->register_generation_;
+            this->note_register_change();
             this->violation_ip_ = std::nullopt;
             const detail::uc_context_serializer serializer(this->uc_, false);
             serializer.deserialize(buffer);
@@ -982,7 +1159,39 @@ namespace sogen::unicorn
             }
         }
 
+        void note_register_change()
+        {
+            ++this->register_generation_;
+            if (this->reports_register_changes_)
+            {
+                this->counter_state_->region = 0;
+            }
+        }
+
+        void run_execution_callback(const memory_execution_metadata_callback& callback, const uint64_t address, const size_t size)
+        {
+            const auto generation = this->register_generation_;
+            this->run_hook_guarded([&] { callback(*this, address, size); });
+            if (this->hook_exception_ || this->register_generation_ == generation)
+            {
+                return;
+            }
+
+            // A callback that moved the instruction pointer (like the emulator's thread switches) takes effect
+            // as with hook_memory_execution.
+            const auto new_ip = this->read_instruction_pointer();
+            if (new_ip != address)
+            {
+                this->violation_ip_ = new_ip;
+                uce(uc_emu_stop(*this));
+            }
+        }
+
       private:
+        memory_execution_metadata_callback count_callback_{};
+        instruction_classifier instruction_classifier_{};
+        uc_insn_counter* counter_state_{};
+        bool reports_register_changes_{};
         mutable bool has_snapshots_{false};
         uc_engine* uc_{};
         uint64_t page_size_{};
@@ -1077,6 +1286,19 @@ namespace sogen::unicorn
             else
             {
                 this->executable_.remove(address, address + size);
+            }
+        }
+
+        // Unicorn puts the calls of code hooks into the blocks it translates, so earlier blocks do not have a new hook's.
+        void discard_unhooked_translations(const uint64_t address, const uint64_t size)
+        {
+            if (!this->in_emulation_ && size == std::numeric_limits<uint64_t>::max())
+            {
+                uce(uc_ctl_flush_tb(this->uc_));
+            }
+            else
+            {
+                this->flush_translations(address, size);
             }
         }
 

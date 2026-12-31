@@ -82,6 +82,34 @@ namespace sogen::ttd
             }
         }
 
+        // The value of the key, which is `value` for a new one. Valid until the next key is added.
+        uint64_t& at_or_insert(const uint64_t key, const uint64_t value)
+        {
+            if (key == empty_key)
+            {
+                if (!this->has_empty_key_)
+                {
+                    this->set(key, value);
+                }
+                return this->empty_key_value_;
+            }
+            if ((this->size_ + 1) * 2 > this->slots_.size())
+            {
+                this->grow();
+            }
+            auto index = this->home(key);
+            for (; this->slots_[index].key != key; index = (index + 1) & this->mask_)
+            {
+                if (this->slots_[index].key == empty_key)
+                {
+                    this->slots_[index] = {.key = key, .value = value};
+                    ++this->size_;
+                    break;
+                }
+            }
+            return this->slots_[index].value;
+        }
+
         // Removes every key and keeps the allocation.
         void clear()
         {
@@ -161,6 +189,36 @@ namespace sogen::ttd
         // Offset of bytes->front() within the block.
         uint64_t offset{};
         bulk_block bytes{};
+    };
+
+    // Instructions at consecutive addresses that the encoder may be given repeatedly. Their code ids never change once used.
+    struct code_run
+    {
+        std::span<const uint64_t> addresses{};
+        std::span<const uint8_t> sizes{};
+        std::span<const uint64_t> code_ids{};
+    };
+
+    // Encodes the events of a chunk one after another, as encode_chunk does.
+    class chunk_encoder
+    {
+      public:
+        explicit chunk_encoder(chunk_bulk_bytes bulk = {});
+        ~chunk_encoder();
+        chunk_encoder(const chunk_encoder&) = delete;
+        chunk_encoder& operator=(const chunk_encoder&) = delete;
+        chunk_encoder(chunk_encoder&&) = delete;
+        chunk_encoder& operator=(chunk_encoder&&) = delete;
+
+        void execute(const access_event& event, uint64_t code_id);
+        // The instructions `first` to `end` - 1 of the run, the first one at position `step`. The run outlives the encoder.
+        void execute(const code_run& run, size_t first, size_t end, uint64_t step);
+        void access(const access_event& event);
+        std::vector<std::byte> finish();
+
+      private:
+        struct state;
+        std::unique_ptr<state> state_{};
     };
 
     std::vector<std::byte> encode_chunk(std::span<const access_event> events, std::span<const uint64_t> code_ids,

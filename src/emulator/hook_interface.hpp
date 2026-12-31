@@ -2,10 +2,12 @@
 
 #include "interface.hpp"
 #include "memory_permission.hpp"
+#include "instruction_counter.hpp"
 
 #include <cstddef>
 #include <cassert>
 #include <functional>
+#include <memory>
 #include <span>
 #include <stdexcept>
 
@@ -58,6 +60,7 @@ namespace sogen
     using memory_access_data_callback = std::function<void(cpu_interface& cpu, uint64_t address, std::span<const std::byte> data)>;
     // `size` is the instruction's length, or 0 when the backend cannot decode it (the instruction then raises an exception).
     using memory_execution_metadata_callback = std::function<void(cpu_interface& cpu, uint64_t address, size_t size)>;
+    using instruction_classifier = std::function<instruction_class(uint64_t address)>;
     using memory_execution_hook_callback = std::function<void(cpu_interface& cpu, uint64_t address)>;
     using memory_access_range_callback = std::function<void(cpu_interface& cpu, uint64_t address, size_t size)>;
 
@@ -111,6 +114,16 @@ namespace sogen
         virtual emulator_hook* hook_memory_execution_metadata(memory_execution_metadata_callback /*callback*/)
         {
             throw std::runtime_error("This backend cannot report instruction execution metadata");
+        }
+
+        // Counts instructions without calling back for each one: `callback` runs, like that of hook_memory_execution_metadata,
+        // only before instructions that exceed the budget, enter another region or that `classify` reports. `classify` runs
+        // when an instruction is translated, so its answer must not change while the instruction stays mapped. Returns null
+        // if the backend cannot do that.
+        virtual std::unique_ptr<instruction_counter> count_instructions(memory_execution_metadata_callback /*callback*/,
+                                                                        instruction_classifier /*classify*/)
+        {
+            return nullptr;
         }
 
         // Promises that the callback of `hook`, a data hook from above, reads no CPU state (registers or the instruction
