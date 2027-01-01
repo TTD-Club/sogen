@@ -28,6 +28,8 @@ namespace sogen::ttd
 
         void start_recording(recorder record);
         void start_replay(std::span<const ui_input_entry> inputs, replay_clock clock);
+        // Also logs what the replay delivers, until it stops.
+        void record_replay(recorder record);
         // Back to live input.
         void stop();
 

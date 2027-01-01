@@ -83,6 +83,7 @@ namespace sogen::ttd
     using syscall_callback = scoped_callback<void(uint32_t syscall_id)>;
     using module_callback = scoped_callback<void(mapped_module& mod)>;
     using instruction_callback = scoped_callback<void(uint64_t address, size_t size)>;
+    using region_callback = scoped_callback<void(uint64_t address, uint64_t size)>;
 
     // A run of instructions the backend translated, as the workers that encode events see it.
     struct executed_block
@@ -108,14 +109,22 @@ namespace sogen::ttd
     class recorder
     {
       public:
+        // With `replayed`, the emulator replays that trace: the host's answers stay the recorded ones, and host writes
+        // come from append_host_write.
         recorder(windows_emulator& emu, const std::filesystem::path& path, uint64_t access_mask = all_access_kinds,
-                 manifest_entries manifest = {});
+                 manifest_entries manifest = {}, const trace* replayed = nullptr);
         ~recorder();
         recorder(const recorder&) = delete;
         recorder& operator=(const recorder&) = delete;
         void checkpoint();
         void finish();
         void add_network_event(native_network_record event);
+
+        // What the replay takes from the recording, for a recorder with `replayed`.
+        void append_host_write(const access_event& event, std::span<const std::byte> data);
+        void record_external_state();
+        void record_external_write();
+
         void set_manifest(std::string key, std::string value);
 
       private:
@@ -260,8 +269,6 @@ namespace sogen::ttd
         external_write_events external_write_events_{};
         windows_replay_inputs windows_replay_inputs_{};
         size_t external_state_size_{};
-        void record_external_state();
-        void record_external_write();
         void record_thread_id(uint32_t id);
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
@@ -329,6 +336,7 @@ namespace sogen::ttd
         scoped_hook execute_hook_{};
         instruction_callback instruction_callback_{};
         scoped_hook host_write_hook_{};
+        region_callback region_callback_{};
         bool finished_{};
 
         // Events reach the workers that encode them as the log of the backend, which holds the events of the host and of
@@ -374,7 +382,7 @@ namespace sogen::ttd
         uint64_t event_count();
 
         std::array<uint8_t, inline_data_limit> append_event(access_kind kind, uint64_t address, size_t size);
-        void append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data);
+        void append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data, std::optional<uint64_t> ip = {});
         void push_event(const access_event& event, uint64_t code_id = 0);
         void flush_chunk();
         static size_t chunk_workers();
@@ -441,6 +449,10 @@ namespace sogen::ttd
             write_observer_ = std::move(observer);
         }
 
+        // For a recorder that runs beside the replay, until either ends. It gets each host write as the recording has it:
+        // those of a syscall when it returns, after its live ones were replaced. RDRAND and RDSEED are left to it.
+        void share_with(recorder& replay_recorder);
+
       private:
         windows_emulator& emu_;
         trace& trace_;
@@ -488,6 +500,7 @@ namespace sogen::ttd
         // since, could release or recreate it.
         void match_memory_regions(uint64_t address, uint64_t size);
         bool applying_memory_region_{};
+        region_callback region_callback_{};
         uint32_t replay_thread_id();
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);
         // The bytes verify() read for the execute event it checked last.
@@ -517,6 +530,8 @@ namespace sogen::ttd
         // While a syscall's handler runs: its events, checked when it returns.
         bool in_syscall_{};
         std::function<void(uint64_t, size_t)> write_observer_{};
+        recorder* recorder_{};
+        void report_host_write(const access_event& event, std::span<const std::byte> data) const;
         std::vector<live_event> syscall_events_{};
         std::vector<std::byte> previous_bytes_{};
         scoped_hook host_write_before_hook_{};

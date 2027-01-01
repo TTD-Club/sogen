@@ -14,6 +14,7 @@
 #include "serialization.hpp"
 
 #include <memory_interface.hpp>
+#include <utils/function.hpp>
 
 namespace sogen
 {
@@ -143,14 +144,7 @@ namespace sogen
         // Called with each range whose regions, as NtQueryVirtualMemory shows them (reservation, commit, protection,
         // kind, mapped file), changed: get_region_info then describes it anew. Unlike the mapping change callback, it
         // reports the guest's protections, not the backend's effective ones.
-        void set_region_change_callback(std::function<void(uint64_t, uint64_t)> callback)
-        {
-            if (callback && region_change_callback_)
-            {
-                throw std::logic_error("A memory region change callback is already installed");
-            }
-            region_change_callback_ = std::move(callback);
-        }
+        utils::callback_list<void(uint64_t address, uint64_t size)> on_region_change{};
 
         using memory_interface::read_memory;
         using memory_interface::write_memory;
@@ -322,7 +316,6 @@ namespace sogen
         bool execute_implies_read_{false};
         std::vector<uint64_t> host_reserved_addresses_{};
         std::function<void(uint64_t, uint64_t)> mapping_change_callback_{};
-        std::function<void(uint64_t, uint64_t)> region_change_callback_{};
 
         // Returns the committed regions that stayed mapped; the others are mapped anew.
         std::set<uint64_t> restore_memory_layout(utils::buffer_deserializer& buffer);

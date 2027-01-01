@@ -26,6 +26,11 @@ namespace sogen::ttd
         this->replaying_ = true;
     }
 
+    void recordable_ui_backend::record_replay(recorder record)
+    {
+        this->recorder_ = std::move(record);
+    }
+
     void recordable_ui_backend::stop()
     {
         this->recorder_ = {};
@@ -90,10 +95,7 @@ namespace sogen::ttd
                this->replay_inputs_[this->next_replay_input_].event_number <= this->replay_clock_())
         {
             const auto& input = this->replay_inputs_[this->next_replay_input_++];
-            if (this->sink_)
-            {
-                this->sink_({.window = input.window, .message = input.message, .wParam = input.wparam, .lParam = input.lparam});
-            }
+            this->deliver({.window = input.window, .message = input.message, .wParam = input.wparam, .lParam = input.lparam});
         }
     }
 

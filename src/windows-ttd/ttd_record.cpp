@@ -597,7 +597,8 @@ namespace sogen::ttd
         }
     }
 
-    recorder::recorder(windows_emulator& emu, const std::filesystem::path& path, const uint64_t access_mask, manifest_entries manifest)
+    recorder::recorder(windows_emulator& emu, const std::filesystem::path& path, const uint64_t access_mask, manifest_entries manifest,
+                       const trace* replayed)
         : emu_(emu),
           path_(path),
           file_(path, std::ios::binary | std::ios::trunc),
@@ -630,8 +631,15 @@ namespace sogen::ttd
         use_new_event_memory();
         instruction_ip_ = emu_.active_cpu().read_instruction_pointer();
         // Before the first checkpoint, whose sockets are then recorded ones.
-        network_recording_.tap = install_network_tap(emu_);
-        network_recording_.tap->start_recording(network_inputs_);
+        if (!replayed)
+        {
+            network_recording_.tap = install_network_tap(emu_);
+            network_recording_.tap->start_recording(network_inputs_);
+        }
+        else if (const auto& recorded = replayed->recorded_network())
+        {
+            network_inputs_ = *recorded;
+        }
 
         auto& cpu = emu_.emu();
         snapshots_registers_ = header_.access_mask == all_access_kinds && cpu.get_register_generation().has_value();
@@ -674,7 +682,7 @@ namespace sogen::ttd
                 cpu, cpu.hook_memory_execution_metadata(
                          [record_execute](cpu_interface&, const uint64_t address, const size_t size) { record_execute(address, size); }));
         }
-        if (access_mask & static_cast<uint64_t>(access_kind::host_write))
+        if (!replayed && access_mask & static_cast<uint64_t>(access_kind::host_write))
         {
             host_write_hook_ =
                 scoped_hook(cpu, cpu.hook_host_memory_write([this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
@@ -695,8 +703,9 @@ namespace sogen::ttd
                 {.step = emu_.get_executed_instructions(), .event_number = event_count(), .address = address, .size = size});
             forget_instructions(address, size);
         });
-        emu_.memory.set_region_change_callback(
-            [this](const uint64_t address, const uint64_t size) { note_memory_regions(address, size, false); });
+        region_callback_ = region_callback(emu_.memory.on_region_change, [this](const uint64_t address, const uint64_t size) {
+            note_memory_regions(address, size, false);
+        });
         for (const auto& view : emu_.process.section_views.mapped_views())
         {
             note_section_view(view, section_view_manager::view_change::mapped);
@@ -711,7 +720,7 @@ namespace sogen::ttd
         ui_ = dynamic_cast<recordable_ui_backend*>(&emu_.ui());
         if (ui_)
         {
-            ui_->start_recording([this](const ui_event& event) {
+            const auto record_input = [this](const ui_event& event) {
                 if (checkpoints_.empty())
                 {
                     return;
@@ -723,7 +732,15 @@ namespace sogen::ttd
                                       .message = event.message,
                                       .wparam = event.wParam,
                                       .lparam = event.lParam});
-            });
+            };
+            if (replayed)
+            {
+                ui_->record_replay(record_input);
+            }
+            else
+            {
+                ui_->start_recording(record_input);
+            }
         }
         syscall_enter_ = syscall_callback(emu_.callbacks.on_syscall_enter, [this](uint32_t) {
             auto& cpu = emu_.active_x64_cpu();
@@ -1182,7 +1199,16 @@ namespace sogen::ttd
         }
     }
 
-    void recorder::append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data)
+    void recorder::append_host_write(const access_event& event, const std::span<const std::byte> data)
+    {
+        if (!finished_ && header_.access_mask & static_cast<uint64_t>(access_kind::host_write))
+        {
+            append_data_event(access_kind::host_write, event.address, data, event.ip);
+        }
+    }
+
+    void recorder::append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data,
+                                     const std::optional<uint64_t> host_ip)
     {
         if (data.empty())
         {
@@ -1193,8 +1219,9 @@ namespace sogen::ttd
         make_event_room();
         // A guest access belongs to the instruction the execute hook just reported. Host writes happen outside guest
         // instructions (syscalls, exception dispatch), where the instruction pointer can differ.
-        const auto ip =
+        const auto current_ip =
             kind != access_kind::host_write && tracks_instructions_ ? instruction_ip_ : emu_.active_cpu().read_instruction_pointer();
+        const auto ip = host_ip.value_or(current_ip);
         if (kind != access_kind::read)
         {
             forget_instructions(address, data.size());
@@ -1918,7 +1945,7 @@ namespace sogen::ttd
         host_write_hook_.remove();
         block_hook_.remove();
         emu_.memory.set_mapping_change_callback({});
-        emu_.memory.set_region_change_callback({});
+        region_callback_.reset();
         emu_.process.section_views.set_view_change_callback({});
         emu_.set_external_state_change_callback({});
         emu_.set_external_memory_write_callback({});
@@ -2147,7 +2174,7 @@ namespace sogen::ttd
             {
                 verify(access_kind::execute, address, length);
             }
-            if (!error_)
+            if (!error_ && !recorder_)
             {
                 const auto instruction = verified_instruction_ ? *verified_instruction_ : instruction_bytes(address, length);
                 run_random_instruction(emu_, address, std::span(instruction).first(std::min(length, instruction.size())));
@@ -2177,8 +2204,8 @@ namespace sogen::ttd
                 apply_external_inputs_at_boundary(run_ends);
             }
         });
-        emu_.memory.set_region_change_callback(
-            [this](const uint64_t address, const uint64_t size) { match_memory_regions(address, size); });
+        region_callback_ = region_callback(emu_.memory.on_region_change,
+                                           [this](const uint64_t address, const uint64_t size) { match_memory_regions(address, size); });
         if (recorded.recorded_windows_inputs())
         {
             emu_.process.set_thread_id_input_callback([this] { return replay_thread_id(); });
@@ -2209,10 +2236,27 @@ namespace sogen::ttd
         syscall_exit_ = syscall_callback(emu_.callbacks.on_syscall_exit, [this](uint32_t) { exit_syscall(); });
     }
 
+    void replay_verifier::share_with(recorder& replay_recorder)
+    {
+        recorder_ = &replay_recorder;
+        if (!(access_mask_ & static_cast<uint64_t>(access_kind::execute)))
+        {
+            instruction_callback_.reset();
+            execute_hook_.remove();
+        }
+    }
+
+    void replay_verifier::report_host_write(const access_event& event, const std::span<const std::byte> data) const
+    {
+        if (recorder_ && event.kind == access_kind::host_write)
+        {
+            recorder_->append_host_write(event, data);
+        }
+    }
+
     replay_verifier::~replay_verifier()
     {
         emu_.set_between_instructions_callback({});
-        emu_.memory.set_region_change_callback({});
         emu_.process.set_thread_id_input_callback({});
     }
 
@@ -2315,6 +2359,10 @@ namespace sogen::ttd
         if (!different_event && result == expected.result)
         {
             verified_events_ += recorded.size();
+            for (const auto& live : syscall_events_)
+            {
+                report_host_write(live.event, live.data);
+            }
             return;
         }
 
@@ -2386,6 +2434,7 @@ namespace sogen::ttd
                 {
                     const auto data = trace_.access_data(event);
                     cpu.write_memory(event.address, data.data(), data.size());
+                    report_host_write(event, data);
                 }
             }
             cpu.reg<uint64_t>(x86_register::rax, expected.result);
@@ -2545,6 +2594,11 @@ namespace sogen::ttd
             {
                 write_observer_(event.address, recorded.size());
             }
+            report_host_write(event, recorded);
+            if (recorder_)
+            {
+                recorder_->record_external_write();
+            }
         }
         catch (const std::exception& e)
         {
@@ -2628,6 +2682,10 @@ namespace sogen::ttd
                 substituting_ = true;
                 const auto restore = utils::finally([this] { substituting_ = false; });
                 emu_.deserialize_without_memory_contents(state, [](uint64_t) { return restored_page{.unchanged = true}; });
+                if (recorder_)
+                {
+                    recorder_->record_external_state();
+                }
             }
             catch (const std::exception& e)
             {
@@ -2775,6 +2833,7 @@ namespace sogen::ttd
         if (same_event && same_instruction && same_data)
         {
             ++verified_events_;
+            report_host_write(observed, data);
             return;
         }
         if (same_event && same_instruction && kind == access_kind::host_write && !strict_)
@@ -2785,6 +2844,7 @@ namespace sogen::ttd
             emu_.emu().write_memory(address, recorded.data(), recorded.size());
             ++substituted_inputs_;
             ++verified_events_;
+            report_host_write(*expected, recorded);
             return;
         }
         if (same_event && same_instruction)
@@ -2872,7 +2932,7 @@ namespace sogen::ttd
     void replay_verifier::finish()
     {
         emu_.set_between_instructions_callback({});
-        emu_.memory.set_region_change_callback({});
+        region_callback_.reset();
         emu_.process.set_thread_id_input_callback({});
         if (!strict_ && !apply_external_inputs_at_boundary(true))
         {

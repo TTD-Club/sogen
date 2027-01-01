@@ -911,6 +911,76 @@ namespace sogen::ttd
         return replay_range(win_emu, recorded, from, position, strict, false, {}, nullptr, true, false, control);
     }
 
+    seek_result record_range(windows_emulator& win_emu, trace& recorded, const uint64_t from, const uint64_t position,
+                             const std::filesystem::path& path, const uint64_t access_mask)
+    {
+        require_deterministic(win_emu);
+        if (!(recorded.access_mask() & static_cast<uint64_t>(access_kind::host_write)))
+        {
+            throw std::invalid_argument("Recording a replay needs a trace with host writes");
+        }
+        if (position <= from || position > recorded.metadata().instruction_count || recorded.checkpoint_step_for(from) != from)
+        {
+            throw std::out_of_range("A replay is recorded from a checkpoint to a later position of its trace");
+        }
+        if (std::filesystem::exists(path) && std::filesystem::equivalent(path, recorded.path()))
+        {
+            throw std::invalid_argument("A replay cannot be recorded over its own trace");
+        }
+        prepare_emulator(win_emu, recorded);
+        restore_checkpoint(win_emu, recorded, from);
+
+        std::vector<uint64_t> checkpoints{};
+        for (const auto& checkpoint : recorded.checkpoints())
+        {
+            if (checkpoint.step > from && checkpoint.step < position)
+            {
+                checkpoints.push_back(checkpoint.step);
+            }
+        }
+
+        const event_read_ahead read_ahead(recorded, from, position);
+        auto discard = utils::finally([&] {
+            std::error_code ignored{};
+            std::filesystem::remove(path, ignored);
+        });
+        try
+        {
+            replay_verifier verifier(win_emu, recorded, from);
+            const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from),
+                               [&verifier] { return verifier.next_event_number(); });
+            recorder replay_recorder(win_emu, path, access_mask, recorded.manifest(), &recorded);
+            verifier.share_with(replay_recorder);
+            const auto reached = run_intervals(win_emu, recorded, position, checkpoints, [&] {
+                if (!verifier.diverged())
+                {
+                    replay_recorder.checkpoint();
+                }
+            });
+            verifier.finish();
+            if (!reached)
+            {
+                std::ostringstream message;
+                message << "TTD replay reached position " << std::hex << win_emu.get_executed_instructions() << " instead of " << position;
+                throw divergence_error(message.str());
+            }
+            if (recorded.checkpoint_step_for(position) == position &&
+                !std::ranges::equal(snapshot::create_emulator_state(win_emu), *recorded.checkpoint_for_step(position).state))
+            {
+                std::ostringstream message;
+                message << "TTD replay reached checkpoint " << std::hex << position << " in another state than the recording";
+                throw divergence_error(message.str());
+            }
+            replay_recorder.finish();
+            discard.cancel();
+            return {.checkpoint = from, .verified_events = verifier.verified_events(), .substituted_inputs = verifier.substituted_inputs()};
+        }
+        catch (const divergence_error& e)
+        {
+            throw divergence_error(e.what() + difference_suffix(manifest_differences(win_emu, recorded)));
+        }
+    }
+
     seek_result replay_to_end(windows_emulator& win_emu, trace& recorded, const std::function<void()>& attach, const bool strict,
                               const bool restore, const operation_control& control)
     {

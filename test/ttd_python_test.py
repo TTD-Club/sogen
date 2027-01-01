@@ -530,6 +530,19 @@ def main() -> None:
             assert file_replay.strings() and file_replay.position == file_recording.instruction_count
             del file_replay
 
+            # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the
+            # replay took from the recording instead of its own results.
+            host_writes_trace = str(pathlib.Path(directory) / "host-writes.sogttd")
+            rebuilt_trace = str(pathlib.Path(directory) / "rebuilt.sogttd")
+            end = file_recording.instruction_count
+            with ttd.Replay(file_recording, ttd.create_emulator(sample, headless=True, **settings)).record_range(
+                    0, end, host_writes_trace, kinds=ttd.HOST_WRITE) as host_writes:
+                assert host_writes.checkpoints == file_recording.checkpoints, host_writes.checkpoints
+                with ttd.Replay(host_writes, ttd.create_emulator(sample, headless=True, **settings)).record_range(
+                        0, end, rebuilt_trace) as rebuilt:
+                    assert rebuilt.event_count == file_recording.event_count, rebuilt.event_count
+                    assert ttd.first_difference(file_recording, rebuilt) is None
+
         # A trace recorded with other CPUID results is refused before replaying.
         ttd_format.replace_manifest(tampered, {**manifest, "cpuid": "0"})
         with ttd.Trace(tampered) as tampered_trace:
