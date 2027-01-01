@@ -273,6 +273,20 @@ def main() -> None:
         plain.close()
         keyed.close()
 
+        # With host writes as the only events, the guest changes its memory map many times between two events. The replay
+        # makes those changes itself and must not apply the recorded ones again.
+        sparse_trace = str(pathlib.Path(directory) / "sparse.sogttd")
+        with ttd.record(ttd.create_emulator(sample, **settings), sparse_trace, checkpoint_interval=0,
+                        kinds=ttd.HOST_WRITE) as sparse:
+            sparse_replay = ttd.Replay(sparse, ttd.create_emulator(sample, **settings))
+            strict_sparse_replay = ttd.Replay(sparse, ttd.create_emulator(sample, **settings), strict=True)
+            map_changes = sorted({region.position for region in sparse.memory_regions if region.position})
+            for position in [*map_changes[:: max(1, len(map_changes) // 8)], sparse.instruction_count]:
+                assert sparse_replay.seek(position).substituted_inputs == 0, position
+                strict_sparse_replay.seek(position)
+                assert sparse_replay.emulator.serialize_state() == strict_sparse_replay.emulator.serialize_state(), position
+            del sparse_replay, strict_sparse_replay
+
         # The manifest says how a trace was recorded; tools/ttd_format.py reads the same entries.
         manifest = trace.manifest
         assert manifest["tool"] == "analyzer" and manifest["cpuid"] == "1", manifest

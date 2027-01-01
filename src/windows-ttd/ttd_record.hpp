@@ -484,6 +484,10 @@ namespace sogen::ttd
         bool apply_memory_regions_through_count(uint64_t count);
         bool advance_mapping_changes_through_count(uint64_t count);
         bool apply_memory_region(const memory_region& region);
+        // Drops the recorded changes the replay just made itself. Applying them later, to memory that has changed again
+        // since, could release or recreate it.
+        void match_memory_regions(uint64_t address, uint64_t size);
+        bool applying_memory_region_{};
         uint32_t replay_thread_id();
         std::array<uint8_t, inline_data_limit> instruction_bytes(uint64_t address, size_t size);
         // The bytes verify() read for the execute event it checked last.
