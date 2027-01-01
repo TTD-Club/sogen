@@ -427,6 +427,7 @@ namespace sogen::ttd
             {
                 throw std::out_of_range("TTD position is beyond end of trace");
             }
+            recorded.require_events(all_access_kinds, recorded.checkpoint_step_for(position), position);
             if (snapshots.empty())
             {
                 throw std::runtime_error("This TTD trace has no register snapshots");

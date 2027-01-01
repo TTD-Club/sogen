@@ -24,12 +24,11 @@ namespace sogen
         }
 
         std::vector<std::byte> create_emulator_state(const windows_emulator& win_emu, const size_t expected_size,
-                                                     std::vector<std::byte> storage, size_t& memory_offset,
-                                                     std::pair<size_t, size_t>& memory_contents_range)
+                                                     std::vector<std::byte> storage, windows_emulator::state_layout& layout)
         {
             utils::buffer_serializer serializer{std::move(storage)};
             serializer.reserve(expected_size);
-            win_emu.serialize(serializer, memory_offset, memory_contents_range);
+            win_emu.serialize(serializer, layout);
             return serializer.move_buffer();
         }
 

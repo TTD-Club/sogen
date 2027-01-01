@@ -1631,6 +1631,19 @@ namespace sogen
         return started_log;
     }
 
+    bool windows_emulator::start_instruction_reports(execution_log_reader reader)
+    {
+        if (!this->instruction_tracker_)
+        {
+            return false;
+        }
+
+        this->instruction_tracker_->reader = std::move(reader);
+        // Code translated before did not ask the reader.
+        this->emu().flush_translations(0, std::numeric_limits<uint64_t>::max());
+        return true;
+    }
+
     void windows_emulator::stop_execution_log()
     {
         auto& tracker = *this->instruction_tracker_;
@@ -3981,34 +3994,39 @@ namespace sogen
 
     void windows_emulator::serialize(utils::buffer_serializer& buffer) const
     {
-        this->serialize_state(buffer, true);
+        state_layout layout{};
+        this->serialize_state(buffer, true, layout);
     }
 
     void windows_emulator::serialize(utils::buffer_serializer& buffer, size_t& memory_offset) const
     {
-        this->serialize_state(buffer, true, &memory_offset);
+        state_layout layout{};
+        this->serialize_state(buffer, true, layout);
+        memory_offset = layout.memory;
     }
 
-    void windows_emulator::serialize(utils::buffer_serializer& buffer, size_t& memory_offset,
-                                     std::pair<size_t, size_t>& memory_contents_range) const
+    void windows_emulator::serialize(utils::buffer_serializer& buffer, state_layout& layout) const
     {
-        this->serialize_state(buffer, true, &memory_offset, &memory_contents_range);
+        this->serialize_state(buffer, true, layout);
     }
 
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer) const
     {
-        this->serialize_state(buffer, false);
+        state_layout layout{};
+        this->serialize_state(buffer, false, layout);
     }
 
     void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset) const
     {
-        this->serialize_state(buffer, false, &memory_offset);
+        state_layout layout{};
+        this->serialize_state(buffer, false, layout);
+        memory_offset = layout.memory;
     }
 
-    void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, size_t& memory_offset,
+    void windows_emulator::serialize_without_memory_contents(utils::buffer_serializer& buffer, state_layout& layout,
                                                              const std::function<void()>& capture_memory) const
     {
-        this->serialize_state(buffer, false, &memory_offset, nullptr, capture_memory);
+        this->serialize_state(buffer, false, layout, capture_memory);
     }
 
     void windows_emulator::deserialize(utils::buffer_deserializer& buffer)
@@ -4021,8 +4039,7 @@ namespace sogen
         this->deserialize_state(buffer, [&] { this->memory.deserialize_memory_state(buffer, pages); });
     }
 
-    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, size_t* memory_offset,
-                                           std::pair<size_t, size_t>* memory_contents_range,
+    void windows_emulator::serialize_state(utils::buffer_serializer& buffer, const bool memory_contents, state_layout& layout,
                                            const std::function<void()>& capture_memory) const
     {
         this->ensure_serialization_support();
@@ -4049,15 +4066,9 @@ namespace sogen
 
         // Backend snapshot mode is not used here; Unicorn's in-place snapshot path is broken.
         this->emu().serialize_state(buffer, false);
-        if (memory_offset)
-        {
-            *memory_offset = buffer.get_buffer().size();
-        }
+        layout.memory = buffer.size();
         const auto contents_begin = this->memory.serialize_memory_state(buffer, !memory_contents);
-        if (memory_contents_range)
-        {
-            *memory_contents_range = {contents_begin, buffer.size()};
-        }
+        layout.memory_contents = {contents_begin, buffer.size()};
         if (capture_memory)
         {
             capture_memory();
@@ -4065,6 +4076,7 @@ namespace sogen
         this->mod_manager.serialize(buffer);
         this->dispatcher.serialize(buffer);
         this->process.serialize(buffer, this->vcpus_[0]->active_thread);
+        layout.section_views = buffer.size();
         this->process.section_views.serialize(buffer, this->memory);
     }
 

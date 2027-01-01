@@ -106,13 +106,20 @@ namespace sogen::ttd
         uint64_t ip{};
     };
 
+    enum class recording_mode : uint8_t
+    {
+        full,
+        // Only what a replay needs, which rebuilds the guest's accesses (see trace::light).
+        light,
+    };
+
     class recorder
     {
       public:
         // With `replayed`, the emulator replays that trace: the host's answers stay the recorded ones, and host writes
         // come from append_host_write.
-        recorder(windows_emulator& emu, const std::filesystem::path& path, uint64_t access_mask = all_access_kinds,
-                 manifest_entries manifest = {}, const trace* replayed = nullptr);
+        recorder(windows_emulator& emu, const std::filesystem::path& path, uint64_t requested_kinds = all_access_kinds,
+                 manifest_entries manifest = {}, const trace* replayed = nullptr, recording_mode mode = recording_mode::full);
         ~recorder();
         recorder(const recorder&) = delete;
         recorder& operator=(const recorder&) = delete;
@@ -136,6 +143,8 @@ namespace sogen::ttd
         // block level made no measurable difference.
         static constexpr int chunk_compression_level = 3;
         static constexpr int bulk_compression_level = 19;
+        // A light recording is done long before blocks of mapped images compress at level 19.
+        static constexpr int light_bulk_compression_level = 3;
         static constexpr size_t bulk_workers = 4;
         static constexpr size_t max_pending_compressions = 16;
         // A state delta takes about 120 ms at full size, longer than recording the 500,000 instructions between
@@ -144,6 +153,7 @@ namespace sogen::ttd
         static constexpr size_t max_pending_checkpoints = 2;
 
         windows_emulator& emu_;
+        bool light_{};
         std::filesystem::path path_;
         std::ofstream file_;
         file_header header_{};
@@ -158,9 +168,9 @@ namespace sogen::ttd
         uint64_t chunk_bulk_start_{};
         // The last bulk_reference_span closed blocks, oldest first.
         std::deque<bulk_block> recent_bulk_{};
-        background_compressor bulk_compressor_{
-            [](const std::span<const std::byte> data) { return encode_bulk_block(data, bulk_compression_level, 0); }, bulk_workers,
-            max_pending_compressions};
+        background_compressor bulk_compressor_{[level = light_ ? light_bulk_compression_level : bulk_compression_level](
+                                                   const std::span<const std::byte> data) { return encode_bulk_block(data, level, 0); },
+                                               bulk_workers, max_pending_compressions};
         // Encodes and compresses chunks (see flush_chunk).
         background_compressor chunk_compressor_{{}, chunk_workers(), 2 * chunk_workers()};
         background_compressor checkpoint_compressor_{{}, checkpoint_workers, max_pending_checkpoints};
@@ -189,6 +199,9 @@ namespace sogen::ttd
         flat_map written_page_index_{};
         std::array<uint64_t, 64> recent_written_pages_{};
         void note_written_pages(uint64_t address, uint64_t size);
+        // In a light recording, per interval between checkpoints, the pages guest instructions wrote to.
+        std::vector<std::vector<uint64_t>> interval_written_pages_{};
+        void take_written_pages();
         // With execute events recorded, the address of the instruction running now, which guest accesses share.
         bool tracks_instructions_{};
         uint64_t instruction_ip_{};
@@ -263,6 +276,8 @@ namespace sogen::ttd
         std::vector<thread_stack> thread_stacks_{};
         // Per checkpoint, where the memory manager's state begins in it (the checkpoint memory section).
         std::vector<uint64_t> checkpoint_memory_offsets_{};
+        // Per checkpoint of a light recording, the size of the section view manager's state (the section memory section).
+        std::vector<uint64_t> checkpoint_section_sizes_{};
         // Exact event and memory-map progress captured in each checkpoint state.
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         external_states external_states_{};
@@ -279,9 +294,9 @@ namespace sogen::ttd
         // Index in section_views_ of each mapped view by address.
         std::unordered_map<uint64_t, size_t> mapped_section_views_{};
         void note_section_view(const section_view_manager::mapped_view& view, section_view_manager::view_change change);
-        // Returns whether the event's thread is another than the previous event's.
-        bool note_thread(const access_event& event);
-        void note_thread_stack(const emulator_thread& thread, const access_event& event);
+        // Returns whether another thread runs than at the previous call.
+        bool note_thread(uint64_t step, uint64_t event_number);
+        void note_thread_stack(const emulator_thread& thread, uint64_t step, uint64_t event_number);
 
         bool caches_instructions_{};
         // Index in cached_instructions_ by address; a forgotten instruction keeps its entry with size 0.
@@ -315,7 +330,7 @@ namespace sogen::ttd
 
         // Entry k: as base_states_.
         std::vector<page_checkpoint_base> page_bases_{};
-        page_checkpoint_base current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory = {});
+        page_checkpoint_base current_page_base(windows_emulator::state_layout& layout, const std::function<void()>& capture_memory = {});
         // The size of written_pages_, after which every page is entered again.
         size_t begin_written_pages();
         // The addresses of the committed pages that guest or host writes or mapping changes touched since `base`.
@@ -369,6 +384,7 @@ namespace sogen::ttd
 
         void record_instruction(uint64_t address, size_t reported_size);
         void start_execution_log();
+        void start_light_recording();
         void use_new_event_memory();
         void make_event_room();
         // Counts what was logged since the last call.
@@ -389,6 +405,7 @@ namespace sogen::ttd
         void close_bulk_block();
         void write_compressed(bool wait);
         void write_checkpoint(uint64_t step);
+        void close_interval(uint64_t step);
         uint64_t append_to_file(std::span<const std::byte> bytes);
     };
 
@@ -422,6 +439,11 @@ namespace sogen::ttd
         uint64_t next_event_number() const
         {
             return first_number_ + verified_events_;
+        }
+
+        recordable_ui_backend::replay_position position() const
+        {
+            return {.step = emu_.get_executed_instructions(), .event_number = next_event_number()};
         }
 
         uint64_t substituted_inputs() const

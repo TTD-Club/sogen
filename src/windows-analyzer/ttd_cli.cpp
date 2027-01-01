@@ -364,7 +364,7 @@ namespace sogen::ttd
                 snapshot::load_emulator_state(win_emu, *origin.state);
                 replay_verifier verifier(win_emu, recorded, origin.step, options.strict);
                 const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(origin.step),
-                                   [&verifier] { return verifier.next_event_number(); });
+                                   [&verifier] { return verifier.position(); });
                 win_emu.start(static_cast<size_t>(target.step - origin.step));
                 try
                 {
@@ -484,8 +484,10 @@ namespace sogen::ttd
                      "Fail a TTD replay at syscalls and host writes (statuses, network data, files) whose results differ from "
                      "the recording instead of taking the recorded ones");
         app.add_option("--ttd-seek", options.seek, "Replay through this instruction position");
-        app.add_option("--ttd-checkpoint-interval", options.checkpoint_interval, "Instructions between recording checkpoints")
-            ->capture_default_str();
+        app.add_flag("--ttd-light", options.light,
+                     "Record only what a replay needs, which is faster; queries for the guest's accesses need a full recording");
+        app.add_option("--ttd-checkpoint-interval", options.checkpoint_interval,
+                       "Instructions between recording checkpoints (default 500000, or 5000000 with --ttd-light)");
         app.add_option("--ttd-max-instructions", options.max_instructions, "Stop recording after this many instructions");
         app.add_option("--virtual-clock-rate", options.virtual_clock_rate, "Guest instructions per virtual second")->capture_default_str();
         app.add_option("--ttd-max-virtual-seconds", options.max_virtual_seconds, "Stop recording at this virtual time");
@@ -581,9 +583,13 @@ namespace sogen::ttd
         {
             throw std::runtime_error("TTD buffer recovery requires a dedicated --ttd-replay from position zero");
         }
-        if (options.records() && !options.no_checkpoints && !options.checkpoint_interval)
+        if (options.records() && !options.no_checkpoints && options.checkpoint_interval == 0)
         {
             throw std::runtime_error("TTD checkpoint interval must be positive");
+        }
+        if (options.light && (!options.records() || options.no_read_trace || options.no_write_trace || options.no_execute_trace))
+        {
+            throw std::runtime_error("--ttd-light requires --ttd-record without trace toggles");
         }
         if (options.strict && !options.replays())
         {
@@ -705,6 +711,7 @@ namespace sogen::ttd
                     {
                         .path = options.record,
                         .access_mask = recorded_kinds(options),
+                        .mode = options.light ? recording_mode::light : recording_mode::full,
                         .checkpoint_interval = options.no_checkpoints ? 0 : options.checkpoint_interval,
                         .max_instructions = options.max_instructions,
                         .virtual_deadline_ticks = virtual_deadline_ticks,

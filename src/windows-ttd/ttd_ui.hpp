@@ -21,8 +21,15 @@ namespace sogen::ttd
     {
       public:
         using recorder = std::function<void(const ui_event&)>;
-        // The number of events the replay has verified so far.
-        using replay_clock = std::function<uint64_t()>;
+
+        // How far the replay got.
+        struct replay_position
+        {
+            uint64_t step{};
+            uint64_t event_number{};
+        };
+
+        using replay_clock = std::function<replay_position()>;
 
         explicit recordable_ui_backend(std::unique_ptr<ui_backend> inner);
 
@@ -77,15 +84,9 @@ namespace sogen::ttd
         ui_replay(windows_emulator& win_emu, std::span<const ui_input_entry> inputs, uint64_t checkpoint,
                   recordable_ui_backend::replay_clock clock);
 
-        // The first `count` recorded events, for a replay that continues from a position that is not a checkpoint.
-        struct after_events
-        {
-            uint64_t count{};
-        };
-
-        // Delivers the inputs that reached the guest after `start`.
-        ui_replay(windows_emulator& win_emu, std::span<const ui_input_entry> inputs, after_events start,
-                  recordable_ui_backend::replay_clock clock);
+        // Delivers the inputs that reached the guest after the position `clock` has now, for a replay that continues from a
+        // position that is not a checkpoint.
+        ui_replay(windows_emulator& win_emu, std::span<const ui_input_entry> inputs, recordable_ui_backend::replay_clock clock);
         ~ui_replay();
         ui_replay(const ui_replay&) = delete;
         ui_replay& operator=(const ui_replay&) = delete;
