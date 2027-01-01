@@ -145,6 +145,13 @@ namespace sogen::ttd
     seek_result run_to(windows_emulator& win_emu, trace& recorded, uint64_t position, bool strict = false,
                        const operation_control& control = {});
 
+    // Replays from the checkpoint at `from` to `position` like seek and records what the guest does on the way into a new
+    // trace at `path`, with a checkpoint wherever `recorded` has one. The access kinds need not be those of `recorded`,
+    // which must have its host writes: a trace without guest accesses gets them back this way. If `position` is that of a
+    // checkpoint, the state reached must equal it. Throws like seek, and then leaves no file.
+    seek_result record_range(windows_emulator& win_emu, trace& recorded, uint64_t from, uint64_t position,
+                             const std::filesystem::path& path, uint64_t access_mask = all_access_kinds);
+
     // Restores the trace's initial state, calls `attach` (to hook analyses such as the replay scans onto the restored
     // emulator), and replays the whole trace, one checkpoint interval at a time as it was recorded, verifying every
     // recorded event. Throws like seek. Without `restore`, the replay starts from the application's own setup on a

@@ -273,6 +273,15 @@ namespace sogen::py
                 return result;
             }
 
+            ttd_trace record_range(const uint64_t start, const uint64_t end, const std::filesystem::path& path,
+                                   const access_kind kinds) const
+            {
+                this->replayed_.reset();
+                ttd::record_range(this->emulator_->native(), this->trace_.native(), start, end, path, static_cast<uint64_t>(kinds));
+                this->replayed_ = end;
+                return ttd_trace(path);
+            }
+
             std::vector<ttd::recovered_string> strings(const size_t minimum_length) const
             {
                 auto& emulator = this->emulator_->native();
@@ -1090,6 +1099,11 @@ namespace sogen::py
                      "the emulator ran since, and IndexError for a position before the current one. Changes made to the "
                      "emulator in between that the replay does not observe before position go unnoticed; seek after "
                      "changing it.")
+                .def("record_range", &ttd_replay::record_range, nb::arg("start"), nb::arg("end"), nb::arg("path"),
+                     nb::arg("kinds") = static_cast<access_kind>(ttd::all_access_kinds), nb::call_guard<nb::gil_scoped_release>(),
+                     "Replay from the checkpoint at position start to end and record it into a new trace, with the given access "
+                     "kinds: reads, writes and executions that a trace recorded with HOST_WRITE alone does not have. Raises "
+                     "DivergenceError like seek, also when the state at a checkpoint end differs from the recorded one.")
                 .def("strings", &ttd_replay::strings, nb::arg("minimum_length") = 6, nb::call_guard<nb::gil_scoped_release>(),
                      "Replay the whole trace (verified) and return the ASCII and UTF-16LE strings that appeared in memory, "
                      "including transient ones, ordered by address. Leaves the emulator at the end of the trace.")

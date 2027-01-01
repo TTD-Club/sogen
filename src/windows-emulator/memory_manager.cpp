@@ -110,14 +110,16 @@ namespace sogen
         }
     }
 
+    // Changes layout_version_ in builds with reflection.
+    // NOLINTNEXTLINE(readability-make-member-function-const)
     void memory_manager::update_layout_version(const uint64_t address, const uint64_t size)
     {
 #if SOGEN_REFLECTION_LEVEL > 0
         this->layout_version_.fetch_add(1, std::memory_order_relaxed);
 #endif
-        if (this->region_change_callback_ && size)
+        if (size)
         {
-            this->region_change_callback_(address, size);
+            this->on_region_change(address, size);
         }
     }
 
