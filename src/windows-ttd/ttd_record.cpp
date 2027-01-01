@@ -32,6 +32,60 @@ namespace sogen::ttd
         constexpr int checkpoint_compression_level = 3;
         constexpr int code_table_compression_level = 9;
         constexpr size_t max_instruction_size = 15;
+        constexpr uint32_t mem_commit = 0x1000;
+        constexpr uint32_t mem_reserve = 0x2000;
+        constexpr uint32_t mem_free = 0x10000;
+        constexpr uint64_t code_change_kinds = static_cast<uint64_t>(access_kind::execute) | static_cast<uint64_t>(access_kind::write) |
+                                               static_cast<uint64_t>(access_kind::host_write);
+
+        // Without their event numbers and file names.
+        std::vector<memory_region> current_memory_regions(windows_emulator& emu, const uint64_t address, const uint64_t size)
+        {
+            constexpr uint32_t page_guard = 0x100;
+            const auto protection_of = [](const nt_memory_permission permission) {
+                return map_emulator_to_nt_protection(permission.common) | (permission.is_guarded() ? page_guard : 0);
+            };
+
+            std::vector<memory_region> regions{};
+            const auto step = emu.get_executed_instructions();
+            auto cursor = address & ~(page_size - 1);
+            const auto end = address + size;
+            while (cursor < end)
+            {
+                const auto info = emu.memory.get_region_info(cursor);
+                const auto region_end = std::min<uint64_t>(info.start + info.length, end);
+                if (region_end <= cursor)
+                {
+                    break;
+                }
+
+                auto& region = regions.emplace_back(memory_region{.step = step, .address = cursor, .size = region_end - cursor});
+                if (info.is_reserved)
+                {
+                    region.allocation_base = info.allocation_base;
+                    region.allocation_protection = protection_of(info.initial_permissions);
+                    region.state = info.is_committed ? mem_commit : mem_reserve;
+                    region.type = memory_region_policy::to_memory_basic_information_type(info.kind);
+                    region.protection = info.is_committed ? protection_of(info.permissions) : 0;
+                    region.kind = static_cast<uint32_t>(info.kind);
+                }
+                else
+                {
+                    region.state = mem_free;
+                }
+                cursor = region_end;
+            }
+            return regions;
+        }
+
+        bool is_same_region_change(const memory_region& left, const memory_region& right)
+        {
+            const auto key = [](const memory_region& region) {
+                return std::tie(region.step, region.address, region.size, region.allocation_base, region.allocation_protection,
+                                region.state, region.type, region.protection, region.kind);
+            };
+            return key(left) == key(right);
+        }
 
         size_t decoded_size(windows_emulator& emu, const uint64_t address)
         {
@@ -565,9 +619,7 @@ namespace sogen::ttd
         write_object(file_, header_);
         recent_written_pages_.fill(no_recent_page);
         tracks_instructions_ = (access_mask & static_cast<uint64_t>(access_kind::execute)) != 0;
-        constexpr auto code_changes = static_cast<uint64_t>(access_kind::execute) | static_cast<uint64_t>(access_kind::write) |
-                                      static_cast<uint64_t>(access_kind::host_write);
-        caches_instructions_ = (access_mask & code_changes) == code_changes;
+        caches_instructions_ = (access_mask & code_change_kinds) == code_change_kinds;
         constexpr auto memory_changes = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write);
         page_checkpoints_ = (access_mask & memory_changes) == memory_changes;
 
@@ -862,36 +914,14 @@ namespace sogen::ttd
 
     void recorder::note_memory_regions(const uint64_t address, const uint64_t size, const bool initial)
     {
-        constexpr uint32_t mem_commit = 0x1000;
-        constexpr uint32_t mem_reserve = 0x2000;
-        constexpr uint32_t mem_free = 0x10000;
-        constexpr uint32_t page_guard = 0x100;
-        const auto protection_of = [](const nt_memory_permission permission) {
-            return map_emulator_to_nt_protection(permission.common) | (permission.is_guarded() ? page_guard : 0);
-        };
-
-        const auto step = emu_.get_executed_instructions();
-        auto cursor = address & ~(page_size - 1);
-        const auto end = address + size;
-        while (cursor < end)
+        const auto events = event_count();
+        for (auto region : current_memory_regions(emu_, address, size))
         {
-            const auto info = emu_.memory.get_region_info(cursor);
-            const auto region_end = std::min<uint64_t>(info.start + info.length, end);
-            if (region_end <= cursor)
+            const auto is_reserved = region.state != mem_free;
+            region.event_number = events;
+            if (is_reserved)
             {
-                break;
-            }
-
-            memory_region region{.step = step, .event_number = event_count(), .address = cursor, .size = region_end - cursor};
-            if (info.is_reserved)
-            {
-                region.allocation_base = info.allocation_base;
-                region.allocation_protection = protection_of(info.initial_permissions);
-                region.state = info.is_committed ? mem_commit : mem_reserve;
-                region.type = memory_region_policy::to_memory_basic_information_type(info.kind);
-                region.protection = info.is_committed ? protection_of(info.permissions) : 0;
-                region.kind = static_cast<uint32_t>(info.kind);
-                if (const auto file = emu_.memory.get_region_mapped_filename(cursor))
+                if (const auto file = emu_.memory.get_region_mapped_filename(region.address))
                 {
                     const auto name = u16_to_u8(*file);
                     const auto known = memory_region_names_.try_emplace(name, static_cast<uint32_t>(memory_regions_.names.size()));
@@ -902,17 +932,12 @@ namespace sogen::ttd
                     region.name = known.first->second;
                 }
             }
-            else
-            {
-                region.state = mem_free;
-            }
 
             // At the start, free memory is what is not listed.
-            if (!initial || info.is_reserved)
+            if (!initial || is_reserved)
             {
                 memory_regions_.regions.push_back(region);
             }
-            cursor = region_end;
         }
     }
 
@@ -2047,7 +2072,8 @@ namespace sogen::ttd
           access_mask_(recorded.access_mask()),
           strict_(strict)
     {
-        caches_code_ = recorded.has_mapping_changes() && recorded.has_instruction_bytes();
+        caches_code_ =
+            recorded.has_mapping_changes() && recorded.has_instruction_bytes() && (access_mask_ & code_change_kinds) == code_change_kinds;
         const auto changes = recorded.mapping_changes();
         const auto& regions = recorded.memory_regions().regions;
         if (const auto boundary = recorded.checkpoint_boundary(from_step))
@@ -2151,6 +2177,8 @@ namespace sogen::ttd
                 apply_external_inputs_at_boundary(run_ends);
             }
         });
+        emu_.memory.set_region_change_callback(
+            [this](const uint64_t address, const uint64_t size) { match_memory_regions(address, size); });
         if (recorded.recorded_windows_inputs())
         {
             emu_.process.set_thread_id_input_callback([this] { return replay_thread_id(); });
@@ -2184,6 +2212,7 @@ namespace sogen::ttd
     replay_verifier::~replay_verifier()
     {
         emu_.set_between_instructions_callback({});
+        emu_.memory.set_region_change_callback({});
         emu_.process.set_thread_id_input_callback({});
     }
 
@@ -2385,11 +2414,26 @@ namespace sogen::ttd
         return !compare_data || !trace_.has_access_data() || std::ranges::equal(trace_.access_data(expected), data);
     }
 
+    void replay_verifier::match_memory_regions(const uint64_t address, const uint64_t size)
+    {
+        if (error_ || substituting_ || applying_memory_region_)
+        {
+            return;
+        }
+        for (const auto& region : current_memory_regions(emu_, address, size))
+        {
+            if (pending_memory_regions_.empty() || !is_same_region_change(pending_memory_regions_.front(), region))
+            {
+                return;
+            }
+            pending_memory_regions_ = pending_memory_regions_.subspan(1);
+        }
+    }
+
     bool replay_verifier::apply_memory_region(const memory_region& region)
     {
-        constexpr uint32_t mem_commit = 0x1000;
-        constexpr uint32_t mem_reserve = 0x2000;
-        constexpr uint32_t mem_free = 0x10000;
+        applying_memory_region_ = true;
+        const auto restore = utils::finally([this] { applying_memory_region_ = false; });
         const auto desired_kind = static_cast<memory_region_kind>(region.kind);
         const auto desired_initial =
             region.state == mem_free ? nt_memory_permission{} : map_nt_to_emulator_protection(region.allocation_protection);
@@ -2828,6 +2872,7 @@ namespace sogen::ttd
     void replay_verifier::finish()
     {
         emu_.set_between_instructions_callback({});
+        emu_.memory.set_region_change_callback({});
         emu_.process.set_thread_id_input_callback({});
         if (!strict_ && !apply_external_inputs_at_boundary(true))
         {
