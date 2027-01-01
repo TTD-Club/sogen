@@ -2248,10 +2248,10 @@ namespace sogen::ttd
             }
         }
         // A replay whose threads all wait for something the trace does not hold, such as an event shared with a child,
-        // would idle forever.
+        // would idle forever. One that waits where the recording ended stops at the same time.
         if (const auto end = recorded_end_ticks(recorded))
         {
-            time_limit_ = *end + 1;
+            time_limit_ = *end;
             emu_.set_virtual_time_limit(time_limit_);
         }
         auto& cpu = emu_.emu();
@@ -3076,11 +3076,11 @@ namespace sogen::ttd
             throw divergence_error(*error_);
         }
         const auto position = emu_.get_executed_instructions();
-        if (time_limit_ && emu_.virtual_time_ticks() >= time_limit_)
+        if (time_limit_ && emu_.virtual_time_ticks() >= time_limit_ && position < trace_.metadata().instruction_count)
         {
             std::ostringstream message;
             message << "TTD replay waits at position " << std::hex << position
-                    << " past the time the recording ended, for something the trace does not hold";
+                    << " until the time the recording ended, for something the trace does not hold";
             throw divergence_error(message.str());
         }
         const auto checkpoint = trace_.checkpoint_boundary(position);

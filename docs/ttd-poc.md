@@ -805,7 +805,7 @@ found through the section table (24-byte entries `type, offset, size`):
   count, and per answer the tick delta, call (one byte), process, and data size, followed by the data. Replays
   (`ttd::use_recorded_processes`) take the answers from it, so replaying a parent starts no child and does not depend on
   `--enable-children`. Events, mutants and section contents shared with another process are not recorded; a replay that
-  waits for one stops with an error when it passes the time the recording ended. A recording whose guest passes a pipe to
+  waits for one stops with an error at the time the recording ended. A recording whose guest passes a pipe to
   a child fails at its next checkpoint.
 
 Unknown section types are ignored, so sections can be added without a new

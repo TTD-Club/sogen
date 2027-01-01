@@ -73,6 +73,14 @@ def main() -> None:
             "ttd-thread-parent")
         run("--ttd-replay", light_parent, "--ttd-verify-checkpoints", *emulator_args, sample, "ttd-thread-parent")
 
+        # A recording may stop while the guest waits; its replay then waits at the last position and still reaches the end.
+        for mode in ([], ["--ttd-light"]):
+            waiting = str(pathlib.Path(directory) / "waiting.sogttd")
+            run("--ttd-record", waiting, "--ttd-max-virtual-seconds", "2", *mode, *emulator_args, sample, "ttd-sleep")
+            with ttd.Trace(waiting) as waiting_trace:
+                ttd.Replay(waiting_trace, ttd.create_emulator(sample, **settings)).strings()
+            run("--ttd-replay", waiting, "--ttd-verify-checkpoints", *emulator_args, sample, "ttd-sleep")
+
         cli_trace = str(pathlib.Path(directory) / "cli.sogttd")
         recording = run("--ttd-record", cli_trace, "--ttd-checkpoint-interval", "100000", *emulator_args, sample)
         address = int(re.search(r"ttd-value ([0-9A-Fa-f]+)", recording).group(1), 16)
