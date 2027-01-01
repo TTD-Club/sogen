@@ -293,6 +293,11 @@ int main(const int argc, char** argv)
     {
         return run_thread_parent();
     }
+    if (argc > 1 && std::strcmp(argv[1], "ttd-sleep") == 0)
+    {
+        Sleep(5000);
+        return 0;
+    }
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* illegal = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* random_code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

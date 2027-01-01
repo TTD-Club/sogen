@@ -61,6 +61,26 @@ def main() -> None:
         run("--ttd-replay", str(child_traces[0]), "--ttd-verify-checkpoints",
             *emulator_args, sample, "ttd-thread-child")
 
+        # The parent replays alone too: what the child answered, and when it exited, come from the trace.
+        run("--ttd-replay", str(child_trace), "--ttd-verify-checkpoints",
+            *emulator_args, sample, "ttd-thread-parent")
+        with ttd.Trace(str(child_trace)) as parent:
+            ttd.Replay(parent, ttd.create_emulator(sample, **settings)).strings()
+
+        # Light traces have no events while the parent waits, so nothing there may be found by event number.
+        light_parent = str(pathlib.Path(directory) / "light-parent.sogttd")
+        run("--enable-children", "--trace-children", "--ttd-record", light_parent, "--ttd-light", *emulator_args, sample,
+            "ttd-thread-parent")
+        run("--ttd-replay", light_parent, "--ttd-verify-checkpoints", *emulator_args, sample, "ttd-thread-parent")
+
+        # A recording may stop while the guest waits; its replay then waits at the last position and still reaches the end.
+        for mode in ([], ["--ttd-light"]):
+            waiting = str(pathlib.Path(directory) / "waiting.sogttd")
+            run("--ttd-record", waiting, "--ttd-max-virtual-seconds", "2", *mode, *emulator_args, sample, "ttd-sleep")
+            with ttd.Trace(waiting) as waiting_trace:
+                ttd.Replay(waiting_trace, ttd.create_emulator(sample, **settings)).strings()
+            run("--ttd-replay", waiting, "--ttd-verify-checkpoints", *emulator_args, sample, "ttd-sleep")
+
         cli_trace = str(pathlib.Path(directory) / "cli.sogttd")
         recording = run("--ttd-record", cli_trace, "--ttd-checkpoint-interval", "100000", *emulator_args, sample)
         address = int(re.search(r"ttd-value ([0-9A-Fa-f]+)", recording).group(1), 16)

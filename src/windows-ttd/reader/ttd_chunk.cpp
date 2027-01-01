@@ -2536,6 +2536,64 @@ namespace sogen::ttd
         return result;
     }
 
+    std::vector<std::byte> encode_process_inputs(const process_inputs& inputs)
+    {
+        std::vector<std::byte> raw{};
+        raw.push_back(static_cast<std::byte>((inputs.managed ? 1 : 0) | (inputs.child_processes_allowed ? 2 : 0)));
+        put_varint(raw, inputs.inputs.size());
+        uint64_t previous_tick = 0;
+        for (const auto& input : inputs.inputs)
+        {
+            if (input.tick < previous_tick)
+            {
+                throw std::runtime_error("TTD process inputs are not monotonic");
+            }
+            put_varint(raw, input.tick - previous_tick);
+            previous_tick = input.tick;
+            raw.push_back(static_cast<std::byte>(input.call));
+            put_varint(raw, input.process);
+            put_varint(raw, input.data.size());
+            raw.insert(raw.end(), input.data.begin(), input.data.end());
+        }
+        return compress_table(raw, "process inputs");
+    }
+
+    process_inputs decode_process_inputs(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        process_inputs result{};
+        const auto flags = std::to_integer<uint8_t>(reader.bytes(1)[0]);
+        result.managed = (flags & 1) != 0;
+        result.child_processes_allowed = (flags & 2) != 0;
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD process inputs");
+        }
+        result.inputs.resize(static_cast<size_t>(count));
+        uint64_t tick = 0;
+        for (auto& input : result.inputs)
+        {
+            const auto delta = reader.varint();
+            if (delta > UINT64_MAX - tick)
+            {
+                throw std::runtime_error("Invalid TTD process inputs");
+            }
+            tick += delta;
+            input.tick = tick;
+            input.call = static_cast<process_call>(reader.bytes(1)[0]);
+            input.process = reader.varint();
+            const auto data = reader.bytes(reader.varint());
+            input.data.assign(data.begin(), data.end());
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD process inputs");
+        }
+        return result;
+    }
+
     std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs)
     {
         std::vector<std::byte> raw{};

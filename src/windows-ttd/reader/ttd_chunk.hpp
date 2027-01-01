@@ -422,6 +422,11 @@ namespace sogen::ttd
     std::vector<std::byte> encode_network_inputs(const network_inputs& inputs);
     network_inputs decode_network_inputs(std::span<const std::byte> compressed);
 
+    // The process_inputs section: zstd over a flag byte (1 managed, 2 child processes allowed) and the input count, then
+    // per input its tick delta, call (one byte), process and data size, and the data; numbers are varints.
+    std::vector<std::byte> encode_process_inputs(const process_inputs& inputs);
+    process_inputs decode_process_inputs(std::span<const std::byte> compressed);
+
     // The native_replay_inputs section: zstd over the input count, then per input its step delta, kind, call, argument,
     // continuation, ordered effects, and opaque platform control state.
     std::vector<std::byte> encode_native_replay_inputs(const native_replay_inputs& inputs);

@@ -93,6 +93,8 @@ namespace sogen
         process_exit_kind kind{process_exit_kind::exited};
         uint64_t code{};
         uint64_t cycles{};
+
+        bool operator==(const process_exit&) const = default;
     };
 
     struct process_inherited_pipe
@@ -260,6 +262,8 @@ namespace sogen
         process_error error{process_error::none};
         bool input_idle{};
         bool console_process{};
+
+        bool operator==(const process_exit_status_result&) const = default;
 
         explicit operator bool() const
         {

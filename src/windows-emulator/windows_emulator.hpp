@@ -319,6 +319,8 @@ namespace sogen
         std::unique_ptr<audio_backend> audio_backend_{};
         std::unique_ptr<steam_backend> steam_backend_{};
         std::unique_ptr<crypt_protect_backend> crypt_protect_backend_{};
+        process_manager* host_process_manager_{};
+        std::unique_ptr<process_manager> process_interceptor_{};
         process_manager* process_manager_{};
         debug_port debugger_{};
         bool debugger_saw_process_{};
@@ -553,6 +555,21 @@ namespace sogen
         process_manager* processes() const
         {
             return this->process_manager_;
+        }
+
+        // The process manager the embedder provided, whatever stands in front of it.
+        process_manager* host_processes() const
+        {
+            return this->host_process_manager_;
+        }
+
+        // Puts a process manager in front of the embedder's, for a front end that records or replays what other processes
+        // answer (a TTD trace). Null gives the embedder's its place back.
+        void intercept_processes(std::unique_ptr<process_manager> interceptor)
+        {
+            this->process_manager_ = interceptor ? interceptor.get() : this->host_process_manager_;
+            this->process.set_process_manager(this->process_manager_);
+            this->process_interceptor_ = std::move(interceptor);
         }
 
         debug_port& debugger()
@@ -843,6 +860,11 @@ namespace sogen
         bool child_processes_allowed() const
         {
             return this->allow_child_processes_;
+        }
+
+        void set_child_processes_allowed(const bool allowed)
+        {
+            this->allow_child_processes_ = allowed;
         }
 
         std::optional<uint64_t> native_timestamp_counter_frequency() const

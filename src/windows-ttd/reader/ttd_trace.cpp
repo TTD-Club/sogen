@@ -604,6 +604,14 @@ namespace sogen::ttd
                 }
                 network_inputs_ = std::make_shared<const network_inputs>(decode_network_inputs(read_bytes(section.offset, section.size)));
             }
+            else if (section.type == section_type::process_inputs)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                process_inputs_ = std::make_shared<const process_inputs>(decode_process_inputs(read_bytes(section.offset, section.size)));
+            }
             else if (section.type == section_type::native_replay_inputs)
             {
                 if (!fits(section.offset, section.size, 1))

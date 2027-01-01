@@ -23,6 +23,7 @@
 
 #include "ttd_compressor.hpp"
 #include "ttd_network.hpp"
+#include "ttd_processes.hpp"
 #include "ttd_keyframes.hpp"
 #include "ttd_trace.hpp"
 #include "ttd_ui.hpp"
@@ -241,6 +242,9 @@ namespace sogen::ttd
                 }
             }
         } network_recording_{};
+
+        process_inputs process_inputs_{};
+        process_recording process_recording_{};
 
         syscall_table syscalls_{};
 
@@ -533,6 +537,8 @@ namespace sogen::ttd
         scoped_hook host_write_hook_{};
         std::optional<std::string> error_{};
         uint64_t verified_events_{};
+        // Zero for none.
+        uint64_t time_limit_{};
         bool strict_{};
         // Set while writing recorded bytes, whose own host-write notification is not an event.
         bool substituting_{};
