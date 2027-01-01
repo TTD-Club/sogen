@@ -49,6 +49,19 @@ namespace sogen
             return std::nullopt;
         }
 
+        // Notes the pages guest instructions write to, from now on. Host writes are not among them. Returns false when the
+        // backend cannot do that.
+        virtual bool track_written_pages(bool /*enabled*/)
+        {
+            return false;
+        }
+
+        // The addresses of the pages noted since the last call, in no particular order.
+        virtual std::vector<uint64_t> take_written_pages()
+        {
+            return {};
+        }
+
         // Drops whatever the backend translated from code in [address, address + size), for callers that change code
         // bytes in ways the backend might not notice. Backends without a translation cache ignore it.
         virtual void flush_translations(uint64_t /*address*/, uint64_t /*size*/)

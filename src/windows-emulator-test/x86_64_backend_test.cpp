@@ -1656,4 +1656,42 @@ namespace sogen::test
         EXPECT_EQ(machine->read_memory<uint8_t>(data_block + 0x100), 0x5A);
         EXPECT_EQ(machine->read_memory<uint8_t>(store), 0x88);
     }
+
+    TEST(UnicornMemoryTest, NotesThePagesTheGuestWrites)
+    {
+        const auto machine = create_x86_64_emulator(backend_type::unicorn);
+        memory_manager memory{*machine};
+        constexpr uint64_t code = 0x100000;
+        constexpr uint64_t data = 0x200000;
+        ASSERT_TRUE(memory.allocate_memory(code, 0x1000, memory_permission::all));
+        ASSERT_TRUE(memory.allocate_memory(data, 0x5000, memory_permission::read_write));
+        // mov [rbx + 0xFFC], rax; mov rcx, [rbx + 0x2000]; mov [rbx + 0x3000], rax; syscall
+        constexpr std::array<uint8_t, 23> instructions{0x48, 0x89, 0x83, 0xFC, 0x0F, 0x00, 0x00, 0x48, 0x8B, 0x8B, 0x00, 0x20,
+                                                       0x00, 0x00, 0x48, 0x89, 0x83, 0x00, 0x30, 0x00, 0x00, 0x0F, 0x05};
+        machine->write_memory(code, instructions.data(), instructions.size());
+        machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface& cpu, uint64_t) {
+            cpu.stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+        const auto run = [&] {
+            machine->reg(x86_register::rbx, data);
+            machine->reg(x86_register::rip, code);
+            machine->start();
+        };
+        const auto take = [&] {
+            auto pages = machine->take_written_pages();
+            std::ranges::sort(pages);
+            return pages;
+        };
+        const std::vector<uint64_t> written{data, data + 0x1000, data + 0x3000};
+
+        ASSERT_TRUE(machine->track_written_pages(true));
+        run();
+        run();
+        EXPECT_EQ(take(), written);
+        machine->write_memory(data + 0x4000, uint64_t{1});
+        EXPECT_TRUE(take().empty());
+        run();
+        EXPECT_EQ(take(), written);
+    }
 }
