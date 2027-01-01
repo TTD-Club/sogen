@@ -1010,6 +1010,7 @@ namespace sogen
           steam_backend_(std::move(interfaces.steam)),
           crypt_protect_backend_(get_crypt_protect_backend(
               interfaces, settings.emulation_root.empty() ? settings.emulation_root : absolute(settings.emulation_root))),
+          host_process_manager_(interfaces.processes),
           process_manager_(interfaces.processes),
           console_backend_(get_console_backend(interfaces)),
           device_registry_(std::move(interfaces.devices)),

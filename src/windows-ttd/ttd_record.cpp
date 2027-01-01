@@ -13,6 +13,7 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <iomanip>
 #include <mutex>
@@ -641,10 +642,18 @@ namespace sogen::ttd
         {
             network_recording_.tap = install_network_tap(emu_);
             network_recording_.tap->start_recording(network_inputs_);
+            process_recording_.start(emu_, process_inputs_);
         }
-        else if (const auto& recorded = replayed->recorded_network())
+        else
         {
-            network_inputs_ = *recorded;
+            if (const auto& recorded = replayed->recorded_network())
+            {
+                network_inputs_ = *recorded;
+            }
+            if (const auto& recorded = replayed->recorded_processes())
+            {
+                process_inputs_ = *recorded;
+            }
         }
 
         auto& cpu = emu_.emu();
@@ -1979,6 +1988,7 @@ namespace sogen::ttd
             network_recording_.tap->stop_recording();
             network_recording_.tap.reset();
         }
+        process_recording_.stop();
         syscall_enter_.reset();
         syscall_exit_.reset();
         module_load_.reset();
@@ -2091,6 +2101,7 @@ namespace sogen::ttd
         const auto network_events = encode_native_network_records(network_events_);
         const auto external_writes = encode_external_write_events(external_write_events_);
         const auto windows_inputs = encode_windows_replay_inputs(windows_replay_inputs_);
+        const auto processes = encode_process_inputs(process_inputs_);
 
         const auto code = code_task.get();
         if (code.empty())
@@ -2147,6 +2158,7 @@ namespace sogen::ttd
                 .type = section_type::external_write_events, .offset = append_to_file(external_writes), .size = external_writes.size()},
             section_entry{
                 .type = section_type::windows_replay_inputs, .offset = append_to_file(windows_inputs), .size = windows_inputs.size()},
+            section_entry{.type = section_type::process_inputs, .offset = append_to_file(processes), .size = processes.size()},
         };
         if (light_)
         {
@@ -2163,6 +2175,27 @@ namespace sogen::ttd
         if (!file_)
         {
             throw std::runtime_error("Cannot finalize TTD trace");
+        }
+    }
+
+    namespace
+    {
+        // The recorded emulator's virtual time when its trace ended, where the manifest has it.
+        std::optional<uint64_t> recorded_end_ticks(const trace& recorded)
+        {
+            const auto ticks = [&](const std::string_view key) -> std::optional<uint64_t> {
+                const auto text = recorded.manifest_value(key);
+                uint64_t value{};
+                if (!text || std::from_chars(text->data(), text->data() + text->size(), value).ec != std::errc{})
+                {
+                    return std::nullopt;
+                }
+                return value;
+            };
+            const auto end = ticks("virtual_clock_end_ticks");
+            // Both count from the start of the process tree, but a trace's emulator starts at zero.
+            const auto origin = ticks("virtual_clock_start_ticks").value_or(0);
+            return end && *end >= origin ? std::optional{*end - origin} : std::nullopt;
         }
     }
 
@@ -2213,6 +2246,13 @@ namespace sogen::ttd
                                              [](const thread_id_input& input) { return std::pair(input.step, input.event_number); });
                 next_thread_id_input_ = static_cast<size_t>(first_thread - inputs->thread_ids.begin());
             }
+        }
+        // A replay whose threads all wait for something the trace does not hold, such as an event shared with a child,
+        // would idle forever.
+        if (const auto end = recorded_end_ticks(recorded))
+        {
+            time_limit_ = *end + 1;
+            emu_.set_virtual_time_limit(time_limit_);
         }
         auto& cpu = emu_.emu();
         // verify() then takes the instruction pointer from the execute events instead of the CPU.
@@ -2331,6 +2371,7 @@ namespace sogen::ttd
 
     replay_verifier::~replay_verifier()
     {
+        emu_.set_virtual_time_limit(0);
         emu_.set_between_instructions_callback({});
         emu_.process.set_thread_id_input_callback({});
     }
@@ -3026,11 +3067,22 @@ namespace sogen::ttd
         {
             throw divergence_error(*tap->error());
         }
+        if (const auto process_error = process_replay_error(emu_))
+        {
+            throw divergence_error(*process_error);
+        }
         if (error_)
         {
             throw divergence_error(*error_);
         }
         const auto position = emu_.get_executed_instructions();
+        if (time_limit_ && emu_.virtual_time_ticks() >= time_limit_)
+        {
+            std::ostringstream message;
+            message << "TTD replay waits at position " << std::hex << position
+                    << " past the time the recording ended, for something the trace does not hold";
+            throw divergence_error(message.str());
+        }
         const auto checkpoint = trace_.checkpoint_boundary(position);
         const auto exact_boundary = checkpoint.has_value();
         const auto boundary = trace_.first_event_after_state(position);

@@ -387,6 +387,11 @@ namespace sogen
         handle create_thread(memory_manager& memory, uint64_t start_address, uint64_t argument, uint64_t stack_size, uint32_t create_flags,
                              bool initial_thread = false, uint64_t stack_commit_size = 0);
 
+        void set_process_manager(process_manager* manager)
+        {
+            this->process_manager_ = manager;
+        }
+
         // A recording observes every noninitial thread ID after the deterministic allocator chooses it. A standalone
         // replay supplies the recorded ID before the thread object is created, instead of consulting a process-wide
         // manager that is not present.

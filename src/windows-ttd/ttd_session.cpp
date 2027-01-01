@@ -285,6 +285,7 @@ namespace sogen::ttd
         use_recorded_fake_environment(win_emu, recorded);
         use_recorded_registry(win_emu, recorded);
         use_recorded_network(win_emu, recorded);
+        use_recorded_processes(win_emu, recorded);
     }
 
     std::string registry_fingerprint(const std::filesystem::path& hive_directory)
@@ -342,6 +343,19 @@ namespace sogen::ttd
         else
         {
             tap.go_live();
+        }
+    }
+
+    void use_recorded_processes(windows_emulator& win_emu, const trace& recorded)
+    {
+        const auto& inputs = recorded.recorded_processes();
+        if (inputs && inputs->managed)
+        {
+            replay_processes(win_emu, inputs);
+        }
+        else
+        {
+            win_emu.intercept_processes({});
         }
     }
 

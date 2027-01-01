@@ -165,6 +165,9 @@ namespace sogen::ttd
         // Per checkpoint of a light trace, the size of the section view manager's state, with which its decoded state ends;
         // encoded like checkpoint_memory; size = compressed bytes.
         checkpoint_section_memory = 33,
+        // What the process manager answered the emulator about other processes (see process_inputs), encoded as described
+        // at encode_process_inputs; size = compressed bytes. A replay takes the answers from it and starts no process.
+        process_inputs = 34,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -212,6 +215,59 @@ namespace sogen::ttd
     {
         uint64_t first_position{};
         std::vector<network_input> inputs{};
+    };
+
+    // A question the emulator asked its process manager about another process.
+    enum class process_call : uint8_t
+    {
+        exit_status = 1,
+        next_debug_event = 2,
+        create_process = 3,
+        open_process = 4,
+        resume_process = 5,
+        terminate_process = 6,
+        allocate_memory = 7,
+        free_memory = 8,
+        protect_memory = 9,
+        read_memory = 10,
+        write_memory = 11,
+        query_memory = 12,
+        continue_debug_event = 13,
+        detach_debugger = 14,
+        install_object = 15,
+        export_object = 16,
+        close_handle = 17,
+        set_thread_token = 18,
+        get_thread_token = 19,
+        cycle_time = 20,
+        get_thread_context = 21,
+        set_thread_context = 22,
+        thread_information = 23,
+        suspend_thread = 24,
+        queue_user_apc = 25,
+    };
+
+    struct process_input
+    {
+        // The emulator's virtual time (windows_emulator::virtual_time_ticks), which also passes while every thread waits.
+        uint64_t tick{};
+        // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+        process_call call{};
+        // The process manager's handle of the process asked about; 0 for the calls that create or open one.
+        uint64_t process{};
+        // The answer, serialized by ttd_processes.cpp.
+        std::vector<std::byte> data{};
+    };
+
+    // The process manager's answers to one recording, in the order they were given. Waits ask for a process's exit status
+    // over and over, so that is an entry only where it changed: it holds from its tick until the process's next one. A
+    // debug event is an entry only if there was one. Every other call has its entry at the tick it was made.
+    struct process_inputs
+    {
+        // Whether the recorded emulator had a process manager.
+        bool managed{};
+        bool child_processes_allowed{};
+        std::vector<process_input> inputs{};
     };
 
     enum class native_replay_input_kind : uint8_t

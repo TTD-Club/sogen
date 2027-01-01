@@ -798,6 +798,15 @@ found through the section table (24-byte entries `type, offset, size`):
   never unmapped, else followed by the distance in events). In traces without it (`Trace.has_section_views`), `memory_at`
   on one view misses writes through another. Address queries (`accesses`, `next_access`, ...) always match the address
   an access used, not other views of the memory. Writes another process makes to a shared section are not recorded.
+- Process inputs (type 34, size = compressed bytes; absent in traces recorded before 2027): what the process manager
+  answered the emulator about other processes, such as a child's creation, exit status and memory. Waits ask for an exit
+  status over and over, so it is stored only where it changed; every other call is stored at the virtual time it was made.
+  A zstd frame: a flag byte (1: the recording had a process manager, 2: child processes were allowed), then varints: the
+  count, and per answer the tick delta, call (one byte), process, and data size, followed by the data. Replays
+  (`ttd::use_recorded_processes`) take the answers from it, so replaying a parent starts no child and does not depend on
+  `--enable-children`. Events, mutants and section contents shared with another process are not recorded; a replay that
+  waits for one stops with an error when it passes the time the recording ended. A recording whose guest passes a pipe to
+  a child fails at its next checkpoint.
 
 Unknown section types are ignored, so sections can be added without a new
 version. The library reads versions 1-4 and 7-10 (`ttd::is_supported_trace_version`;

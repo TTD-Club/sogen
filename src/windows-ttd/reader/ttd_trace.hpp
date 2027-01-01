@@ -267,6 +267,13 @@ namespace sogen::ttd
             return network_inputs_;
         }
 
+        // What the process manager answered while recording; a replay takes its answers from them and starts no process.
+        // Null for traces recorded before 2027, whose replays need the processes themselves, and for native traces.
+        const std::shared_ptr<const process_inputs>& recorded_processes() const
+        {
+            return process_inputs_;
+        }
+
         // Ordered POSIX host-input boundaries. Empty for Windows and older native traces.
         const native_replay_inputs& recorded_native_inputs() const
         {
@@ -669,6 +676,7 @@ namespace sogen::ttd
         std::vector<std::byte> registry_hives_{};
         // The network inputs section, decoded; null for traces without it.
         std::shared_ptr<const network_inputs> network_inputs_{};
+        std::shared_ptr<const process_inputs> process_inputs_{};
         native_replay_inputs native_replay_inputs_{};
         external_states external_states_{};
         external_write_events external_write_events_{};
