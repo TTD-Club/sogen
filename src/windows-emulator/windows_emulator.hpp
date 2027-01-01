@@ -863,6 +863,10 @@ namespace sogen
         // Runs at construction; call it again after registering or clearing an on_rdtsc or on_rdtscp observer.
         void update_timestamp_counter_hooks();
 
+        // Runs before each start and after each dispatch; call it after registering or clearing an on_instruction or
+        // on_instruction_executed observer at any other time.
+        void update_instruction_reports() const;
+
         uint32_t vcpu_count() const
         {
             return this->vcpu_count_;
@@ -1151,7 +1155,6 @@ namespace sogen
             }
         }
 
-        void update_instruction_reports() const;
         instruction_class classify_instruction(uint64_t address);
 
         emulator_hook* rdtsc_hook_{};
