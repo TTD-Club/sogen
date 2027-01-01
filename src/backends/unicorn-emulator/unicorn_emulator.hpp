@@ -1066,6 +1066,21 @@ namespace sogen::unicorn
             return this->register_generation_;
         }
 
+        bool track_written_pages(const bool enabled) override
+        {
+            uce(uc_track_written_pages(*this, enabled));
+            return true;
+        }
+
+        std::vector<uint64_t> take_written_pages() override
+        {
+            std::vector<uint64_t> pages{};
+            uce(uc_take_written_pages(
+                *this, [](const uint64_t address, void* user_data) { static_cast<std::vector<uint64_t>*>(user_data)->push_back(address); },
+                &pages));
+            return pages;
+        }
+
         void flush_translations(const uint64_t address, const uint64_t size) override
         {
             this->invalidate_translations(address, static_cast<size_t>(std::min(size, std::numeric_limits<uint64_t>::max() - address)));
