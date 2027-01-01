@@ -19,14 +19,15 @@ namespace sogen::py
             cb(std::forward<Args>(args)...);
         }
 
-        emulator_callbacks::opt_func<void()> observer_of(const nb::object& cb)
+        template <typename... Args>
+        emulator_callbacks::opt_func<void(Args...)> observer_of(const nb::object& cb)
         {
             if (cb.is_none())
             {
                 return {};
             }
 
-            return [callback = &cb] { invoke_callback(*callback); };
+            return [callback = &cb](Args... args) { invoke_callback(*callback, args...); };
         }
 
         // Maps user-facing slot name to the corresponding nb::object member
@@ -105,7 +106,6 @@ namespace sogen::py
             invoke_callback(this->socket_activity_cb, std::string(network::to_string(activity)), address.to_string());
         };
         this->emu->callbacks.on_exception = [this] { invoke_callback(this->exception_cb); };
-        this->emu->callbacks.on_instruction = [this](const uint64_t address) { invoke_callback(this->instruction_cb, address); };
         this->emu->callbacks.on_memory_protect = [this](uint64_t address, uint64_t length, memory_permission permission) {
             invoke_callback(this->memory_protect_cb, address, length, permission);
         };
@@ -166,6 +166,11 @@ namespace sogen::py
             this->emu->callbacks.on_rdtsc = observer_of(this->rdtsc_cb);
             this->emu->callbacks.on_rdtscp = observer_of(this->rdtscp_cb);
             this->emu->update_timestamp_counter_hooks();
+        }
+        else if (member == &callback_registry::instruction_cb)
+        {
+            this->emu->callbacks.on_instruction = observer_of<uint64_t>(this->instruction_cb);
+            this->emu->update_instruction_reports();
         }
     }
 
