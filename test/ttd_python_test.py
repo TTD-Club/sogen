@@ -4,6 +4,7 @@ Usage: ttd_python_test.py ANALYZER SAMPLE [EMULATOR_ARGS...]. The sogen module i
 directory. SAMPLE is a host path (host mode), or a guest path when EMULATOR_ARGS is `-e ROOT`.
 """
 
+import bisect
 import gc
 import pathlib
 import random
@@ -286,6 +287,43 @@ def main() -> None:
                 strict_sparse_replay.seek(position)
                 assert sparse_replay.emulator.serialize_state() == strict_sparse_replay.emulator.serialize_state(), position
             del sparse_replay, strict_sparse_replay
+
+        # A light recording leaves out the guest's accesses but nothing else, and its replay gives them back.
+        def record_small(name: str, **options):
+            return ttd.record(ttd.create_emulator(sample, **settings), str(pathlib.Path(directory) / name),
+                              checkpoint_interval=1000000, **options)
+
+        with record_small("full.sogttd") as full, record_small("light.sogttd", light=True) as light:
+            assert light.light and not full.light
+            assert light.checkpoints == [*full.checkpoints, full.instruction_count]
+
+            def syscalls(recorded):
+                return [(s.position, s.name, s.result, s.resume_result, s.arguments) for s in recorded.syscalls]
+
+            assert syscalls(light) == syscalls(full)
+            assert [(s.position, s.thread_id) for s in light.thread_switches] == [(s.position, s.thread_id)
+                                                                                  for s in full.thread_switches]
+
+            written = [set() for _ in light.checkpoints[1:]]
+            for event in full.events(kinds=ttd.WRITE):
+                interval = bisect.bisect_left(light.checkpoints, event.position) - 1
+                written[interval] |= {page << 12 for page in range(event.address >> 12, (event.address + event.size - 1 >> 12) + 1)}
+            assert [set(light.written_pages(interval)) for interval in range(len(written))] == written
+
+            middle = light.instruction_count // 2
+            for query in (lambda: light.accesses(0, 1), lambda: light.next_access(0, 1, position=0, kinds=ttd.READ),
+                          lambda: light.previous_access(0, 1, position=middle), lambda: light.events(),
+                          lambda: light.memory_at(middle, 0, 1), lambda: light.cpu_at(middle), light.self_modifying_code):
+                try:
+                    query()
+                except ttd.NotIndexedError:
+                    continue
+                raise AssertionError("A light recording answered a query that needs the guest's accesses")
+
+            with ttd.Replay(light, ttd.create_emulator(sample, **settings), strict=True).record_range(
+                    0, light.instruction_count, str(pathlib.Path(directory) / "light-rebuilt.sogttd")) as rebuilt:
+                assert rebuilt.event_count == full.event_count
+                assert ttd.first_difference(full, rebuilt) is None
 
         # The manifest says how a trace was recorded; tools/ttd_format.py reads the same entries.
         manifest = trace.manifest

@@ -204,6 +204,11 @@ namespace sogen::ttd
             win_emu.set_fake_environment(environment);
         }
 
+        uint64_t checkpoint_interval_of(const record_settings& settings)
+        {
+            return settings.checkpoint_interval.value_or(settings.mode == recording_mode::light ? 5'000'000 : 500'000);
+        }
+
         manifest_entries recording_manifest(windows_emulator& win_emu, const record_settings& settings)
         {
             win_emu.setup_process_if_necessary();
@@ -219,7 +224,7 @@ namespace sogen::ttd
                 {"windows_version", windows_version(win_emu)},
                 {"executable", executable ? path_text(executable->path) : std::string()},
                 {"command_line", command_line(win_emu)},
-                {"checkpoint_interval", std::to_string(settings.checkpoint_interval)},
+                {"checkpoint_interval", std::to_string(checkpoint_interval_of(settings))},
                 {"network_events", "native-network-v1"},
             };
             append_fake_environment(manifest, win_emu.fake_env);
@@ -487,6 +492,11 @@ namespace sogen::ttd
     void record(windows_emulator& win_emu, const record_settings& settings, const std::function<bool()>& interrupted)
     {
         require_deterministic(win_emu);
+        if (settings.mode == recording_mode::light && settings.access_mask != all_access_kinds)
+        {
+            throw std::invalid_argument("Light TTD recordings cannot leave out access kinds");
+        }
+        const auto checkpoint_interval = checkpoint_interval_of(settings);
         const auto start_ticks = win_emu.virtual_time_ticks();
         const auto end_ticks = settings.virtual_deadline_ticks.value_or(UINT64_MAX);
         const auto stop_requested = [&] {
@@ -496,7 +506,8 @@ namespace sogen::ttd
         win_emu.set_virtual_time_limit(settings.virtual_deadline_ticks.value_or(0));
         const auto time_limit_guard = utils::finally([&] { win_emu.set_virtual_time_limit(0); });
         win_emu.settle_initial_debugger_state();
-        recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings));
+        recorder trace_recorder(win_emu, settings.path, settings.access_mask, recording_manifest(win_emu, settings), nullptr,
+                                settings.mode);
         auto* previous_emulator = active_recording_emulator;
         auto* previous_recorder = active_recording;
         active_recording_emulator = &win_emu;
@@ -505,7 +516,7 @@ namespace sogen::ttd
             active_recording_emulator = previous_emulator;
             active_recording = previous_recorder;
         });
-        if (!settings.checkpoint_interval && !settings.virtual_deadline_ticks.has_value())
+        if (!checkpoint_interval && !settings.virtual_deadline_ticks.has_value())
         {
             win_emu.start(static_cast<size_t>(settings.max_instructions));
         }
@@ -513,7 +524,7 @@ namespace sogen::ttd
         {
             const auto start = win_emu.get_executed_instructions();
             const auto end = settings.max_instructions ? start + std::min(settings.max_instructions, UINT64_MAX - start) : UINT64_MAX;
-            const auto interval = settings.checkpoint_interval ? settings.checkpoint_interval : 1'000'000;
+            const auto interval = checkpoint_interval ? checkpoint_interval : 1'000'000;
             while (!win_emu.process.exit_status && !stop_requested())
             {
                 const auto before = win_emu.get_executed_instructions();
@@ -535,7 +546,7 @@ namespace sogen::ttd
                 {
                     break;
                 }
-                if (settings.checkpoint_interval && win_emu.get_executed_instructions() < end)
+                if (checkpoint_interval && win_emu.get_executed_instructions() < end)
                 {
                     trace_recorder.checkpoint();
                 }

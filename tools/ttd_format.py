@@ -16,6 +16,8 @@ CHUNK_HEADER = struct.Struct("<9Q")
 BULK = struct.Struct("<2Q")
 BULK_REFERENCE = struct.Struct("<2Q")
 MAGIC = b"SOGTTD10"
+# A light trace: version 10 with host writes as its only events.
+MAGIC_LIGHT = b"SOGTTD11"
 # Version 9 differs only in having no page checkpoints, and version 8 also in how checkpoint states store strings;
 # this module reads neither.
 MAGIC_V9 = b"SOGTTD9\0"
@@ -490,8 +492,8 @@ class Trace:
         with open(path, "rb") as file:
             self.bytes = file.read()
         magic, self.instruction_count, self.event_count, self.access_mask, count, table = HEADER.unpack_from(self.bytes)
-        if magic not in (MAGIC, MAGIC_V9, MAGIC_V8, MAGIC_V7):
-            raise ValueError("not a v7 to v10 TTD trace")
+        if magic not in (MAGIC_LIGHT, MAGIC, MAGIC_V9, MAGIC_V8, MAGIC_V7):
+            raise ValueError("not a v7 to v11 TTD trace")
         self.magic = magic
         if not table:
             raise ValueError("TTD trace was not finalized")

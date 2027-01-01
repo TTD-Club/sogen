@@ -913,6 +913,9 @@ namespace sogen
 
         // Returns null if the backend has no such log.
         execution_log* start_execution_log(execution_log_reader reader);
+        // Only reports those instructions, without a log. Returns false if the backend does not count instructions.
+        bool start_instruction_reports(execution_log_reader reader);
+        // Ends either.
         void stop_execution_log();
         uint32_t started_instructions() const;
         void report_next_block() const;

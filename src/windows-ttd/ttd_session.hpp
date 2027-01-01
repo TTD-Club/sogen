@@ -44,9 +44,12 @@ namespace sogen::ttd
     struct record_settings
     {
         std::filesystem::path path{};
+        // A light recording takes all of them: their replay gives them back.
         uint64_t access_mask{all_access_kinds};
-        // Zero records only the initial state.
-        uint64_t checkpoint_interval{500000};
+        recording_mode mode{recording_mode::full};
+        // Zero records only the initial state, and the final one in a light recording. Unset takes the mode's default, longer
+        // for light recordings, where checkpoints are most of the cost.
+        std::optional<uint64_t> checkpoint_interval{};
         // Instructions to record from the current position; zero runs until the process exits.
         uint64_t max_instructions{};
         // Absolute local relative-clock deadline; unset does not add a virtual-time limit.

@@ -386,6 +386,7 @@ namespace sogen::py
                 .export_values();
             const nb::exception<ttd::divergence_error> divergence_error(m, "DivergenceError", PyExc_RuntimeError);
             const nb::exception<ttd::operation_cancelled> operation_cancelled(m, "OperationCancelled", PyExc_RuntimeError);
+            const nb::exception<ttd::not_indexed_error> not_indexed_error(m, "NotIndexedError", PyExc_RuntimeError);
 
             nb::class_<ttd_event>(m, "Event", "One recorded access. Position N is the state after instruction N.")
                 .def_ro("position", &ttd_event::position, "1-based number of the instruction performing the access")
@@ -675,6 +676,23 @@ namespace sogen::py
                 .def_prop_ro("event_count", [](const ttd_trace& self) { return self.native().metadata().event_count; })
                 .def_prop_ro("access_mask", [](const ttd_trace& self) { return static_cast<access_kind>(self.native().access_mask()); })
                 .def_prop_ro(
+                    "light", [](const ttd_trace& self) { return self.native().light(); },
+                    "Whether this is a light recording, which holds host writes but no accesses of the guest. Queries that "
+                    "need those raise NotIndexedError.")
+                .def(
+                    "written_pages",
+                    [](const ttd_trace& self, const size_t interval) {
+                        std::vector<uint64_t> addresses{};
+                        for (const auto page : self.native().written_pages(interval))
+                        {
+                            addresses.push_back(page * 4096);
+                        }
+                        return addresses;
+                    },
+                    nb::arg("interval"),
+                    "The addresses of the pages guest instructions wrote to between checkpoints interval and interval + 1, which only "
+                    "light recordings keep")
+                .def_prop_ro(
                     "ui_inputs",
                     [](const ttd_trace& self) {
                         const auto inputs = self.native().ui_inputs();
@@ -769,6 +787,7 @@ namespace sogen::py
                 .def(
                     "events",
                     [](const ttd_trace& self, const uint64_t first, const access_kind kinds, const std::optional<uint32_t> thread) {
+                        self.native().require_events(static_cast<uint64_t>(kinds));
                         return ttd_event_iterator(self, first, static_cast<uint64_t>(kinds), thread);
                     },
                     nb::arg("first") = 0, nb::arg("kinds") = static_cast<access_kind>(ttd::all_access_kinds),
@@ -1055,8 +1074,8 @@ namespace sogen::py
 
             m.def(
                 "record",
-                [](sogen_windows_emulator& emulator, const std::filesystem::path& path, const uint64_t checkpoint_interval,
-                   const uint64_t max_instructions, const access_kind kinds, const std::optional<nb::dict>& manifest) {
+                [](sogen_windows_emulator& emulator, const std::filesystem::path& path, const std::optional<uint64_t> checkpoint_interval,
+                   const uint64_t max_instructions, const access_kind kinds, const std::optional<nb::dict>& manifest, const bool light) {
                     ttd::manifest_entries entries{{"tool", "sogen.ttd"}};
                     if (manifest)
                     {
@@ -1069,16 +1088,20 @@ namespace sogen::py
                         const nb::gil_scoped_release release{};
                         ttd::record(emulator.native(), {.path = path,
                                                         .access_mask = static_cast<uint64_t>(kinds),
+                                                        .mode = light ? ttd::recording_mode::light : ttd::recording_mode::full,
                                                         .checkpoint_interval = checkpoint_interval,
                                                         .max_instructions = max_instructions,
                                                         .manifest = std::move(entries)});
                     }
                     return ttd_trace(path);
                 },
-                nb::arg("emulator"), nb::arg("path"), nb::arg("checkpoint_interval") = 500000, nb::arg("max_instructions") = 0,
+                nb::arg("emulator"), nb::arg("path"), nb::arg("checkpoint_interval") = nb::none(), nb::arg("max_instructions") = 0,
                 nb::arg("kinds") = static_cast<access_kind>(ttd::all_access_kinds), nb::arg("manifest") = nb::none(),
+                nb::arg("light") = false,
                 "Run the emulator from its current state until the process exits or max_instructions more instructions ran, "
-                "recording a trace. A checkpoint_interval of 0 keeps only the initial state. manifest: extra str entries for "
+                "recording a trace. checkpoint_interval defaults to 500,000 instructions, or 5,000,000 with light; 0 keeps only the "
+                "initial state (and the final one with light). light: record only what a replay needs (see Trace.light). manifest: extra "
+                "str entries for "
                 "Trace.manifest. Recording after Replay.seek forks the replayed trace: the new trace starts at that position.");
 
             nb::class_<ttd_replay>(m, "Replay",

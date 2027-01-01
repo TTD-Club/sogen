@@ -18,6 +18,8 @@ from sogen import ttd
 # Takes the keyword arguments of sogen.windows.create_application (emulation_root, registry_directory, ...).
 emu = ttd.create_emulator("c:/sample.exe", emulation_root="root")
 trace = ttd.record(emu, "sample.sogttd", checkpoint_interval=500_000)
+# Records faster (light=True): only what a replay needs, without the guest's accesses. See "Light recordings".
+# trace = ttd.record(emu, "sample.sogttd", light=True)
 
 # Offline queries; positions are instruction numbers (position N is the state after instruction N).
 with ttd.Trace("sample.sogttd") as trace:
@@ -475,6 +477,21 @@ This is a prototype: flags, implicit dependencies, other instruction families,
 thread-specific register state, MMIO, and data from the initial snapshot other
 than selected source ranges are not fully modeled. A gap means the reported
 taint flow may be incomplete.
+
+## Light recordings
+
+`--ttd-light` or `ttd.record(..., light=True)` leaves out the reads, writes and executions of the guest. What stays is
+what a replay needs, such as checkpoints, host writes and syscalls, along with modules, threads and the memory map.
+Recording takes about 1.5 to 3 times as long as a plain run. Checkpoints are 5,000,000 instructions apart by default.
+
+Replays and seeks work as with a full recording. A query that needs the missing accesses raises
+`ttd.NotIndexedError`; `Replay.record_range` records them for a range between checkpoints into a full trace, which then
+answers it. Event numbers count host writes only. `Trace.written_pages(interval)` lists the pages that guest instructions
+wrote to between two checkpoints.
+
+Light recordings have format version 11, which older builds refuse: version 10 with host writes as the only events, a
+checkpoint at the end, and the written pages section (type 32). That is a zstd frame of varints: the interval count, then
+per interval the page count and the page number deltas.
 
 ## Format v10
 

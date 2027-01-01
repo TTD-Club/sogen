@@ -62,6 +62,7 @@ namespace sogen::ttd
     // Version 9 differs only in having no page checkpoints (section page_checkpoints), version 8 also in its checkpoint
     // states storing each character of a string as a field of its own, and version 7 also in storing bulk blocks
     // without the x86-64 filter.
+    // Version 11 is version 10 for a light trace (see trace::light).
     struct file_header
     {
         // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
@@ -158,6 +159,9 @@ namespace sogen::ttd
         // The views of sections that share memory between guest addresses (see section_view), encoded as described at
         // encode_section_views; size = compressed bytes.
         section_views = 31,
+        // The pages guest instructions wrote to between two checkpoints each, in light traces; encoded as described at
+        // encode_written_pages; size = compressed bytes.
+        written_pages = 32,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.

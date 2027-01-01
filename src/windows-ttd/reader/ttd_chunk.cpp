@@ -2375,6 +2375,55 @@ namespace sogen::ttd
         return indices;
     }
 
+    std::vector<std::byte> encode_written_pages(const std::span<const std::vector<uint64_t>> intervals)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, intervals.size());
+        for (const auto& pages : intervals)
+        {
+            put_varint(raw, pages.size());
+            uint64_t previous = 0;
+            for (const auto page : pages)
+            {
+                put_varint(raw, page - previous);
+                previous = page;
+            }
+        }
+        return compress_table(raw, "written pages");
+    }
+
+    std::vector<std::vector<uint64_t>> decode_written_pages(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        const auto count = reader.varint();
+        if (count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD written pages");
+        }
+        std::vector<std::vector<uint64_t>> intervals(static_cast<size_t>(count));
+        for (auto& pages : intervals)
+        {
+            const auto page_count = reader.varint();
+            if (page_count > raw.size())
+            {
+                throw std::runtime_error("Invalid TTD written pages");
+            }
+            pages.resize(static_cast<size_t>(page_count));
+            uint64_t previous = 0;
+            for (auto& page : pages)
+            {
+                page = previous + reader.varint();
+                previous = page;
+            }
+        }
+        if (!reader.done())
+        {
+            throw std::runtime_error("Invalid TTD written pages");
+        }
+        return intervals;
+    }
+
     std::vector<std::byte> encode_registry_hives(const std::span<const recorded_hive_file> hives)
     {
         std::vector<std::byte> raw{};

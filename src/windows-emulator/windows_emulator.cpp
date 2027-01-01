@@ -1631,6 +1631,19 @@ namespace sogen
         return started_log;
     }
 
+    bool windows_emulator::start_instruction_reports(execution_log_reader reader)
+    {
+        if (!this->instruction_tracker_)
+        {
+            return false;
+        }
+
+        this->instruction_tracker_->reader = std::move(reader);
+        // Code translated before did not ask the reader.
+        this->emu().flush_translations(0, std::numeric_limits<uint64_t>::max());
+        return true;
+    }
+
     void windows_emulator::stop_execution_log()
     {
         auto& tracker = *this->instruction_tracker_;

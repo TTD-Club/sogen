@@ -106,6 +106,22 @@ namespace sogen::ttd
         }
     };
 
+    // Thrown by a query that needs events a light trace does not hold (see trace::light).
+    class not_indexed_error : public std::runtime_error
+    {
+      public:
+        explicit not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing);
+
+        // The first and last position of each range whose events are missing.
+        const std::vector<std::pair<uint64_t, uint64_t>>& missing() const
+        {
+            return *missing_;
+        }
+
+      private:
+        std::shared_ptr<const std::vector<std::pair<uint64_t, uint64_t>>> missing_{};
+    };
+
     // Lets the caller of a long query or replay follow and stop it. Both callbacks run on the calling thread, between
     // units of work (a batch of chunks, a slice of instructions), so they can drive a UI's wait box directly.
     struct operation_control
@@ -139,7 +155,8 @@ namespace sogen::ttd
     // added later are optional (readers ignore section types they do not know), so newer files of a supported version
     // open, and the accessors for sections a file lacks report that (has_syscalls, has_mapping_changes, ...).
     constexpr uint32_t oldest_trace_version = 1;
-    constexpr uint32_t newest_trace_version = 10;
+    constexpr uint32_t newest_trace_version = 11;
+    constexpr uint32_t light_trace_version = 11;
 
     // Whether the file starts like a Sogen TTD trace of any version, readable or not; reads only its first 8 bytes.
     bool is_trace_file(const std::filesystem::path& path);
@@ -292,6 +309,20 @@ namespace sogen::ttd
         {
             return version_;
         }
+
+        // Whether this is a light trace: its only events are host writes. Replaying it gives the guest's accesses, which
+        // queries that need them miss: they throw not_indexed_error.
+        bool light() const
+        {
+            return version_ == light_trace_version;
+        }
+
+        // Throws not_indexed_error if this is a light trace and `kinds` has events it does not hold.
+        void require_events(uint64_t kinds, uint64_t first_step = 0, uint64_t last_step = UINT64_MAX) const;
+
+        // The numbers of the pages guest instructions wrote to from checkpoint `interval` to the next, ascending. Only
+        // light traces have them.
+        std::span<const uint64_t> written_pages(size_t interval) const;
 
         // Host window events delivered while recording, in delivery order.
         std::span<const ui_input_entry> ui_inputs() const
@@ -610,6 +641,7 @@ namespace sogen::ttd
         trace_metadata metadata_{};
         uint32_t version_{};
         std::optional<uint64_t> access_mask_{};
+        std::vector<std::vector<uint64_t>> written_pages_{};
         std::vector<checkpoint_entry> checkpoints_{};
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         manifest_entries manifest_{};

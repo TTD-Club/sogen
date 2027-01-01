@@ -572,6 +572,14 @@ namespace sogen::ttd
                 }
                 page_checkpoint_indices = decode_page_checkpoint_indices(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::written_pages)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                written_pages_ = decode_written_pages(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::registry_hives)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -826,10 +834,17 @@ namespace sogen::ttd
         }
         for (const auto& entry : threads_.switches)
         {
-            if (entry.step > metadata_.instruction_count || entry.event_number >= metadata_.event_count)
+            // In a light trace, no event may follow.
+            if (entry.step > metadata_.instruction_count || entry.event_number > metadata_.event_count ||
+                (entry.event_number == metadata_.event_count && !this->light()))
             {
                 throw std::runtime_error("Invalid TTD thread switch");
             }
+        }
+        if (this->light() && (access_mask_ != static_cast<uint64_t>(access_kind::host_write) ||
+                              checkpoints_.back().step != metadata_.instruction_count || written_pages_.size() + 1 != checkpoints_.size()))
+        {
+            throw std::runtime_error("Invalid light TTD trace");
         }
     }
 
@@ -1611,6 +1626,7 @@ namespace sogen::ttd
             uint64_t last{};
         };
 
+        require_events(static_cast<uint64_t>(access_kind::execute), start, end);
         std::vector<target> targets{};
         // A forwarded export runs as its target, in the window where both modules are loaded; forwarders can chain.
         constexpr size_t max_forwarder_depth = 8;
@@ -1867,6 +1883,35 @@ namespace sogen::ttd
     uint64_t trace::first_event_at_or_after(const uint64_t step)
     {
         return step ? first_event_after(step - 1) : 0;
+    }
+
+    not_indexed_error::not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing)
+        : std::runtime_error([&] {
+              std::ostringstream message{};
+              message << "This light TTD trace does not hold the guest's accesses at positions";
+              for (const auto& [first, last] : missing)
+              {
+                  message << " " << first << "-" << last;
+              }
+              return message.str();
+          }()),
+          missing_(std::make_shared<const std::vector<std::pair<uint64_t, uint64_t>>>(std::move(missing)))
+    {
+    }
+
+    void trace::require_events(const uint64_t kinds, const uint64_t first_step, const uint64_t last_step) const
+    {
+        const auto first = std::max(first_step, start_position() + 1);
+        const auto last = std::min(last_step, metadata_.instruction_count);
+        if (this->light() && (kinds & ~static_cast<uint64_t>(access_kind::host_write)) && first <= last)
+        {
+            throw not_indexed_error({{first, last}});
+        }
+    }
+
+    std::span<const uint64_t> trace::written_pages(const size_t interval) const
+    {
+        return written_pages_.at(interval);
     }
 
     uint64_t trace::access_mask()
@@ -2174,6 +2219,7 @@ namespace sogen::ttd
         {
             return result;
         }
+        require_events(kind_mask, first_step, last_step);
         const auto first_number = first_event_at_or_after(first_step);
         const auto end_number = last_step == UINT64_MAX ? metadata_.event_count : first_event_after(last_step);
         const auto last = last_byte(address, size);
@@ -2200,6 +2246,7 @@ namespace sogen::ttd
         {
             return std::nullopt;
         }
+        require_events(kind_mask, step + 1);
         const auto last = last_byte(address, size);
         const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
         range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, first_event_after(step), metadata_.event_count),
@@ -2223,6 +2270,7 @@ namespace sogen::ttd
         {
             return std::nullopt;
         }
+        require_events(kind_mask, 0, step - 1);
         const auto last = last_byte(address, size);
         const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
         range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, 0, first_event_after(step - 1)), true);
@@ -2250,6 +2298,7 @@ namespace sogen::ttd
         {
             return {};
         }
+        require_events(all_access_kinds, checkpoint_step_for(position) + 1, position);
 
         std::vector<const section_view*> views{};
         for (const auto& view : section_views_)
@@ -2341,6 +2390,7 @@ namespace sogen::ttd
                                .first_event = other.event_number,
                                .end_event = other.unmap_event_number});
         }
+        require_events(all_access_kinds);
         // An execute event has the bytes the backend ran, which it may have translated before a write through another view.
         return memory_from_aliases(position, aliases, size, all_access_kinds & ~static_cast<uint64_t>(access_kind::execute), false,
                                    control);
@@ -2547,6 +2597,7 @@ namespace sogen::ttd
     std::vector<std::optional<uint8_t>> trace::memory_from_accesses(const uint64_t position, const uint64_t address, const uint64_t size,
                                                                     const operation_control& control)
     {
+        require_events(all_access_kinds);
         const memory_alias alias{.address = address, .size = size, .end_event = metadata_.event_count};
         auto value = memory_from_aliases(position, std::span(&alias, 1), size, all_access_kinds, true, control);
         // What no access shows is what the checkpoint the position replays from holds, unless remapped since.
@@ -3419,6 +3470,8 @@ namespace sogen::ttd
 
     std::optional<trace_difference> first_difference(trace& first, trace& second)
     {
+        first.require_events(all_access_kinds);
+        second.require_events(all_access_kinds);
         const auto kinds = first.access_mask() & second.access_mask();
         if (!kinds)
         {
@@ -3555,6 +3608,7 @@ namespace sogen::ttd
             uint64_t count;
         };
 
+        require_events(all_access_kinds);
         written_memory written{};
         std::map<uint64_t, pending_hit> hits{};
         event_reader reader(*this);
@@ -3639,6 +3693,7 @@ namespace sogen::ttd
         {
             return std::nullopt;
         }
+        require_events(static_cast<uint64_t>(access_kind::execute), position, position);
         // The execute event comes first among an instruction's events.
         for (auto number = first_event_at_or_after(position); number < metadata_.event_count; ++number)
         {
@@ -3765,6 +3820,7 @@ namespace sogen::ttd
     std::vector<call_event> trace::calls_to(const uint64_t address, const uint64_t start, const uint64_t end,
                                             const operation_control& control)
     {
+        require_events(all_access_kinds, start, end);
         if (!(access_mask() & static_cast<uint64_t>(access_kind::execute)))
         {
             throw std::runtime_error("TTD call queries need a trace recorded with execute events");
@@ -3804,6 +3860,7 @@ namespace sogen::ttd
     std::vector<indirect_branch> trace::indirect_branches(const std::span<const std::pair<uint64_t, uint64_t>> ranges, const bool jumps,
                                                           const operation_control& control)
     {
+        require_events(static_cast<uint64_t>(access_kind::execute));
         if (!(access_mask() & static_cast<uint64_t>(access_kind::execute)) || !has_instruction_bytes())
         {
             throw std::runtime_error("TTD branch queries need a trace recorded with execute events and their bytes");
@@ -3908,6 +3965,7 @@ namespace sogen::ttd
     std::vector<exception_event> trace::exceptions(const operation_control& control)
     {
         constexpr auto needed = static_cast<uint64_t>(access_kind::execute) | static_cast<uint64_t>(access_kind::host_write);
+        require_events(needed);
         if ((access_mask() & needed) != needed || !has_access_data())
         {
             throw std::runtime_error("TTD exception queries need a trace recorded with execute and host write events");

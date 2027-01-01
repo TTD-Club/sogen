@@ -25,7 +25,8 @@ namespace sogen::ttd
         // Report host writes whose bytes differ from the recording instead of taking the recorded bytes.
         bool strict{false};
         uint64_t seek{};
-        uint64_t checkpoint_interval{500000};
+        bool light{false};
+        std::optional<uint64_t> checkpoint_interval{};
         uint64_t max_instructions{};
         uint64_t virtual_clock_rate{100'000'000};
         uint64_t max_virtual_seconds{};

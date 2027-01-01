@@ -429,8 +429,12 @@ namespace sogen
                 add_output("--network-pcap", options.network_pcap_path);
                 add_output("--stdout", options.stdout_path);
                 add_output("--ttd-record", options.ttd.record);
-                arguments.insert(arguments.end(), {"--report-format", options.report_format, "--ttd-checkpoint-interval",
-                                                   std::to_string(options.ttd.checkpoint_interval)});
+                arguments.insert(arguments.end(), {"--report-format", options.report_format});
+                add_flag("--ttd-light", options.ttd.light);
+                if (options.ttd.checkpoint_interval)
+                {
+                    arguments.insert(arguments.end(), {"--ttd-checkpoint-interval", std::to_string(*options.ttd.checkpoint_interval)});
+                }
                 if (options.ttd.max_instructions)
                 {
                     arguments.insert(arguments.end(), {"--ttd-max-instructions", std::to_string(options.ttd.max_instructions)});
