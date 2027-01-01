@@ -276,6 +276,8 @@ namespace sogen::ttd
         std::vector<thread_stack> thread_stacks_{};
         // Per checkpoint, where the memory manager's state begins in it (the checkpoint memory section).
         std::vector<uint64_t> checkpoint_memory_offsets_{};
+        // Per checkpoint of a light recording, the size of the section view manager's state (the section memory section).
+        std::vector<uint64_t> checkpoint_section_sizes_{};
         // Exact event and memory-map progress captured in each checkpoint state.
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         external_states external_states_{};
@@ -328,7 +330,7 @@ namespace sogen::ttd
 
         // Entry k: as base_states_.
         std::vector<page_checkpoint_base> page_bases_{};
-        page_checkpoint_base current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory = {});
+        page_checkpoint_base current_page_base(windows_emulator::state_layout& layout, const std::function<void()>& capture_memory = {});
         // The size of written_pages_, after which every page is entered again.
         size_t begin_written_pages();
         // The addresses of the committed pages that guest or host writes or mapping changes touched since `base`.
@@ -437,6 +439,11 @@ namespace sogen::ttd
         uint64_t next_event_number() const
         {
             return first_number_ + verified_events_;
+        }
+
+        recordable_ui_backend::replay_position position() const
+        {
+            return {.step = emu_.get_executed_instructions(), .event_number = next_event_number()};
         }
 
         uint64_t substituted_inputs() const

@@ -682,7 +682,7 @@ namespace sogen::ttd
             try
             {
                 replay_verifier verifier(win_emu, recorded, from, strict);
-                const auto clock = [&verifier] { return verifier.next_event_number(); };
+                const auto clock = [&verifier] { return verifier.position(); };
                 std::optional<ui_replay> ui{};
                 if (from_checkpoint)
                 {
@@ -690,7 +690,7 @@ namespace sogen::ttd
                 }
                 else
                 {
-                    ui.emplace(win_emu, recorded.ui_inputs(), ui_replay::after_events{verifier.next_event_number()}, clock);
+                    ui.emplace(win_emu, recorded.ui_inputs(), clock);
                 }
                 // Keyframes captured on the way read only the memory the replay changed since the previous one.
                 std::vector<uint64_t> written_pages{};
@@ -958,8 +958,7 @@ namespace sogen::ttd
         try
         {
             replay_verifier verifier(win_emu, recorded, from);
-            const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from),
-                               [&verifier] { return verifier.next_event_number(); });
+            const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from), [&verifier] { return verifier.position(); });
             recorder replay_recorder(win_emu, path, access_mask, recorded.manifest(), &recorded);
             verifier.share_with(replay_recorder);
             const auto reached = run_intervals(win_emu, recorded, position, checkpoints, [&] {
@@ -1018,7 +1017,7 @@ namespace sogen::ttd
         try
         {
             replay_verifier verifier(win_emu, recorded, start, strict);
-            const ui_replay ui(win_emu, recorded.ui_inputs(), 0, [&verifier] { return verifier.next_event_number(); });
+            const ui_replay ui(win_emu, recorded.ui_inputs(), 0, [&verifier] { return verifier.position(); });
             const auto reached = run_intervals(win_emu, recorded, end, {}, {}, control);
             verifier.finish();
             if (!reached)

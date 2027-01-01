@@ -110,7 +110,7 @@ namespace sogen::ttd
     class not_indexed_error : public std::runtime_error
     {
       public:
-        explicit not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing);
+        explicit not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing, std::string_view reason = {});
 
         // The first and last position of each range whose events are missing.
         const std::vector<std::pair<uint64_t, uint64_t>>& missing() const
@@ -662,6 +662,7 @@ namespace sogen::ttd
         bool has_section_views_{};
         // Per checkpoint, where the memory manager's state begins in its decoded state; empty for traces without it.
         std::vector<uint64_t> checkpoint_memory_offsets_{};
+        std::vector<uint64_t> checkpoint_section_sizes_{};
         // Per checkpoint, whether it is a page checkpoint; empty for traces without any.
         std::vector<bool> page_checkpoints_{};
         // The registry hives section as stored (compressed); empty for traces without it.
@@ -705,6 +706,11 @@ namespace sogen::ttd
         std::vector<std::optional<uint8_t>> memory_from_checkpoint(uint64_t position, uint64_t address, uint64_t size,
                                                                    const operation_control& control);
 
+        // The bytes [offset, offset + size) of section memory `storage` at the checkpoint at `checkpoint_step`; null if it
+        // has no such section memory.
+        std::optional<std::vector<std::optional<uint8_t>>> section_memory_at(uint64_t checkpoint_step, uint64_t storage, uint64_t offset,
+                                                                             uint64_t size);
+
         // The committed memory of a checkpoint: by address, each range's length and its offset in the state
         // (no_contents for MMIO, whose contents are not saved).
         struct checkpoint_memory
@@ -719,10 +725,12 @@ namespace sogen::ttd
         std::vector<std::pair<uint64_t, std::shared_ptr<const checkpoint_memory>>> checkpoint_memory_cache_{};
         std::shared_ptr<const checkpoint_memory> checkpoint_memory_at(uint64_t index);
         // Fills the bytes of `value` (at `address`, `position`) that no access showed from the memory of the checkpoint
-        // the position replays from, where nothing remapped them between it and `boundary`.
-        void fill_from_checkpoint(uint64_t position, uint64_t address, uint64_t boundary, std::vector<std::optional<uint8_t>>& value);
+        // the position replays from, where nothing remapped them since.
+        void fill_from_checkpoint(uint64_t position, uint64_t address, std::vector<std::optional<uint8_t>>& value);
         // Whether a mapping change covering `address` came after event `after_number` and before event `through_number`.
         bool remapped(uint64_t address, uint64_t after_number, uint64_t through_number) const;
+        // The mapping changes after the state of the checkpoint at `checkpoint_step`, up to `position`.
+        std::span<const mapping_change> mapping_changes_since(uint64_t checkpoint_step, uint64_t position);
         std::shared_ptr<view_engine> view_engine_{};
         // The last decoded snapshot base: its index and registers.
         std::optional<std::pair<uint64_t, std::vector<std::byte>>> register_base_cache_{};

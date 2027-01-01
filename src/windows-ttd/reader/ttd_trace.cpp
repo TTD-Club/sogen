@@ -564,6 +564,14 @@ namespace sogen::ttd
                 }
                 checkpoint_memory_offsets_ = decode_checkpoint_memory_offsets(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::checkpoint_section_memory)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                checkpoint_section_sizes_ = decode_checkpoint_memory_offsets(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::page_checkpoints)
             {
                 if (!fits(section.offset, section.size, 1))
@@ -841,8 +849,9 @@ namespace sogen::ttd
                 throw std::runtime_error("Invalid TTD thread switch");
             }
         }
-        if (this->light() && (access_mask_ != static_cast<uint64_t>(access_kind::host_write) ||
-                              checkpoints_.back().step != metadata_.instruction_count || written_pages_.size() + 1 != checkpoints_.size()))
+        if (this->light() &&
+            (access_mask_ != static_cast<uint64_t>(access_kind::host_write) || checkpoints_.back().step != metadata_.instruction_count ||
+             written_pages_.size() + 1 != checkpoints_.size() || checkpoint_section_sizes_.size() != checkpoints_.size()))
         {
             throw std::runtime_error("Invalid light TTD trace");
         }
@@ -1885,9 +1894,10 @@ namespace sogen::ttd
         return step ? first_event_after(step - 1) : 0;
     }
 
-    not_indexed_error::not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing)
+    not_indexed_error::not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing, const std::string_view reason)
         : std::runtime_error([&] {
               std::ostringstream message{};
+              message << reason;
               message << "This light TTD trace does not hold the guest's accesses at positions";
               for (const auto& [first, last] : missing)
               {
@@ -2390,6 +2400,25 @@ namespace sogen::ttd
                                .first_event = other.event_number,
                                .end_event = other.unmap_event_number});
         }
+        if (this->light())
+        {
+            // The position is a checkpoint, which has the section's bytes, unless the host changed them right after it.
+            auto value = section_memory_at(position, view.storage, first, size);
+            const auto end_number = first_event_after(position);
+            for (auto number = first_event_after_state(position); value && number < end_number; ++number)
+            {
+                const auto event = event_at(number);
+                if (std::ranges::any_of(
+                        aliases, [&](const memory_alias& alias) { return overlaps(event.address, event.size, alias.address, alias.size); }))
+                {
+                    value.reset();
+                }
+            }
+            if (value)
+            {
+                return *std::move(value);
+            }
+        }
         require_events(all_access_kinds);
         // An execute event has the bytes the backend ran, which it may have translated before a write through another view.
         return memory_from_aliases(position, aliases, size, all_access_kinds & ~static_cast<uint64_t>(access_kind::execute), false,
@@ -2402,8 +2431,7 @@ namespace sogen::ttd
         std::vector<std::optional<uint8_t>> value(static_cast<size_t>(size));
         const auto last = last_byte(address, size);
         const auto checkpoint_step = checkpoint_step_for(position);
-        // As in fill_from_checkpoint: the checkpoint's own events came before it, a mapping change numbered like an
-        // event came before that event, and one numbered like the first event after the position counts as before it.
+        // The checkpoint's own events came before it, and a mapping change numbered like an event came before that event.
         const auto after = first_event_after_state(checkpoint_step);
         const auto boundary = first_event_after(position);
 
@@ -2415,17 +2443,16 @@ namespace sogen::ttd
         std::vector<std::optional<uint64_t>> remapped_at(value.size());
         auto unsettled = value.size();
 
-        for (auto change = std::ranges::lower_bound(mapping_changes_, after, {}, &mapping_change::event_number);
-             change != mapping_changes_.end() && change->event_number <= boundary; ++change)
+        for (const auto& change : mapping_changes_since(checkpoint_step, position))
         {
-            if (!overlaps(change->address, change->size, address, size))
+            if (!overlaps(change.address, change.size, address, size))
             {
                 continue;
             }
-            const auto change_last = change->address + (change->size - 1);
-            for (auto byte = std::max(change->address, address); byte <= std::min(change_last, last); ++byte)
+            const auto change_last = change.address + (change.size - 1);
+            for (auto byte = std::max(change.address, address); byte <= std::min(change_last, last); ++byte)
             {
-                remapped_at[static_cast<size_t>(byte - address)] = change->event_number;
+                remapped_at[static_cast<size_t>(byte - address)] = change.event_number;
             }
         }
 
@@ -2597,13 +2624,17 @@ namespace sogen::ttd
     std::vector<std::optional<uint8_t>> trace::memory_from_accesses(const uint64_t position, const uint64_t address, const uint64_t size,
                                                                     const operation_control& control)
     {
-        require_events(all_access_kinds);
+        if (this->light())
+        {
+            throw not_indexed_error({{start_position() + 1, metadata_.instruction_count}},
+                                    "No checkpoint holds this memory, only accesses show it. ");
+        }
         const memory_alias alias{.address = address, .size = size, .end_event = metadata_.event_count};
         auto value = memory_from_aliases(position, std::span(&alias, 1), size, all_access_kinds, true, control);
         // What no access shows is what the checkpoint the position replays from holds, unless remapped since.
         if (!checkpoint_memory_offsets_.empty() && std::ranges::any_of(value, [](const auto& byte) { return !byte; }))
         {
-            fill_from_checkpoint(position, address, first_event_after(position), value);
+            fill_from_checkpoint(position, address, value);
         }
         return value;
     }
@@ -2916,6 +2947,79 @@ namespace sogen::ttd
                 ranges.emplace(range.address, std::pair{range.length, static_cast<size_t>(contents.data() - data.data())});
             }
             return ranges;
+        }
+
+        // The bytes [offset, offset + size) of section memory `storage`, from the section view manager's part of a state
+        // (section_view_manager::serialize): the next storage id, then each storage's id, reference count, file identity if
+        // it has one, file name, stamp, size, and its blocks that are not zero.
+        std::optional<std::vector<std::optional<uint8_t>>> read_section_memory(const std::span<const std::byte> data,
+                                                                               const uint64_t storage, const uint64_t offset,
+                                                                               const uint64_t size)
+        {
+            constexpr uint64_t block_size = 0x10000;
+            constexpr uint64_t name_char_size = 2;
+            constexpr uint64_t file_number_size = 16;
+            state_fields fields{.data = data};
+            const auto skip_name = [&] {
+                const auto length = fields.u64();
+                if (length > data.size() / name_char_size)
+                {
+                    throw std::runtime_error("Invalid TTD checkpoint section memory");
+                }
+                (void)fields.field(length * name_char_size);
+            };
+            (void)fields.u64();
+            for (auto count = fields.u64(); count; --count)
+            {
+                const auto id = fields.u64();
+                (void)fields.field(sizeof(uint32_t));
+                if (fields.u8())
+                {
+                    skip_name();
+                    (void)fields.field(file_number_size);
+                }
+                skip_name();
+                (void)fields.u64();
+                (void)fields.u64();
+                const auto storage_size = fields.u64();
+                const auto block_count = fields.u64();
+                if (block_count > data.size() / sizeof(uint64_t))
+                {
+                    throw std::runtime_error("Invalid TTD checkpoint section memory");
+                }
+                const auto blocks = fields.field(block_count * sizeof(uint64_t));
+
+                std::vector<std::optional<uint8_t>> value{};
+                if (id == storage)
+                {
+                    value.resize(static_cast<size_t>(size));
+                    const auto known = offset < storage_size ? std::min(size, storage_size - offset) : 0;
+                    std::fill_n(value.begin(), static_cast<size_t>(known), uint8_t{0});
+                }
+                for (size_t i = 0; i < block_count; ++i)
+                {
+                    uint64_t block{};
+                    memcpy(&block, blocks.data() + (i * sizeof(block)), sizeof(block));
+                    if (block >= storage_size)
+                    {
+                        throw std::runtime_error("Invalid TTD checkpoint section memory");
+                    }
+                    const auto contents = fields.field(std::min(block_size, storage_size - block));
+                    if (id != storage)
+                    {
+                        continue;
+                    }
+                    for (auto byte = std::max(block, offset); byte < std::min(block + contents.size(), offset + size); ++byte)
+                    {
+                        value[static_cast<size_t>(byte - offset)] = static_cast<uint8_t>(contents[static_cast<size_t>(byte - block)]);
+                    }
+                }
+                if (id == storage)
+                {
+                    return value;
+                }
+            }
+            return std::nullopt;
         }
 
         // Where a page's contents are, null for a page of zeros.
@@ -3312,21 +3416,29 @@ namespace sogen::ttd
         return memory;
     }
 
-    void trace::fill_from_checkpoint(const uint64_t position, const uint64_t address, const uint64_t boundary,
-                                     std::vector<std::optional<uint8_t>>& value)
+    std::optional<std::vector<std::optional<uint8_t>>> trace::section_memory_at(const uint64_t checkpoint_step, const uint64_t storage,
+                                                                                const uint64_t offset, const uint64_t size)
+    {
+        const auto index = checkpoint_index(checkpoint_step);
+        const auto state = checkpoint_state_at(index);
+        const auto section_size = checkpoint_section_sizes_.at(static_cast<size_t>(index));
+        if (section_size > state->size())
+        {
+            throw std::runtime_error("Invalid TTD checkpoint section memory");
+        }
+        return read_section_memory(std::span(*state).last(static_cast<size_t>(section_size)), storage, offset, size);
+    }
+
+    void trace::fill_from_checkpoint(const uint64_t position, const uint64_t address, std::vector<std::optional<uint8_t>>& value)
     {
         const auto checkpoint_step = checkpoint_step_for(position);
         const auto memory = checkpoint_memory_at(checkpoint_index(checkpoint_step));
-        // The events of the checkpoint's instructions came before it; a mapping change numbered like the first event
-        // after it may have come either side, so it counts as after.
-        const auto after = first_event_after_state(checkpoint_step);
         std::vector<std::pair<uint64_t, uint64_t>> remapped_ranges{};
-        for (auto change = std::ranges::lower_bound(mapping_changes_, after, {}, &mapping_change::event_number);
-             change != mapping_changes_.end() && change->event_number <= boundary; ++change)
+        for (const auto& change : mapping_changes_since(checkpoint_step, position))
         {
-            if (overlaps(change->address, change->size, address, value.size()))
+            if (overlaps(change.address, change.size, address, value.size()))
             {
-                remapped_ranges.emplace_back(change->address, change->size);
+                remapped_ranges.emplace_back(change.address, change.size);
             }
         }
         for (size_t index = 0; index < value.size(); ++index)
@@ -3420,6 +3532,21 @@ namespace sogen::ttd
             }
         }
         return false;
+    }
+
+    std::span<const mapping_change> trace::mapping_changes_since(const uint64_t checkpoint_step, const uint64_t position)
+    {
+        const auto state = checkpoint_boundary(checkpoint_step);
+        // Without the count at the checkpoint, a change numbered like the first event after it counts as after it.
+        const auto first =
+            state ? mapping_changes_.begin() + static_cast<ptrdiff_t>(state->mapping_change_count)
+                  : std::ranges::lower_bound(mapping_changes_, first_event_after_state(checkpoint_step), {}, &mapping_change::event_number);
+        const auto boundary = first_event_after(position);
+        // Events can be far apart, so the number alone does not tell that a change came by the position.
+        const auto last = std::partition_point(first, mapping_changes_.end(), [&](const mapping_change& change) {
+            return change.event_number <= boundary && change.step <= position;
+        });
+        return {first, last};
     }
 
     event_read_ahead::event_read_ahead(trace& recorded, const uint64_t first, const uint64_t last)

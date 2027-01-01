@@ -490,8 +490,11 @@ answers it. Event numbers count host writes only. `Trace.written_pages(interval)
 wrote to between two checkpoints.
 
 Light recordings have format version 11, which older builds refuse: version 10 with host writes as the only events, a
-checkpoint at the end, and the written pages section (type 32). That is a zstd frame of varints: the interval count, then
-per interval the page count and the page number deltas.
+checkpoint at the end, and two more sections, both zstd frames of varints:
+
+- Written pages (type 32): the interval count, then per interval the page count and the page number deltas.
+- Checkpoint section memory (type 33): the checkpoint count, then per checkpoint the size of the section view state its
+  decoded state ends with. `memory_at` reads shared memory from it.
 
 ## Format v10
 

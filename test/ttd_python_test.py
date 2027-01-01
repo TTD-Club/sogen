@@ -290,8 +290,8 @@ def main() -> None:
 
         # A light recording leaves out the guest's accesses but nothing else, and its replay gives them back.
         def record_small(name: str, **options):
-            return ttd.record(ttd.create_emulator(sample, **settings), str(pathlib.Path(directory) / name),
-                              checkpoint_interval=1000000, **options)
+            return ttd.record(ttd.create_emulator(sample, headless=True, **settings), str(pathlib.Path(directory) / name),
+                              **{"checkpoint_interval": 1000000, **options})
 
         with record_small("full.sogttd") as full, record_small("light.sogttd", light=True) as light:
             assert light.light and not full.light
@@ -320,10 +320,41 @@ def main() -> None:
                     continue
                 raise AssertionError("A light recording answered a query that needs the guest's accesses")
 
-            with ttd.Replay(light, ttd.create_emulator(sample, **settings), strict=True).record_range(
+            with ttd.Replay(light, ttd.create_emulator(sample, headless=True, **settings), strict=True).record_range(
                     0, light.instruction_count, str(pathlib.Path(directory) / "light-rebuilt.sogttd")) as rebuilt:
                 assert rebuilt.event_count == full.event_count
                 assert ttd.first_difference(full, rebuilt) is None
+
+        # At its checkpoints, a light recording shows the memory a replay has there, also where memory was mapped around
+        # the checkpoint without a host write in between.
+        with record_small("light-start.sogttd", light=True, checkpoint_interval=200000, max_instructions=600000) as light:
+            light_replay = ttd.Replay(light, ttd.create_emulator(sample, headless=True, **settings))
+            for position in light.checkpoints[1:]:
+                light_replay.seek(position)
+                for region in light.memory_regions_at(position):
+                    for first_byte in (region.address, region.address + region.size - 16):
+                        try:
+                            shown = light.memory_at(position, first_byte, 16)
+                        except ttd.NotIndexedError:
+                            continue
+                        if None not in shown:
+                            replayed = light_replay.emulator.read_memory(first_byte, 16)
+                            assert bytes(shown) == replayed, (position, hex(first_byte))
+            del light_replay
+
+        # The same for a section whose bytes changed through another view.
+        view_emulator = ttd.create_emulator(sample, headless=True, **settings)
+        ttd.Replay(trace, view_emulator).seek(stores[1].position)
+        with ttd.record(view_emulator, str(pathlib.Path(directory) / "light-views.sogttd"), light=True, checkpoint_interval=5,
+                        max_instructions=stores[6].position - stores[1].position) as light:
+            light_replay = ttd.Replay(light, view_emulator)
+            for position in light.checkpoints:
+                light_replay.seek(position)
+                for offset in view_offsets:
+                    shown = light.memory_at(position, watched + offset, 8)
+                    assert bytes(shown) == view_emulator.read_memory(watched + offset, 8), (position, hex(offset), shown)
+            del light_replay
+        del view_emulator
 
         # The manifest says how a trace was recorded; tools/ttd_format.py reads the same entries.
         manifest = trace.manifest
@@ -670,6 +701,25 @@ def main() -> None:
             else:
                 raise AssertionError("A replay without a recordable UI accepted a trace with window input")
             del ui_replay
+
+        # A light recording has no events between the sample's polls for messages, and a replay still delivers the input at
+        # the poll it arrived at.
+        polling_emulator = ttd.create_emulator(sample, headless=True, **settings)
+        polls = []
+
+        def inject_at_poll(_, name):
+            if name == "NtUserPeekMessage":
+                polls.append(name)
+                if len(polls) == 10:
+                    ttd.inject_ui_event(polling_emulator, window, WM_APP, UI_VALUE)
+
+        polling_emulator.callbacks.on_syscall = inject_at_poll
+        with ttd.record(polling_emulator, str(pathlib.Path(directory) / "light-ui.sogttd"), light=True) as light:
+            assert len(light.ui_inputs) == 1 and len(polls) < 20, (light.ui_inputs, len(polls))
+            with ttd.Replay(light, ttd.create_emulator(sample, headless=True, **settings)).record_range(
+                    0, light.instruction_count, str(pathlib.Path(directory) / "light-ui-rebuilt.sogttd"), kinds=ttd.HOST_WRITE) as rebuilt:
+                assert [i.position for i in rebuilt.ui_inputs] == [i.position for i in light.ui_inputs]
+        del polling_emulator
         verified = run("--ttd-replay", ui_trace, "--ttd-verify-checkpoints", *emulator_args, sample)
         assert " differs " not in verified and " not reached" not in verified, verified
         # The CLI's replay scans deliver the recorded window input too, and run on recorded forks.

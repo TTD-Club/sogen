@@ -91,10 +91,16 @@ namespace sogen::ttd
         }
         // The clock is read for every input: events one input causes (its host writes) come before the next input of
         // the same pump in the recording.
-        while (this->next_replay_input_ < this->replay_inputs_.size() &&
-               this->replay_inputs_[this->next_replay_input_].event_number <= this->replay_clock_())
+        while (this->next_replay_input_ < this->replay_inputs_.size())
         {
-            const auto& input = this->replay_inputs_[this->next_replay_input_++];
+            const auto& input = this->replay_inputs_[this->next_replay_input_];
+            const auto reached = this->replay_clock_();
+            // Many pumps can pass between two events, above all in a light trace.
+            if (input.step > reached.step || input.event_number > reached.event_number)
+            {
+                break;
+            }
+            ++this->next_replay_input_;
             this->deliver({.window = input.window, .message = input.message, .wParam = input.wparam, .lParam = input.lparam});
         }
     }
@@ -171,13 +177,14 @@ namespace sogen::ttd
         this->start(win_emu, inputs, static_cast<size_t>(first - inputs.begin()), std::move(clock));
     }
 
-    ui_replay::ui_replay(windows_emulator& win_emu, const std::span<const ui_input_entry> inputs, const after_events start,
-                         recordable_ui_backend::replay_clock clock)
+    ui_replay::ui_replay(windows_emulator& win_emu, const std::span<const ui_input_entry> inputs, recordable_ui_backend::replay_clock clock)
     {
-        // A budgeted start() returns at its target without pumping window input, so an input recorded after exactly
-        // start.count events was not delivered yet.
-        const auto first =
-            std::ranges::partition_point(inputs, [&](const ui_input_entry& input) { return input.event_number < start.count; });
+        // A budgeted start() returns at its target without pumping window input, so an input recorded at exactly this
+        // position was not delivered yet.
+        const auto start = clock();
+        const auto first = std::ranges::partition_point(inputs, [&](const ui_input_entry& input) {
+            return std::pair(input.step, input.event_number) < std::pair(start.step, start.event_number);
+        });
         this->start(win_emu, inputs, static_cast<size_t>(first - inputs.begin()), std::move(clock));
     }
 

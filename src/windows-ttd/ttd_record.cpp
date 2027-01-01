@@ -1706,10 +1706,11 @@ namespace sogen::ttd
         }
     }
 
-    recorder::page_checkpoint_base recorder::current_page_base(size_t& memory_offset, const std::function<void()>& capture_memory)
+    recorder::page_checkpoint_base recorder::current_page_base(windows_emulator::state_layout& layout,
+                                                               const std::function<void()>& capture_memory)
     {
         utils::buffer_serializer serializer{};
-        emu_.serialize_without_memory_contents(serializer, memory_offset, capture_memory);
+        emu_.serialize_without_memory_contents(serializer, layout, capture_memory);
         return {.objects = std::make_shared<const std::vector<std::byte>>(serializer.move_buffer()),
                 .written_pages = begin_written_pages(),
                 .mapping_changes = mapping_changes_.size()};
@@ -1779,14 +1780,15 @@ namespace sogen::ttd
         const auto [level, distance] = checkpoint_level(index, checkpoints_per_level, checkpoint_levels);
         auto pages = changed_pages(page_bases_[level]);
         std::vector<std::byte> contents(pages.size() * page_size);
-        size_t memory_offset{};
-        auto current = current_page_base(memory_offset, [&] {
+        windows_emulator::state_layout layout{};
+        auto current = current_page_base(layout, [&] {
             for (size_t i = 0; i < pages.size(); ++i)
             {
                 emu_.memory.read_memory(pages[i], contents.data() + (i * page_size), page_size);
             }
         });
-        checkpoint_memory_offsets_.push_back(memory_offset);
+        checkpoint_memory_offsets_.push_back(layout.memory);
+        checkpoint_section_sizes_.push_back(current.objects->size() - layout.section_views);
 
         std::vector<bulk_block> between{};
         if (distance <= bulk_reference_span)
@@ -1838,14 +1840,13 @@ namespace sogen::ttd
         }
         // A released state returns its allocation to the pool, which keeps a couple.
         constexpr size_t kept_allocations = 2;
-        size_t memory_offset{};
-        std::pair<size_t, size_t> memory_contents_range{};
-        auto owned = std::make_unique<std::vector<std::byte>>(
-            snapshot::create_emulator_state(emu_, expected_size, std::move(storage), memory_offset, memory_contents_range));
+        windows_emulator::state_layout layout{};
+        auto owned =
+            std::make_unique<std::vector<std::byte>>(snapshot::create_emulator_state(emu_, expected_size, std::move(storage), layout));
         std::optional<page_checkpoint_base> initial_page_base{};
         if (page_checkpoints_)
         {
-            const auto [contents_begin, contents_end] = memory_contents_range;
+            const auto [contents_begin, contents_end] = layout.memory_contents;
             if (contents_begin > contents_end || contents_end > owned->size())
             {
                 throw std::runtime_error("Initial TTD checkpoint memory range is invalid");
@@ -1857,7 +1858,8 @@ namespace sogen::ttd
             initial_page_base = {
                 .objects = std::move(objects), .written_pages = begin_written_pages(), .mapping_changes = mapping_changes_.size()};
         }
-        checkpoint_memory_offsets_.push_back(memory_offset);
+        checkpoint_memory_offsets_.push_back(layout.memory);
+        checkpoint_section_sizes_.push_back(owned->size() - layout.section_views);
         const std::shared_ptr<const std::vector<std::byte>> state(owned.release(), [pool = state_pool_](std::vector<std::byte>* released) {
             const std::unique_ptr<std::vector<std::byte>> freed(released);
             const std::lock_guard lock{pool->mutex};
@@ -2085,6 +2087,7 @@ namespace sogen::ttd
         const auto memory_offsets = encode_checkpoint_memory_offsets(checkpoint_memory_offsets_);
         const auto page_checkpoints = encode_page_checkpoint_indices(page_checkpoint_indices_);
         const auto written_pages = encode_written_pages(interval_written_pages_);
+        const auto section_sizes = encode_checkpoint_memory_offsets(checkpoint_section_sizes_);
         const auto network_events = encode_native_network_records(network_events_);
         const auto external_writes = encode_external_write_events(external_write_events_);
         const auto windows_inputs = encode_windows_replay_inputs(windows_replay_inputs_);
@@ -2149,6 +2152,8 @@ namespace sogen::ttd
         {
             sections.push_back(
                 {.type = section_type::written_pages, .offset = append_to_file(written_pages), .size = written_pages.size()});
+            sections.push_back(
+                {.type = section_type::checkpoint_section_memory, .offset = append_to_file(section_sizes), .size = section_sizes.size()});
         }
         header_.section_count = sections.size();
         header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));

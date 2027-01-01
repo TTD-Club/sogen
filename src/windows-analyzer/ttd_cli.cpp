@@ -364,7 +364,7 @@ namespace sogen::ttd
                 snapshot::load_emulator_state(win_emu, *origin.state);
                 replay_verifier verifier(win_emu, recorded, origin.step, options.strict);
                 const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(origin.step),
-                                   [&verifier] { return verifier.next_event_number(); });
+                                   [&verifier] { return verifier.position(); });
                 win_emu.start(static_cast<size_t>(target.step - origin.step));
                 try
                 {
