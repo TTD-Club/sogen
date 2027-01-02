@@ -28,8 +28,7 @@ namespace sogen
             return !root_stat || is_directory(*root_stat);
         }
 
-        // Folders above a mount, replaced files and fallback folders have no file of their own, so their stable file ID comes
-        // from their path.
+        // Folders above a mount and replaced files have no file of their own, so their stable file ID comes from their path.
         uint64_t path_file_id(const windows_path& path)
         {
             uint64_t hash = 0xcbf29ce484222325;
@@ -223,9 +222,25 @@ namespace sogen
         this->replacement_ = std::move(replacement);
     }
 
-    void file_system::set_folder_fallback(std::function<bool(const windows_path&)> fallback)
+    void file_system::set_open_fallback(std::function<bool(const windows_path&)> fallback)
     {
-        this->folder_fallback_ = std::move(fallback);
+        this->open_fallback_ = std::move(fallback);
+    }
+
+    bool file_system::has_open_fallback(const windows_path& path) const
+    {
+        return this->open_fallback_ && this->open_fallback_(path);
+    }
+
+    std::unique_ptr<i_file> file_system::open_stand_in(const windows_path& path) const
+    {
+        if (auto existing = this->open_read(path); existing.file)
+        {
+            return std::move(existing.file);
+        }
+
+        const auto nothing = std::make_shared<const std::vector<std::byte>>();
+        return std::make_unique<memory_file>(nothing, this->describe_replacement(path, nothing));
     }
 
     file_contents file_system::find_replacement(const windows_path& path) const
@@ -254,15 +269,7 @@ namespace sogen
             return this->describe_replacement(path, contents);
         }
 
-        auto info = this->stat_mounted(path);
-        if (!info && this->folder_fallback_ && this->folder_fallback_(path))
-        {
-            info.emplace();
-            info->st_mode = S_IFDIR | 0755;
-            info->st_nlink = 1;
-            info->st_ino = path_file_id(path.lexically_normal());
-        }
-        return info;
+        return this->stat_mounted(path);
     }
 
     std::optional<struct compat_stat> file_system::stat_mounted(const windows_path& path) const

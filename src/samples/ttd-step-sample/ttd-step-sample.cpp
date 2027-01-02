@@ -233,8 +233,8 @@ namespace
         return last == 0x5EC7000000000005;
     }
 
-    // Live host input: ttd-input.txt next to the executable exists only when a test creates it.
-    void read_input_attributes()
+    // ttd-input.txt next to the executable, which exists only when a test creates it. Empty if the path is too long.
+    std::array<char, MAX_PATH> input_path()
     {
         std::array<char, MAX_PATH> path{};
         const auto length = GetModuleFileNameA(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -243,26 +243,38 @@ namespace
         constexpr std::string_view input_name = "ttd-input.txt";
         if (directory.size() + input_name.size() >= path.size())
         {
-            return;
+            return {};
         }
         memcpy(path.data() + directory.size(), input_name.data(), input_name.size());
         path[directory.size() + input_name.size()] = 0;
-        ttd_input_attributes = GetFileAttributesA(path.data());
+        return path;
     }
 
-    // Without FILE_DIRECTORY_FILE, as CreateFile opens every folder. The handle stays open while a DLL is loaded, whose
-    // file gets the next handle.
-    int load_library_beside_open_folder()
+    // Live host input.
+    void read_input_attributes()
     {
-        auto* const folder = CreateFileA("C:\\Windows", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (folder == INVALID_HANDLE_VALUE)
+        ttd_input_attributes = GetFileAttributesA(input_path().data());
+    }
+
+    // Opens a folder, without FILE_DIRECTORY_FILE as CreateFile opens every folder, and the input file. Both stay open while
+    // a DLL is loaded, whose file gets the next handle.
+    int load_library_beside_open_files()
+    {
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        auto* const folder =
+            CreateFileA("C:\\Windows", FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        auto* const file = CreateFileA(input_path().data(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (folder == INVALID_HANDLE_VALUE || file == INVALID_HANDLE_VALUE)
         {
             return 13;
         }
         const auto* const library = LoadLibraryA("version.dll");
+        std::array<char, 3> text{};
+        DWORD size{};
+        const auto read = ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &size, nullptr);
+        CloseHandle(file);
         CloseHandle(folder);
-        return library ? 0 : 14;
+        return library && read && std::string_view(text.data(), size) == "ttd" ? 0 : 14;
     }
 
     // Window input arrives between instruction slices; each Sleep gives the emulator a chance to deliver it.
@@ -313,9 +325,9 @@ int main(const int argc, char** argv)
         Sleep(5000);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "ttd-folder") == 0)
+    if (argc > 1 && std::strcmp(argv[1], "ttd-open-files") == 0)
     {
-        return load_library_beside_open_folder();
+        return load_library_beside_open_files();
     }
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* illegal = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

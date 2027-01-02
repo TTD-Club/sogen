@@ -3216,7 +3216,7 @@ namespace sogen
 
         // Windows opens such a reparse point only as itself (FILE_OPEN_REPARSE_POINT); following it fails with
         // STATUS_IO_REPARSE_TAG_NOT_HANDLED (ERROR_CANT_ACCESS_FILE), which CPython's stat retries without following.
-        static NTSTATUS open_host_reparse_point(const syscall_context& c, const emulator_object<handle> file_handle, file f,
+        static NTSTATUS open_host_reparse_point(const syscall_context& c, const emulator_object<handle> file_handle, file& f,
                                                 const std::filesystem::path& host_path, const ULONG create_disposition,
                                                 const ULONG create_options)
         {
@@ -3273,6 +3273,10 @@ namespace sogen
             file_handle.write(c.proc.files.store(std::move(f)));
             return STATUS_SUCCESS;
         }
+
+        // Leaves `f` as it is, except for its host path, if the open fails.
+        static NTSTATUS open_path(const syscall_context& c, emulator_object<handle> file_handle, file& f, const windows_path& path,
+                                  ULONG create_disposition, ULONG create_options);
 
         static NTSTATUS create_file(const syscall_context& c, const emulator_object<handle> file_handle, ACCESS_MASK desired_access,
                                     const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
@@ -3503,6 +3507,22 @@ namespace sogen
 
             f.drive_number = path.get_drive().value() - 'a' + 1;
 
+            const auto status = open_path(c, file_handle, f, path, create_disposition, create_options);
+            auto& file_sys = c.win_emu.file_sys;
+            if (NT_SUCCESS(status) || !file_sys.has_open_fallback(path))
+            {
+                return status;
+            }
+
+            f.handle = (create_options & FILE_NON_DIRECTORY_FILE) ? guest_file{file_sys, path, u"rb", file_sys.open_stand_in(path)}
+                                                                  : guest_file{file_sys, path};
+            file_handle.write(c.proc.files.store(std::move(f)));
+            return STATUS_SUCCESS;
+        }
+
+        static NTSTATUS open_path(const syscall_context& c, const emulator_object<handle> file_handle, file& f, const windows_path& path,
+                                  const ULONG create_disposition, const ULONG create_options)
+        {
             auto& file_sys = c.win_emu.file_sys;
 
             if (file_sys.is_delete_pending(path))
@@ -3524,14 +3544,14 @@ namespace sogen
             if (!std::filesystem::exists(f.host_path, ec) && is_unfollowable_host_reparse_point(c, f.name, f.host_path))
             {
                 auto host_path = f.host_path;
-                return open_host_reparse_point(c, file_handle, std::move(f), host_path, create_disposition, create_options);
+                return open_host_reparse_point(c, file_handle, f, host_path, create_disposition, create_options);
             }
 
             // Opening an existing file or directory must agree with the share modes of its other opens (deleting a
             // file another handle holds without FILE_SHARE_DELETE fails, as it does on Windows).
             if (file_exists && create_disposition != FILE_CREATE)
             {
-                if (const auto status = check_share_access(c.proc, f.host_path, desired_access, share_access); status != STATUS_SUCCESS)
+                if (const auto status = check_share_access(c.proc, f.host_path, f.access_mask, f.share_access); status != STATUS_SUCCESS)
                 {
                     return status;
                 }
@@ -3635,14 +3655,14 @@ namespace sogen
                 f.host_path = file_sys.translate_for_creation(path, f.name);
             }
 
-            std::u16string mode = map_mode(desired_access, create_disposition);
+            std::u16string mode = map_mode(f.access_mask, create_disposition);
 
             if (mode.empty() && create_disposition == FILE_CREATE)
             {
                 mode = u"rb";
             }
 
-            if (mode.empty() && (desired_access & DELETE))
+            if (mode.empty() && (f.access_mask & DELETE))
             {
                 mode = u"rb";
             }
