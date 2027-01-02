@@ -664,6 +664,11 @@ namespace sogen::ttd
         return options.replayed_trace().empty() || !trace(options.replayed_trace()).has_registry_hives();
     }
 
+    std::optional<PEMachineType> recorded_machine(const cli_options& options)
+    {
+        return options.replayed_trace().empty() ? std::nullopt : recorded_application_machine(trace(options.replayed_trace()));
+    }
+
     void prepare_replay(windows_emulator& win_emu, const cli_options& options)
     {
         if (options.replayed_trace().empty())

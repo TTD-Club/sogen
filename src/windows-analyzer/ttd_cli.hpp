@@ -109,6 +109,8 @@ namespace sogen::ttd
 
     // Whether the emulator should load hive files: not for replaying a trace that carries its hives.
     bool needs_hive_files(const cli_options& options);
+    // The recorded application's machine type when replaying a trace that holds it, which then needs no application file.
+    std::optional<PEMachineType> recorded_machine(const cli_options& options);
     void prepare_replay(windows_emulator& win_emu, const cli_options& options);
     replay_result replay(windows_emulator& win_emu, const cli_options& options);
     void record(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted);

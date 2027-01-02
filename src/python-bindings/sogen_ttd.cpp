@@ -492,7 +492,8 @@ namespace sogen::py
             return position == UINT64_MAX ? std::nullopt : std::optional(position);
         }
 
-        sogen_windows_emulator create_ttd_emulator(const nb::object& application, const nb::object& args, const nb::kwargs& kwargs)
+        sogen_windows_emulator create_ttd_emulator(const nb::object& application, const nb::object& args, const ttd_trace* recorded,
+                                                   const nb::kwargs& kwargs)
         {
             for (const auto* forced : {"backend", "use_relative_time"})
             {
@@ -508,10 +509,12 @@ namespace sogen::py
             }
             settings["backend"] = backend_type::unicorn;
             settings["use_relative_time"] = true;
+            const auto make_recordable = [](std::unique_ptr<ui_backend> inner) {
+                return std::unique_ptr<ui_backend>(std::make_unique<ttd::recordable_ui_backend>(std::move(inner)));
+            };
+            const auto machine = recorded ? ttd::recorded_application_machine(recorded->native()) : std::nullopt;
             sogen_windows_emulator emulator(
-                create_application_emulator(application, args, nb::borrow<nb::kwargs>(settings), [](std::unique_ptr<ui_backend> inner) {
-                    return std::unique_ptr<ui_backend>(std::make_unique<ttd::recordable_ui_backend>(std::move(inner)));
-                }));
+                create_application_emulator(application, args, nb::borrow<nb::kwargs>(settings), make_recordable, machine));
             ttd::install_cpuid_overrides(emulator.native());
             return emulator;
         }
@@ -1188,14 +1191,14 @@ namespace sogen::py
         {
             m.def(
                 "create_emulator",
-                [](const nb::object& application, const nb::object& args, const nb::kwargs& kwargs) {
-                    return create_ttd_emulator(application, args, kwargs);
+                [](const nb::object& application, const nb::object& args, const ttd_trace* recorded, const nb::kwargs& kwargs) {
+                    return create_ttd_emulator(application, args, recorded, kwargs);
                 },
-                nb::arg("application"), nb::arg("args") = nb::none(), nb::arg("kwargs"),
+                nb::arg("application"), nb::arg("args") = nb::none(), nb::arg("trace").none() = nb::none(), nb::arg("kwargs"),
                 "A Windows emulator set up for recording and replay: Unicorn, the relative clock, the CPUID results traces "
                 "depend on, and a UI whose window input a recording logs and a replay delivers again (headless=True for no "
-                "window). Accepts the keyword arguments of sogen.windows.create_application except backend and "
-                "use_relative_time.");
+                "window). With the trace it will replay, the application's file need not exist. Accepts the keyword arguments of "
+                "sogen.windows.create_application except backend and use_relative_time.");
 
             m.def(
                 "build_index",

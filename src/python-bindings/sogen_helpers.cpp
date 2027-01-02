@@ -445,11 +445,12 @@ namespace sogen::py
     }
 
     std::unique_ptr<windows_emulator> create_application_emulator(const nb::object& application, const nb::object& args,
-                                                                  const nb::kwargs& kwargs, const ui_wrapper& wrap_ui)
+                                                                  const nb::kwargs& kwargs, const ui_wrapper& wrap_ui,
+                                                                  const std::optional<PEMachineType> known_machine)
     {
         auto app_settings = make_application_settings(application, args, kwargs);
         const auto settings = make_emulator_settings(kwargs);
-        auto machine = create_machine(get_application_machine(settings, app_settings), kwargs);
+        auto machine = create_machine(known_machine ? *known_machine : get_application_machine(settings, app_settings), kwargs);
         return std::make_unique<windows_emulator>(std::move(machine), std::move(app_settings), settings, emulator_callbacks{},
                                                   make_emulator_interfaces(kwargs, settings.network, wrap_ui));
     }

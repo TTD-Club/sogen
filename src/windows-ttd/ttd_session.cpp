@@ -5,6 +5,7 @@
 
 #include <address_utils.hpp>
 #include <utils/finally.hpp>
+#include <utils/string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -387,6 +388,21 @@ namespace sogen::ttd
                                               {"system_dlls", system_dll_fingerprint(win_emu)},
                                               {"build", std::string(build_commit)},
                                           }});
+    }
+
+    std::optional<PEMachineType> recorded_application_machine(const trace& recorded)
+    {
+        // The manifest names the application's host file, the modules their guest paths.
+        const auto file_name = [](const std::string_view path) { return path.substr(path.find_last_of("/\\") + 1); };
+        const auto application = file_name(recorded.manifest_value("executable").value_or(""));
+        const auto modules = recorded.modules();
+        const auto module = std::ranges::find_if(
+            modules, [&](const module_entry& entry) { return utils::string::equals_ignore_case(file_name(entry.path), application); });
+        if (module == modules.end() || module->machine == 0)
+        {
+            return std::nullopt;
+        }
+        return static_cast<PEMachineType>(module->machine);
     }
 
     std::vector<std::string> environment_differences(const trace& recorded, const emulator_settings& settings)
