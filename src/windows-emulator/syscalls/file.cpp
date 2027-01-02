@@ -2608,6 +2608,11 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
+            if (f->is_directory())
+            {
+                return STATUS_INVALID_DEVICE_REQUEST;
+            }
+
             if (f->completion_association && apc_routine)
             {
                 return STATUS_INVALID_PARAMETER;
@@ -4443,7 +4448,10 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            (void)f->handle.flush();
+            if (f->is_file())
+            {
+                (void)f->handle.flush();
+            }
             return STATUS_SUCCESS;
         }
     }
