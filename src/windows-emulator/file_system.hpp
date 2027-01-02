@@ -2,6 +2,7 @@
 #include "std_include.hpp"
 #include "windows_path.hpp"
 #include "filesystem/filesystem_mode.hpp"
+#include "filesystem/memory_file.hpp"
 #include "filesystem/mount_provider.hpp"
 
 namespace sogen
@@ -49,6 +50,8 @@ namespace sogen
         }
     };
 
+    using file_contents = memory_file::contents;
+
     class file_system
     {
       public:
@@ -58,6 +61,10 @@ namespace sogen
 
         void mount(const windows_path& guest_path, std::unique_ptr<mount_provider> provider, filesystem_mode mode = default_mount_mode);
         void map(const windows_path& guest_path, std::filesystem::path host_path, filesystem_mode mode = default_mount_mode);
+
+        // While set, a file it returns contents for is described and opened for reading with them, whether the file exists
+        // or not. Opens for writing still reach the file itself.
+        void set_file_replacement(std::function<file_contents(const windows_path&)> replacement);
 
         std::set<char> list_drives() const;
         uint8_t drive_type(char drive) const;
@@ -124,10 +131,14 @@ namespace sogen
         };
 
         std::optional<resolved_path> resolve(const windows_path& path) const;
+        std::optional<struct compat_stat> stat_mounted(const windows_path& path) const;
+        file_contents find_replacement(const windows_path& path) const;
+        struct compat_stat describe_replacement(const windows_path& path, const file_contents& contents) const;
         std::map<std::u16string, struct compat_stat> folders_above_mounts(const windows_path& directory) const;
 
         std::unordered_map<windows_path, mount_entry> mounts_{};
         std::unordered_map<windows_path, std::weak_ptr<file_state>> open_files_{};
+        std::function<file_contents(const windows_path&)> replacement_{};
 #ifdef OS_WINDOWS
         bool host_passthrough_{false};
 #endif

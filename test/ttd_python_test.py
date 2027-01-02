@@ -619,6 +619,20 @@ def main() -> None:
             assert file_replay.strings() and file_replay.position == file_recording.instruction_count
             del file_replay
 
+            # The trace holds what the guest mapped, so a root without DLLs replays like the recording's own.
+            if "emulation_root" in settings:
+                bare_root = pathlib.Path(directory) / "bare-root"
+                bare_sample = bare_root / input_file.parent.relative_to(settings["emulation_root"]) / guest.name
+                bare_sample.parent.mkdir(parents=True)
+                shutil.copy(input_file.parent / guest.name, bare_sample)
+                shutil.copytree(pathlib.Path(settings["emulation_root"], "registry"), bare_root / "registry")
+                bare_settings = {**settings, "emulation_root": str(bare_root)}
+                bare_replay = ttd.Replay(file_recording, ttd.create_emulator(sample, headless=True, **bare_settings))
+                bare_replay.seek(attributes.position)
+                assert bare_replay.emulator.read_memory(input_address, 4) == attributes.data
+                assert bare_replay.strings() and bare_replay.position == file_recording.instruction_count
+                del bare_replay
+
             # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the
             # replay took from the recording instead of its own results.
             host_writes_trace = str(pathlib.Path(directory) / "host-writes.sogttd")
