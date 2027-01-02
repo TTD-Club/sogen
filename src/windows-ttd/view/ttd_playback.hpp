@@ -36,10 +36,14 @@ namespace sogen::ttd
         // bytes.
         uint64_t unexplained_section_reads() const;
 
+        // How many bytes of section memory run_to_checkpoint found changed the same way. It takes them from the checkpoint.
+        uint64_t unexplained_section_bytes() const;
+
         // Plays forward to a later position. The guest then is as before its next instruction.
         void run_to(uint64_t position);
 
-        // Plays forward to a checkpoint and compares registers and memory with it. Returns what differs, if anything.
+        // Plays forward to a checkpoint and compares registers and memory with it. Returns what differs, if
+        // anything, except for section memory.
         std::optional<std::string> run_to_checkpoint(uint64_t step);
 
         // The guest at the position, for reading its registers and memory.

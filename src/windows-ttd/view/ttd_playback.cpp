@@ -67,6 +67,11 @@ namespace sogen::ttd
             return unexplained_section_reads_;
         }
 
+        uint64_t unexplained_section_bytes() const
+        {
+            return unexplained_section_bytes_;
+        }
+
         void run_to(const uint64_t position)
         {
             if (position > trace_.metadata().instruction_count)
@@ -86,6 +91,10 @@ namespace sogen::ttd
             limit_ = boundary;
             this->run_to_event(boundary->event_number, step);
             limit_.reset();
+            if (trace_.has_checkpoint_section_memory())
+            {
+                this->take_sections_of_checkpoint();
+            }
 
             const auto checkpoint = trace_.checkpoint_pages_for_step(step);
             if (auto difference = this->memory_difference(*checkpoint))
@@ -111,6 +120,7 @@ namespace sogen::ttd
         // Whether the CPU holds the registers of the position.
         bool registers_known_{true};
         uint64_t unexplained_section_reads_{};
+        uint64_t unexplained_section_bytes_{};
         // The checkpoint to stop at: the host can change more before the next event.
         std::optional<checkpoint_state_boundary> limit_{};
         std::unique_ptr<x86_64_emulator> comparison_cpu_{};
@@ -156,11 +166,19 @@ namespace sogen::ttd
             }
             memory_.apply_changes();
 
+            if (trace_.has_checkpoint_section_memory())
+            {
+                this->load_sections(step);
+            }
             for (const auto& [address, size, shared_with_host] : memory_.committed_ranges())
             {
                 if (shared_with_host)
                 {
-                    // A checkpoint does not have this memory. What no access shows stays zero.
+                    if (trace_.has_checkpoint_section_memory() && memory_.is_section_view(address))
+                    {
+                        continue;
+                    }
+                    // The checkpoint does not have this memory. What no access shows stays zero.
                     std::vector<uint8_t> contents{};
                     contents.reserve(static_cast<size_t>(size));
                     for (const auto value : trace_.memory_at(step, address, size))
@@ -185,6 +203,17 @@ namespace sogen::ttd
             const auto snapshots = trace_.register_snapshots();
             next_snapshot_ = static_cast<size_t>(
                 std::ranges::lower_bound(snapshots, next_event_, {}, &register_snapshot_entry::event_number) - snapshots.begin());
+        }
+
+        void load_sections(const uint64_t step)
+        {
+            for (auto& [storage, memory] : memory_.sections())
+            {
+                if (const auto contents = trace_.section_memory_at(step, storage, 0, memory.size()))
+                {
+                    std::ranges::transform(*contents, memory.data(), [](const std::optional<uint8_t> value) { return value.value_or(0); });
+                }
+            }
         }
 
         void run_to_event(const uint64_t target, const uint64_t position)
@@ -387,6 +416,23 @@ namespace sogen::ttd
             return std::nullopt;
         }
 
+        // Another process can change shared memory, which the trace has no events for.
+        void take_sections_of_checkpoint()
+        {
+            for (auto& [storage, memory] : memory_.sections())
+            {
+                const auto recorded = trace_.section_memory_at(position_, storage, 0, memory.size());
+                for (size_t offset = 0; recorded && offset < memory.size(); ++offset)
+                {
+                    if (const auto value = (*recorded)[offset]; value && *value != memory.data()[offset])
+                    {
+                        memory.data()[offset] = *value;
+                        ++unexplained_section_bytes_;
+                    }
+                }
+            }
+        }
+
         bool has_registers_of(const checkpoint_pages& expected)
         {
             // The registers a system call left are only recorded once the host is done, and a thread switch right after the
@@ -432,6 +478,11 @@ namespace sogen::ttd
     uint64_t playback::unexplained_section_reads() const
     {
         return engine_->unexplained_section_reads();
+    }
+
+    uint64_t playback::unexplained_section_bytes() const
+    {
+        return engine_->unexplained_section_bytes();
     }
 
     void playback::run_to(const uint64_t position)

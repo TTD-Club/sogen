@@ -96,6 +96,13 @@ def main() -> None:
         played = play(short)
         assert played.returncode == 0, played.stdout + played.stderr
 
+        # A child writes into memory it shares with its parent, which the parent's trace has no events for.
+        shared = str(pathlib.Path(directory) / "shared.sogttd")
+        run("--enable-children", "--ttd-record", shared, "--ttd-checkpoint-interval", "20000", *emulator_args, sample,
+            "ttd-section-parent")
+        played = play(shared)
+        assert played.returncode == 0, played.stdout + played.stderr
+
         # RDRAND and RDSEED do not give the guest host randomness: their results differ from each other, and a replay
         # gets the recorded ones.
         random = int(re.search(r"ttd-random ([0-9A-Fa-f]+)", recording).group(1), 16)

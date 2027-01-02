@@ -357,8 +357,11 @@ views. No system call handler runs, so files that were added to or removed from
 a root cannot change the result. Every access is checked against its event, and
 registers and committed memory are compared with every checkpoint (`matches` or
 `differs`). Reads of `KUSER_SHARED_DATA`, whose clock changes without events,
-get their recorded bytes. Section views are only checked where the guest reads
-them, as full recordings do not say where a checkpoint has their contents.
+get their recorded bytes. Another process can change section memory, which the
+trace has no events for: such bytes are taken from the recorded reads and the
+checkpoints, and counted in the last line. Full recordings made before they
+stored where a checkpoint has section memory (section type 33) only have the
+reads.
 Light recordings and traces without register snapshots or section views are
 refused. Seeks, scans and the Python API still use `--ttd-replay`'s emulator.
 
@@ -527,11 +530,13 @@ The index stays valid for later sessions and for the command line queries; delet
 again. Only one process can add to it at a time, while others read it.
 
 Light recordings have format version 11, which older builds refuse: version 10 with host writes as the only events, a
-checkpoint at the end, and two more sections, both zstd frames of varints:
+checkpoint at the end, and one more section, a zstd frame of varints:
 
 - Written pages (type 32): the interval count, then per interval the page count and the page number deltas.
-- Checkpoint section memory (type 33): the checkpoint count, then per checkpoint the size of the section view state its
-  decoded state ends with. `memory_at` reads shared memory from it.
+
+Like full recordings, they also have the checkpoint section memory (type 33), a zstd frame of varints: the checkpoint
+count, then per checkpoint the size of the section view state its decoded state ends with. `memory_at` reads shared memory
+from it. Full recordings made before they had this section show only the shared memory an access shows.
 
 The index file starts with 8 bytes magic (`SOGTTDI1`) and the trace's `trace_id`, padded with zeros to 40 bytes. An index
 with another ID is ignored, and replaced when something is added. Then follow records in any order, each with a header of

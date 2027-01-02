@@ -2185,6 +2185,8 @@ namespace sogen::ttd
             section_entry{.type = section_type::memory_regions, .offset = append_to_file(regions), .size = regions.size()},
             section_entry{.type = section_type::section_views, .offset = append_to_file(section_views), .size = section_views.size()},
             section_entry{.type = section_type::checkpoint_memory, .offset = append_to_file(memory_offsets), .size = memory_offsets.size()},
+            section_entry{
+                .type = section_type::checkpoint_section_memory, .offset = append_to_file(section_sizes), .size = section_sizes.size()},
             section_entry{.type = section_type::registry_hives, .offset = append_to_file(hives), .size = hives.size()},
             section_entry{.type = section_type::network_inputs, .offset = append_to_file(network), .size = network.size()},
             section_entry{
@@ -2204,8 +2206,6 @@ namespace sogen::ttd
         {
             sections.push_back(
                 {.type = section_type::written_pages, .offset = append_to_file(written_pages), .size = written_pages.size()});
-            sections.push_back(
-                {.type = section_type::checkpoint_section_memory, .offset = append_to_file(section_sizes), .size = section_sizes.size()});
         }
         write_sections(sections);
     }

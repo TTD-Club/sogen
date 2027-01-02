@@ -374,7 +374,7 @@ namespace sogen
 
         // Unused storages only cache what their files hold, with the identities and write times those have on this host.
         const auto is_used = [](const storage& stored) { return stored.references != 0; };
-        buffer.write(static_cast<size_t>(std::ranges::count_if(this->storages_ | std::views::values, is_used)));
+        buffer.write(static_cast<uint64_t>(std::ranges::count_if(this->storages_ | std::views::values, is_used)));
         for (const auto& [id, stored] : this->storages_)
         {
             if (!is_used(stored))
@@ -388,7 +388,7 @@ namespace sogen
             buffer.write(stored.file_name);
             buffer.write(stored.stamp.size);
             buffer.write(stored.stamp.write_time);
-            buffer.write(stored.memory.size());
+            buffer.write(static_cast<uint64_t>(stored.memory.size()));
 
             std::vector<uint64_t> written_blocks{};
             for (size_t offset = 0; offset < stored.memory.size(); offset += snapshot_block_size)
@@ -441,8 +441,8 @@ namespace sogen
         this->kept_bytes_ = 0;
 
         buffer.read(this->next_storage_id_);
-        const auto storage_count = buffer.read<size_t>();
-        for (size_t i = 0; i < storage_count; ++i)
+        const auto storage_count = buffer.read<uint64_t>();
+        for (uint64_t i = 0; i < storage_count; ++i)
         {
             const auto id = buffer.read<uint64_t>();
             const auto references = buffer.read<uint32_t>();
@@ -452,7 +452,7 @@ namespace sogen
             buffer.read(stored.file_name);
             buffer.read(stored.stamp.size);
             buffer.read(stored.stamp.write_time);
-            const auto size = buffer.read<size_t>();
+            const auto size = static_cast<size_t>(buffer.read<uint64_t>());
             const auto existing = previous.find(id);
             const bool reused = existing != previous.end() && existing->second.memory.size() == size;
             const bool restore_data = !reused || existing->second.snapshot_dirty;
