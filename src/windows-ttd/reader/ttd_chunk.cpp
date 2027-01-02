@@ -752,7 +752,7 @@ namespace sogen::ttd
             uint64_t code_changes{};
         };
 
-        chunk_bulk_bytes bulk{};
+        std::array<chunk_bulk_bytes, 2> bulk{};
         std::array<encoded_stream, stream_count> streams{};
         predictor known{};
         uint64_t event_count{};
@@ -796,21 +796,23 @@ namespace sogen::ttd
 
         std::span<const std::byte> bulk_data(const bulk_reference& reference, const uint64_t size) const
         {
-            const auto available = this->bulk.bytes ? this->bulk.bytes->size() : 0;
-            if (reference.block != this->bulk.block || reference.offset < this->bulk.offset || size > available ||
-                reference.offset - this->bulk.offset > available - size)
+            for (const auto& [block, offset, bytes] : this->bulk)
             {
-                throw std::runtime_error("Invalid TTD bulk data reference");
+                const auto available = bytes ? bytes->size() : 0;
+                if (reference.block == block && reference.offset >= offset && size <= available &&
+                    reference.offset - offset <= available - size)
+                {
+                    return std::span(*bytes).subspan(static_cast<size_t>(reference.offset - offset), static_cast<size_t>(size));
+                }
             }
-            return std::span(*this->bulk.bytes)
-                .subspan(static_cast<size_t>(reference.offset - this->bulk.offset), static_cast<size_t>(size));
+            throw std::runtime_error("Invalid TTD bulk data reference");
         }
     };
 
-    chunk_encoder::chunk_encoder(chunk_bulk_bytes bulk)
+    chunk_encoder::chunk_encoder(chunk_bulk_bytes bulk, chunk_bulk_bytes recorded_bulk)
         : state_(std::make_unique<state>())
     {
-        this->state_->bulk = std::move(bulk);
+        this->state_->bulk = {std::move(bulk), std::move(recorded_bulk)};
     }
 
     chunk_encoder::~chunk_encoder() = default;

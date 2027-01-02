@@ -408,6 +408,7 @@ namespace sogen::ttd
             log_position begin{};
             uint32_t end_instructions{};
             chunk_bulk_bytes bulk{};
+            chunk_bulk_bytes recorded_bulk{};
             uint32_t index{};
         };
 
@@ -461,7 +462,7 @@ namespace sogen::ttd
         {
           public:
             explicit logged_chunk_encoder(const logged_chunk& chunk)
-                : encoder_(chunk.bulk),
+                : encoder_(chunk.bulk, chunk.recorded_bulk),
                   position_(chunk.begin)
             {
                 const auto* const end = chunk.records.data() + chunk.records.size();
@@ -600,9 +601,10 @@ namespace sogen::ttd
     }
 
     recorder::recorder(windows_emulator& emu, const std::filesystem::path& path, const uint64_t requested_kinds, manifest_entries manifest,
-                       const trace* replayed, const recording_mode mode)
+                       const trace* replayed, const recording_mode mode, std::optional<segment_recording> segment)
         : emu_(emu),
           light_(mode == recording_mode::light),
+          segment_(std::move(segment)),
           path_(path),
           file_(path, std::ios::binary | std::ios::trunc),
           manifest_(std::move(manifest))
@@ -630,7 +632,7 @@ namespace sogen::ttd
         tracks_instructions_ = (access_mask & static_cast<uint64_t>(access_kind::execute)) != 0;
         caches_instructions_ = (access_mask & code_change_kinds) == code_change_kinds;
         constexpr auto memory_changes = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write);
-        page_checkpoints_ = light_ || (access_mask & memory_changes) == memory_changes;
+        page_checkpoints_ = !segment_ && (light_ || (access_mask & memory_changes) == memory_changes);
 
         // This also makes the initial process/thread state explicit in the snapshot.
         emu_.setup_process_if_necessary();
@@ -645,7 +647,7 @@ namespace sogen::ttd
             network_recording_.tap->start_recording(network_inputs_);
             process_recording_.start(emu_, process_inputs_);
         }
-        else
+        else if (!segment_)
         {
             if (const auto& recorded = replayed->recorded_network())
             {
@@ -849,6 +851,13 @@ namespace sogen::ttd
         {
             throw std::runtime_error("Light TTD recordings need the Unicorn backend");
         }
+        write_fault_callback_ = {emu_.callbacks.on_write_fault, [this](const uint64_t address, const size_t size) {
+                                     const auto last = last_byte(address, std::max<uint64_t>(size, 1)) / page_size;
+                                     for (auto page = address / page_size; page <= last; ++page)
+                                     {
+                                         write_fault_pages_.push_back(page);
+                                     }
+                                 }};
     }
 
     void recorder::record_external_state()
@@ -886,9 +895,10 @@ namespace sogen::ttd
     void recorder::add_module(const mapped_module& mod)
     {
         auto exports = std::make_shared<std::vector<module_export>>();
-        exports->reserve(mod.exports.size());
+        const auto symbols = segment_ ? std::span<const exported_symbol>{} : std::span<const exported_symbol>(mod.exports);
+        exports->reserve(symbols.size());
         const auto directory = export_directory(emu_.memory, mod);
-        for (const auto& symbol : mod.exports)
+        for (const auto& symbol : symbols)
         {
             auto& entry = exports->emplace_back(module_export{.rva = symbol.rva, .ordinal = symbol.ordinal, .name = symbol.name});
             if (directory && symbol.rva - directory->VirtualAddress < directory->Size)
@@ -1268,12 +1278,14 @@ namespace sogen::ttd
     {
         if (!finished_ && header_.access_mask & static_cast<uint64_t>(access_kind::host_write))
         {
-            append_data_event(access_kind::host_write, event.address, data, event.ip);
+            append_data_event(access_kind::host_write, event.address, data, event.ip,
+                              segment_ ? std::optional(event.payload) : std::nullopt);
         }
     }
 
     void recorder::append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data,
-                                     const std::optional<uint64_t> host_ip)
+                                     const std::optional<uint64_t> host_ip,
+                                     const std::optional<std::array<uint8_t, inline_data_limit>>& payload)
     {
         if (data.empty())
         {
@@ -1304,10 +1316,14 @@ namespace sogen::ttd
         {
             memcpy(event.payload.data(), data.data(), data.size());
         }
+        else if (payload)
+        {
+            event.payload = *payload;
+        }
         else
         {
             const uint64_t offset = current_bulk_->size();
-            const uint64_t block = bulk_table_.size();
+            const auto block = open_bulk_block();
             current_bulk_->insert(current_bulk_->end(), data.begin(), data.end());
             memcpy(event.payload.data(), &offset, sizeof(offset));
             memcpy(event.payload.data() + sizeof(offset), &block, sizeof(block));
@@ -1494,7 +1510,8 @@ namespace sogen::ttd
     void recorder::count_instructions(const uint32_t end)
     {
         auto& position = log_position_;
-        if (position.instructions >= end)
+        // Until the log has a block, `end` belongs to one that ran before the recording.
+        if (!current_block_ || position.instructions >= end)
         {
             return;
         }
@@ -1607,9 +1624,12 @@ namespace sogen::ttd
             note_written_pages(page, page_size);
             page /= page_size;
         }
+        pages.insert(pages.end(), write_fault_pages_.begin(), write_fault_pages_.end());
+        write_fault_pages_.clear();
         if (!checkpoints_.empty())
         {
             std::ranges::sort(pages);
+            pages.erase(std::ranges::unique(pages).begin(), pages.end());
             interval_written_pages_.push_back(std::move(pages));
         }
     }
@@ -1635,7 +1655,7 @@ namespace sogen::ttd
             return;
         }
         // The chunk's large accesses are the tail of the open bulk block, copied because the block keeps growing.
-        chunk_bulk_bytes bulk{.block = bulk_table_.size(), .offset = chunk_bulk_start_};
+        chunk_bulk_bytes bulk{.block = open_bulk_block(), .offset = chunk_bulk_start_};
         if (current_bulk_->size() > chunk_bulk_start_)
         {
             bulk.bytes = std::make_shared<const std::vector<std::byte>>(current_bulk_->begin() + static_cast<ptrdiff_t>(chunk_bulk_start_),
@@ -1654,6 +1674,7 @@ namespace sogen::ttd
                            .begin = chunk_position_,
                            .end_instructions = log_position_.instructions,
                            .bulk = std::move(bulk),
+                           .recorded_bulk = segment_ ? segment_->recorded_bulk : chunk_bulk_bytes{},
                            .index = index};
         chunk_compressor_.submit_job(index, [memory = event_memory_, chunk = std::move(chunk), pages = std::move(pages)] {
             return utils::compression::zstd::compress(encode_logged_chunk(chunk, *pages), chunk_compression_level, 0);
@@ -1852,6 +1873,11 @@ namespace sogen::ttd
                                                 .memory_region_count = memory_regions_.regions.size()});
         windows_replay_inputs_.checkpoints.push_back(
             {.external_state_count = external_states_.entries.size(), .thread_id_count = windows_replay_inputs_.thread_ids.size()});
+        if (segment_)
+        {
+            checkpoints_.push_back({.step = step});
+            return;
+        }
         if (light_)
         {
             take_written_pages();
@@ -2039,6 +2065,7 @@ namespace sogen::ttd
         {
             emu_.stop_execution_log();
             emu_.emu().track_written_pages(false);
+            write_fault_callback_.reset();
         }
         write_hook_.remove();
         read_hook_.remove();
@@ -2069,25 +2096,12 @@ namespace sogen::ttd
         page_bases_.clear();
         recent_bulk_.clear();
         header_.instruction_count = emu_.get_executed_instructions();
-
-        for (auto& pages : chunk_pages_)
+        const auto page_blocks = write_page_index();
+        if (segment_)
         {
-            pages_.insert(pages_.end(), pages->begin(), pages->end());
-            pages.reset();
+            finish_segment(page_blocks);
+            return;
         }
-        std::ranges::sort(
-            pages_, [](const page_entry& a, const page_entry& b) { return a.page < b.page || (a.page == b.page && a.chunk < b.chunk); });
-        std::vector<page_block> page_blocks{};
-        for (size_t first = 0; first < pages_.size(); first += page_block_entries)
-        {
-            const auto entries = std::span(pages_).subspan(first, std::min<size_t>(page_block_entries, pages_.size() - first));
-            const auto encoded = encode_page_block(entries);
-            page_blocks.push_back({.first_page = entries.front().page,
-                                   .entry_count = entries.size(),
-                                   .offset = append_to_file(encoded),
-                                   .size = encoded.size()});
-        }
-        pages_ = {};
         // Everything this emulator read of its hives since it was created, which covers what a replay from any
         // checkpoint reads, even where this run found the data cached.
         std::vector<recorded_hive_file> hive_files{};
@@ -2193,8 +2207,63 @@ namespace sogen::ttd
             sections.push_back(
                 {.type = section_type::checkpoint_section_memory, .offset = append_to_file(section_sizes), .size = section_sizes.size()});
         }
+        write_sections(sections);
+    }
+
+    std::vector<page_block> recorder::write_page_index()
+    {
+        for (auto& pages : chunk_pages_)
+        {
+            pages_.insert(pages_.end(), pages->begin(), pages->end());
+            pages.reset();
+        }
+        std::ranges::sort(
+            pages_, [](const page_entry& a, const page_entry& b) { return a.page < b.page || (a.page == b.page && a.chunk < b.chunk); });
+        std::vector<page_block> page_blocks{};
+        for (size_t first = 0; first < pages_.size(); first += page_block_entries)
+        {
+            const auto entries = std::span(pages_).subspan(first, std::min<size_t>(page_block_entries, pages_.size() - first));
+            const auto encoded = encode_page_block(entries);
+            page_blocks.push_back({.first_page = entries.front().page,
+                                   .entry_count = entries.size(),
+                                   .offset = append_to_file(encoded),
+                                   .size = encoded.size()});
+        }
+        pages_ = {};
+        return page_blocks;
+    }
+
+    void recorder::finish_segment(const std::span<const page_block> page_blocks)
+    {
+        const auto code = utils::compression::zstd::compress(bytes_of(code_.entries()), code_table_compression_level, 0);
+        if (code.empty())
+        {
+            throw std::runtime_error("Cannot compress TTD code table");
+        }
+        const auto tables = [this](const section_type type, const auto& entries) {
+            return section_entry{.type = type, .offset = append_to_file(std::as_bytes(std::span(entries))), .size = entries.size()};
+        };
+        write_sections(std::array{
+            tables(section_type::chunk_table, chunks_),
+            tables(section_type::page_index, page_blocks),
+            tables(section_type::bulk_table, bulk_table_),
+            tables(section_type::checkpoint_state_boundaries, checkpoint_state_boundaries_),
+            tables(section_type::code_table, code),
+            tables(section_type::register_snapshots, encode_register_snapshots(register_snapshots_)),
+            tables(section_type::syscalls, encode_syscalls(syscalls_)),
+            tables(section_type::mapping_changes, encode_mapping_changes(mapping_changes_)),
+            tables(section_type::memory_regions, encode_memory_regions(memory_regions_)),
+            tables(section_type::threads, encode_threads(threads_)),
+            tables(section_type::thread_stacks, encode_thread_stacks(thread_stacks_)),
+            tables(section_type::section_views, encode_section_views(section_views_)),
+            tables(section_type::modules, encode_modules(modules_)),
+        });
+    }
+
+    void recorder::write_sections(const std::span<const section_entry> sections)
+    {
         header_.section_count = sections.size();
-        header_.section_table_offset = append_to_file(std::as_bytes(std::span(sections)));
+        header_.section_table_offset = append_to_file(std::as_bytes(sections));
         file_.seekp(0);
         write_object(file_, header_);
         file_.flush();
@@ -2509,9 +2578,9 @@ namespace sogen::ttd
         if (!different_event && result == expected.result)
         {
             verified_events_ += recorded.size();
-            for (const auto& live : syscall_events_)
+            for (size_t i = 0; i < recorded.size(); ++i)
             {
-                report_host_write(live.event, live.data);
+                report_host_write(recorded[i], syscall_events_[i].data);
             }
             return;
         }
@@ -2983,7 +3052,7 @@ namespace sogen::ttd
         if (same_event && same_instruction && same_data)
         {
             ++verified_events_;
-            report_host_write(observed, data);
+            report_host_write(*expected, data);
             return;
         }
         if (same_event && same_instruction && kind == access_kind::host_write && !strict_)

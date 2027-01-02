@@ -182,7 +182,8 @@ namespace sogen::ttd
     // caller compresses it.
     //
     // Encoding needs no shared recorder state, so it can run on a worker: `code_ids` holds the code table id of each
-    // execute event in order, and `bulk` the bytes of every large access in the chunk, which all lie in one block.
+    // execute event in order, and `bulk` the bytes of every large access in the chunk, which all lie in one block. In the
+    // segments of a trace index, the large host writes lie in a block of their own, `recorded_bulk`.
     struct chunk_bulk_bytes
     {
         uint64_t block{};
@@ -203,7 +204,7 @@ namespace sogen::ttd
     class chunk_encoder
     {
       public:
-        explicit chunk_encoder(chunk_bulk_bytes bulk = {});
+        explicit chunk_encoder(chunk_bulk_bytes bulk = {}, chunk_bulk_bytes recorded_bulk = {});
         ~chunk_encoder();
         chunk_encoder(const chunk_encoder&) = delete;
         chunk_encoder& operator=(const chunk_encoder&) = delete;

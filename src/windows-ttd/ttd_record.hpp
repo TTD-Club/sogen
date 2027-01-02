@@ -114,13 +114,23 @@ namespace sogen::ttd
         light,
     };
 
+    // For the recorder of an index segment (see ttd_index.hpp).
+    struct segment_recording
+    {
+        // The number of the bulk block for the large guest accesses.
+        uint64_t bulk_block{};
+        // The block of the light trace that large host writes refer to.
+        chunk_bulk_bytes recorded_bulk{};
+    };
+
     class recorder
     {
       public:
         // With `replayed`, the emulator replays that trace: the host's answers stay the recorded ones, and host writes
-        // come from append_host_write.
+        // come from append_host_write. With `segment` too, it writes an index segment of everything up to finish().
         recorder(windows_emulator& emu, const std::filesystem::path& path, uint64_t requested_kinds = all_access_kinds,
-                 manifest_entries manifest = {}, const trace* replayed = nullptr, recording_mode mode = recording_mode::full);
+                 manifest_entries manifest = {}, const trace* replayed = nullptr, recording_mode mode = recording_mode::full,
+                 std::optional<segment_recording> segment = {});
         ~recorder();
         recorder(const recorder&) = delete;
         recorder& operator=(const recorder&) = delete;
@@ -144,8 +154,8 @@ namespace sogen::ttd
         // block level made no measurable difference.
         static constexpr int chunk_compression_level = 3;
         static constexpr int bulk_compression_level = 19;
-        // A light recording is done long before blocks of mapped images compress at level 19.
-        static constexpr int light_bulk_compression_level = 3;
+        // A light recording or an index segment is done long before blocks of mapped images compress at level 19.
+        static constexpr int fast_bulk_compression_level = 3;
         static constexpr size_t bulk_workers = 4;
         static constexpr size_t max_pending_compressions = 16;
         // A state delta takes about 120 ms at full size, longer than recording the 500,000 instructions between
@@ -155,6 +165,7 @@ namespace sogen::ttd
 
         windows_emulator& emu_;
         bool light_{};
+        std::optional<segment_recording> segment_{};
         std::filesystem::path path_;
         std::ofstream file_;
         file_header header_{};
@@ -169,7 +180,7 @@ namespace sogen::ttd
         uint64_t chunk_bulk_start_{};
         // The last bulk_reference_span closed blocks, oldest first.
         std::deque<bulk_block> recent_bulk_{};
-        background_compressor bulk_compressor_{[level = light_ ? light_bulk_compression_level : bulk_compression_level](
+        background_compressor bulk_compressor_{[level = light_ || segment_ ? fast_bulk_compression_level : bulk_compression_level](
                                                    const std::span<const std::byte> data) { return encode_bulk_block(data, level, 0); },
                                                bulk_workers, max_pending_compressions};
         // Encodes and compresses chunks (see flush_chunk).
@@ -202,6 +213,9 @@ namespace sogen::ttd
         void note_written_pages(uint64_t address, uint64_t size);
         // In a light recording, per interval between checkpoints, the pages guest instructions wrote to.
         std::vector<std::vector<uint64_t>> interval_written_pages_{};
+        // Those that failed, which full recordings have as events too.
+        std::vector<uint64_t> write_fault_pages_{};
+        scoped_callback<void(uint64_t address, size_t size)> write_fault_callback_{};
         void take_written_pages();
         // With execute events recorded, the address of the instruction running now, which guest accesses share.
         bool tracks_instructions_{};
@@ -404,7 +418,9 @@ namespace sogen::ttd
         uint64_t event_count();
 
         std::array<uint8_t, inline_data_limit> append_event(access_kind kind, uint64_t address, size_t size);
-        void append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data, std::optional<uint64_t> ip = {});
+        // `payload` is how the event of a large access refers to its data, if the data is in a block already.
+        void append_data_event(access_kind kind, uint64_t address, std::span<const std::byte> data, std::optional<uint64_t> ip = {},
+                               const std::optional<std::array<uint8_t, inline_data_limit>>& payload = {});
         void push_event(const access_event& event, uint64_t code_id = 0);
         void flush_chunk();
         static size_t chunk_workers();
@@ -413,6 +429,15 @@ namespace sogen::ttd
         void write_checkpoint(uint64_t step);
         void close_interval(uint64_t step);
         uint64_t append_to_file(std::span<const std::byte> bytes);
+
+        uint64_t open_bulk_block() const
+        {
+            return segment_ ? segment_->bulk_block : bulk_table_.size();
+        }
+
+        std::vector<page_block> write_page_index();
+        void finish_segment(std::span<const page_block> page_blocks);
+        void write_sections(std::span<const section_entry> sections);
     };
 
     class recorded_files;

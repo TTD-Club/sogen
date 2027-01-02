@@ -427,7 +427,6 @@ namespace sogen::ttd
             {
                 throw std::out_of_range("TTD position is beyond end of trace");
             }
-            recorded.require_events(all_access_kinds, recorded.checkpoint_step_for(position), position);
             if (snapshots.empty())
             {
                 throw std::runtime_error("This TTD trace has no register snapshots");
@@ -528,9 +527,7 @@ namespace sogen::ttd
         : position_(position),
           id_(next_cpu_view_id())
     {
-        const auto index = snapshot_index_at(recorded, recorded.register_snapshots(), position);
-        replayed_instructions_ = position - recorded.register_snapshots()[index].step;
-        registers_ = std::move(replay_snapshot_interval(recorded, index, std::span{&replayed_instructions_, 1}, position).front());
+        *this = std::move(cpu_views_at(recorded, std::span{&position, 1}).front());
     }
 
     cpu_view::cpu_view(const uint64_t position, const uint64_t replayed_instructions, std::vector<std::byte> registers)
@@ -565,6 +562,12 @@ namespace sogen::ttd
 
     std::vector<cpu_view> cpu_views_at(trace& recorded, const std::span<const uint64_t> positions)
     {
+        return recorded.with_events([&](trace& events) { return cpu_view::replay_cpu_views(events, positions); });
+    }
+
+    std::vector<cpu_view> cpu_view::replay_cpu_views(trace& recorded, const std::span<const uint64_t> positions)
+    {
+        recorded.require_registers(positions);
         const auto snapshots = recorded.register_snapshots();
         std::vector<size_t> order(positions.size());
         std::iota(order.begin(), order.end(), size_t{0});

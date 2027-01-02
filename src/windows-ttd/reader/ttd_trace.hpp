@@ -110,7 +110,7 @@ namespace sogen::ttd
     class not_indexed_error : public std::runtime_error
     {
       public:
-        explicit not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing, std::string_view reason = {});
+        explicit not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing);
 
         // The first and last position of each range whose events are missing.
         const std::vector<std::pair<uint64_t, uint64_t>>& missing() const
@@ -212,6 +212,8 @@ namespace sogen::ttd
     };
 
     class event_reader;
+    class trace_index;
+    struct index_segment;
     class view_engine;
     class keyframe_store;
 
@@ -317,15 +319,68 @@ namespace sogen::ttd
             return version_;
         }
 
-        // Whether this is a light trace: its only events are host writes. Replaying it gives the guest's accesses, which
-        // queries that need them miss: they throw not_indexed_error.
+        // Whether this is a light trace: its only events are host writes. Replaying it gives the guest's accesses. Queries
+        // take them from the trace's index (see ttd_index.hpp), which an indexer extends by what they miss; without one
+        // they throw not_indexed_error. Event numbers count host writes only.
         bool light() const
         {
             return version_ == light_trace_version;
         }
 
-        // Throws not_indexed_error if this is a light trace and `kinds` has events it does not hold.
+        // Throws not_indexed_error if `kinds` has events this trace, a light one or its indexed_trace, does not hold.
         void require_events(uint64_t kinds, uint64_t first_step = 0, uint64_t last_step = UINT64_MAX) const;
+        // The same for the events that give the registers at each of `positions`.
+        void require_registers(std::span<const uint64_t> positions) const;
+
+        // Adds the intervals between checkpoints `interval` and `interval` + 1 to the index of a light trace.
+        using indexer = std::function<void(std::span<const size_t> intervals)>;
+
+        void set_indexer(indexer add_intervals)
+        {
+            indexer_ = std::move(add_intervals);
+        }
+
+        // For a light trace: a trace of the same recording that has every event of `kinds` in the range. Its events are all
+        // those of the indexed intervals, numbered among each other, and host writes elsewhere. It does not change when the
+        // index grows.
+        std::shared_ptr<trace> indexed_trace(uint64_t kinds, uint64_t first_step = 0, uint64_t last_step = UINT64_MAX);
+        // The first and last position of each range that the index of a light trace covers.
+        std::vector<std::pair<uint64_t, uint64_t>> indexed_ranges();
+        // The intervals holding positions `first_step` to `last_step` that the index of a light trace lacks.
+        std::vector<size_t> unindexed_intervals(uint64_t first_step, uint64_t last_step);
+        // What the intervals of a light trace become with `segment` as its only index; throws unless they belong together.
+        void check_segment(size_t interval, std::shared_ptr<const index_segment> segment) const;
+
+        // Runs `query` on this trace or, where a light trace lacks events, on its indexed_trace, which grows by the
+        // intervals the query finds missing.
+        template <typename Query>
+        auto with_events(const Query& query)
+        {
+            if (!this->light())
+            {
+                return query(*this);
+            }
+            try
+            {
+                return query(*this);
+            }
+            catch (const not_indexed_error&)
+            {
+                this->refresh_indexed_trace();
+            }
+            while (true)
+            {
+                const auto events = indexed_;
+                try
+                {
+                    return query(*events);
+                }
+                catch (const not_indexed_error& error)
+                {
+                    this->extend_index(error);
+                }
+            }
+        }
 
         // The numbers of the pages guest instructions wrote to from checkpoint `interval` to the next, ascending. Only
         // light traces have them.
@@ -590,6 +645,13 @@ namespace sogen::ttd
         uint64_t first_event_after_state(uint64_t step);
         uint64_t access_mask();
         std::vector<std::byte> access_data(const access_event& event);
+
+        // The bytes of the large accesses recorded between checkpoints `interval` and `interval` + 1.
+        bulk_block large_access_data(const size_t interval)
+        {
+            return bulk(interval);
+        }
+
         std::optional<uint64_t> latest_write_to_byte(uint64_t page, uint64_t address, uint64_t first_number, uint64_t last_number);
 
       private:
@@ -638,6 +700,9 @@ namespace sogen::ttd
 
         friend class event_reader;
 
+        // A light trace with the events of its index (indexed_trace).
+        trace(const trace& light, const trace_index& index);
+
         struct cached_bulk
         {
             uint64_t index{};
@@ -649,6 +714,47 @@ namespace sogen::ttd
         uint32_t version_{};
         std::optional<uint64_t> access_mask_{};
         std::vector<std::vector<uint64_t>> written_pages_{};
+
+        // Of a light trace: its index, and the trace with the events of it.
+        std::shared_ptr<trace_index> index_{};
+        std::shared_ptr<trace> indexed_{};
+        indexer indexer_{};
+        trace_index& index();
+        // Returns whether there was something to add.
+        bool refresh_indexed_trace();
+        void extend_index(const not_indexed_error& error);
+
+        // Of an indexed_trace: which intervals have all their events, the segment that holds each chunk (null for the
+        // light trace), and where the page index of each segment and of the light trace is.
+        struct event_source
+        {
+            std::shared_ptr<const index_segment> segment{};
+            size_t first_block{};
+            size_t end_block{};
+            uint64_t first_event{};
+            uint64_t end_event{};
+            // The chunks that the page index means, UINT32_MAX for those that a segment replaces.
+            std::vector<uint32_t> chunks{};
+        };
+
+        std::vector<bool> indexed_intervals_{};
+        std::vector<std::shared_ptr<const index_segment>> chunk_segments_{};
+        std::vector<event_source> event_sources_{};
+        std::ifstream index_file_{};
+
+        // Whether some intervals may lack all events but host writes.
+        bool partial() const
+        {
+            return this->light() || !indexed_intervals_.empty();
+        }
+
+        // The interval that holds the instruction at `step`; the first one for the start position.
+        size_t interval_of(uint64_t step) const;
+        // Whether the interval lacks events of `kinds` in pages `first_page` to `last_page`.
+        bool lacks_events(size_t interval, uint64_t kinds, uint64_t first_page, uint64_t last_page) const;
+        void require_accesses(uint64_t kinds, uint64_t first_page, uint64_t last_page, uint64_t first_step, uint64_t last_step) const;
+        std::span<const code_entry> chunk_code(uint32_t index) const;
+        std::vector<std::byte> read_chunk(uint32_t index);
         std::vector<checkpoint_entry> checkpoints_{};
         std::vector<checkpoint_state_boundary> checkpoint_state_boundaries_{};
         manifest_entries manifest_{};
@@ -788,7 +894,7 @@ namespace sogen::ttd
         void read_chunks_ahead(std::span<const uint32_t> indexes);
         // The events from `first_number` on that the reader goes through next; `reader` keeps them alive.
         std::span<const access_event> following_events(uint64_t first_number, event_reader& reader);
-        const std::vector<page_entry>& page_entries(size_t block);
+        const std::vector<page_entry>& page_entries(size_t block, bool indexed = false);
         bulk_block bulk(uint64_t index);
         // The given blocks by index, decoding the uncached ones in parallel.
         std::unordered_map<uint64_t, bulk_block> bulk_blocks(std::span<const uint64_t> indexes);
@@ -803,7 +909,23 @@ namespace sogen::ttd
         std::shared_ptr<const page_chain> checkpoint_pages_at(uint64_t index);
         std::vector<number_range> candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask, uint64_t first_number,
                                              uint64_t end_number);
-        std::vector<number_range> chunked_candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask);
+        std::vector<number_range> chunked_candidates(uint64_t first_page, uint64_t last_page, uint64_t kind_mask, uint64_t first_number,
+                                                     uint64_t end_number);
+        // The queries below on the events of this trace alone.
+        std::vector<access_event> find_accesses(uint64_t address, uint64_t size, uint64_t first_step, uint64_t last_step,
+                                                uint64_t kind_mask, const operation_control& control);
+        std::optional<access_event> find_next_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask);
+        std::optional<access_event> find_previous_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask);
+        std::vector<std::optional<uint8_t>> find_memory(uint64_t position, uint64_t address, uint64_t size,
+                                                        const operation_control& control);
+        std::vector<self_modifying_hit> find_self_modifying_code(const operation_control& control);
+        std::vector<access_event> find_calls(std::string_view name, uint64_t start, uint64_t end, const operation_control& control);
+        std::vector<call_event> find_calls_to(uint64_t address, uint64_t start, uint64_t end, const operation_control& control);
+        std::vector<indirect_branch> find_indirect_branches(std::span<const std::pair<uint64_t, uint64_t>> ranges, bool jumps,
+                                                            const operation_control& control);
+        std::vector<exception_event> find_exceptions(const operation_control& control);
+        std::optional<access_event> find_previous_instruction(uint64_t step, uint32_t thread_id);
+        std::optional<access_event> find_next_instruction(uint64_t step, uint32_t thread_id);
         // The events of `ranges` (in order, each within one chunk) that match `filter`, in order. Uncached chunks decode on
         // worker threads; without `with_data`, reads and writes come without their bytes (see decode_chunk).
         // `control` is checked and told about progress (in ranges) as they finish.
