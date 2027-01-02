@@ -84,7 +84,17 @@ with ttd.Trace("sample.sogttd") as trace:
     # e.g. arguments and return values of every call: [p for c in calls for p in (c.entry_position, c.return_position)].
     cpus = trace.cpu_at_many([call.entry_position for call in trace.calls_to(module.base + export.rva)])
 
-    # Replay: every recorded event is verified on the way; ttd.DivergenceError (a RuntimeError) names the first
+    # Replay from the trace alone (a full recording): no emulator, program, emulation root or registry.
+    player = ttd.Replay(trace)
+    player.seek(store.position)                     # also seeks backwards; run_to moves forward
+    rsp = player.read_register(sogen.Register.rsp)
+    stack = player.read_memory(rsp, 64)
+    strings = player.strings()                      # the scans below work too, and leave the position as it is
+    # This guest cannot be changed or run on. fork brings an emulator to the position for that, which needs the
+    # recording's emulation root, files and registry, and returns its Replay:
+    #   fork = player.fork(ttd.create_emulator("c:/sample.exe", emulation_root="root")); fork.emulator.start(1000)
+
+    # Replay on an emulator: every recorded event is verified on the way; ttd.DivergenceError (a RuntimeError) names the first
     # divergence. Syscalls whose live writes or result differ (a network answer, a missing file) and host writes with
     # other live bytes take the recorded ones (result.substituted_inputs counts them) unless Replay(..., strict=True).
     # DLLs, NLS tables and other files the guest mapped are opened with their recorded contents where the root lacks
@@ -372,7 +382,8 @@ application or `-e` on the command line is ignored. The clock in
 `KUSER_SHARED_DATA` can be out of date at a position reached this way. An
 emulator that runs the system call handlers again replays every other
 recording, and every recording with `--ttd-strict` or
-`--ttd-verify-checkpoints`. The Python API's `Replay` uses that emulator too.
+`--ttd-verify-checkpoints`. In Python, `Replay(trace)` plays back and
+`Replay(trace, emulator)` uses an emulator.
 
 `--ttd-access` accepts `read`, `write` (the default), `host-write`, `execute`,
 or `all`. The directional query flags also use that access filter.

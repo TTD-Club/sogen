@@ -5,6 +5,7 @@
 #include "sogen_internal.hpp"
 
 #include <ttd_buffer_scan.hpp>
+#include <ttd_playback.hpp>
 #include <ttd_scan.hpp>
 #include <ttd_selfmod_scan.hpp>
 #include <ttd_session.hpp>
@@ -337,16 +338,33 @@ namespace sogen::py
         class ttd_replay
         {
           public:
-            ttd_replay(ttd_trace recorded, sogen_windows_emulator& emulator, const bool strict)
+            ttd_replay(ttd_trace recorded, sogen_windows_emulator* emulator, const bool strict)
                 : trace_(std::move(recorded)),
-                  emulator_(&emulator),
+                  emulator_(emulator),
                   strict_(strict)
             {
-                ttd::require_deterministic(emulator.native());
+                if (this->emulator_)
+                {
+                    ttd::require_deterministic(this->emulator_->native());
+                    return;
+                }
+                if (strict)
+                {
+                    throw std::invalid_argument("A strict Replay needs an emulator: without one, no system call runs");
+                }
+                if (!ttd::playback::supports(this->trace_.native()))
+                {
+                    throw std::runtime_error("This TTD trace does not hold what a Replay without an emulator needs (a full "
+                                             "recording does); give Replay an emulator from ttd.create_emulator");
+                }
             }
 
             ttd::seek_result seek(const uint64_t position) const
             {
+                if (!this->emulator_)
+                {
+                    return this->seek_playback(position);
+                }
                 this->replayed_.reset();
                 const auto result = ttd::seek(this->emulator_->native(), this->trace_.native(), position, this->strict_);
                 this->replayed_ = position;
@@ -355,6 +373,16 @@ namespace sogen::py
 
             ttd::seek_result run_to(const uint64_t position) const
             {
+                if (!this->emulator_)
+                {
+                    const auto start = this->played().position();
+                    if (position < start)
+                    {
+                        throw std::out_of_range("Replay.run_to only moves forward; seek instead");
+                    }
+                    this->played().run_to(position);
+                    return this->played_result(start, position);
+                }
                 if (this->replayed_ != this->emulator_->native().get_executed_instructions())
                 {
                     throw std::runtime_error("Replay.run_to continues where the last seek or run_to stopped, but the emulator ran "
@@ -369,8 +397,9 @@ namespace sogen::py
             ttd_trace record_range(const uint64_t start, const uint64_t end, const std::filesystem::path& path,
                                    const access_kind kinds) const
             {
+                auto& emulator = this->emulator().native();
                 this->replayed_.reset();
-                ttd::record_range(this->emulator_->native(), this->trace_.native(), start, end, path, static_cast<uint64_t>(kinds));
+                ttd::record_range(emulator, this->trace_.native(), start, end, path, static_cast<uint64_t>(kinds));
                 this->replayed_ = end;
                 return ttd_trace(path);
             }
@@ -406,28 +435,98 @@ namespace sogen::py
 
             std::vector<std::string> manifest_differences() const
             {
-                return ttd::manifest_differences(this->emulator_->native(), this->trace_.native());
+                return ttd::manifest_differences(this->emulator().native(), this->trace_.native());
             }
 
             uint64_t position() const
             {
+                if (!this->emulator_)
+                {
+                    return this->playback_ ? this->playback_->position() : this->trace_.native().start_position();
+                }
                 return this->emulator_->native().get_executed_instructions();
+            }
+
+            bool has_emulator() const
+            {
+                return this->emulator_ != nullptr;
             }
 
             sogen_windows_emulator& emulator() const
             {
+                if (!this->emulator_)
+                {
+                    throw std::runtime_error("This Replay has no emulator, only the recording; Replay.fork gives the position to an "
+                                             "emulator that can be changed and run on");
+                }
                 return *this->emulator_;
+            }
+
+            ttd_replay fork(sogen_windows_emulator& emulator) const
+            {
+                ttd_replay result(this->trace_, &emulator, false);
+                result.seek(this->position());
+                return result;
+            }
+
+            x86_64_emulator& cpu() const
+            {
+                return this->emulator_ ? this->emulator_->native().x64_emu() : this->played().cpu();
+            }
+
+            std::vector<std::byte> read_memory(const uint64_t address, const size_t size) const
+            {
+                std::vector<std::byte> data(size);
+                if (!this->cpu().try_read_memory(address, data.data(), data.size()))
+                {
+                    throw std::runtime_error("The guest has no memory there at this position");
+                }
+                return data;
             }
 
           private:
             ttd_trace trace_;
             sogen_windows_emulator* emulator_{};
+            // The guest without an emulator; created when first needed.
+            mutable std::shared_ptr<ttd::playback> playback_{};
             bool strict_{};
             // The position the last successful seek or run_to reached; run_to checks the emulator is still there.
             mutable std::optional<uint64_t> replayed_{};
 
+            ttd::playback& played() const
+            {
+                if (!this->playback_)
+                {
+                    this->playback_ = std::make_shared<ttd::playback>(this->trace_.native(), this->trace_.native().start_position());
+                }
+                return *this->playback_;
+            }
+
+            ttd::seek_result played_result(const uint64_t start, const uint64_t position) const
+            {
+                auto& recorded = this->trace_.native();
+                return {.checkpoint = start, .verified_events = recorded.first_event_after(position) - recorded.first_event_after(start)};
+            }
+
+            ttd::seek_result seek_playback(const uint64_t position) const
+            {
+                const auto checkpoint = this->trace_.native().checkpoint_step_for(position);
+                if (this->playback_ && this->playback_->position() <= position && this->playback_->position() >= checkpoint)
+                {
+                    return this->run_to(position);
+                }
+                this->playback_.reset();
+                this->playback_ = std::make_shared<ttd::playback>(this->trace_.native(), position);
+                return this->played_result(checkpoint, position);
+            }
+
             void scan(const ttd::scan_factory& create) const
             {
+                if (!this->emulator_)
+                {
+                    ttd::scan_playback(this->trace_.native(), create);
+                    return;
+                }
                 ttd::scan_replay(this->emulator_->native(), this->trace_.native(), create, this->strict_);
             }
         };
@@ -1265,14 +1364,32 @@ namespace sogen::py
                 "str entries for "
                 "Trace.manifest. Recording after Replay.seek forks the replayed trace: the new trace starts at that position.");
 
-            nb::class_<ttd_replay>(m, "Replay",
-                                   "Moves an emulator to recorded positions. After a seek the emulator is a normal emulator at that "
-                                   "position: change registers or memory and start() it to fork the recording. Host writes "
-                                   "(syscall results, network data) are the environment's input: one whose live bytes differ "
-                                   "from the recording takes the recorded bytes, unless strict=True, which reports it as a "
-                                   "divergence (and exposes emulator bugs such as uninitialized host bytes).")
-                .def(nb::init<ttd_trace, sogen_windows_emulator&, bool>(), nb::arg("trace"), nb::arg("emulator"), nb::arg("strict") = false,
-                     nb::keep_alive<1, 3>())
+            nb::class_<ttd_replay>(
+                m, "Replay",
+                "Moves through a recording. Without an emulator, it needs only the trace, a full recording: seek, "
+                "run_to and the scans work, and read_memory and read_register show the guest, which can be "
+                "neither changed nor run on. fork(emulator) gives the position to an emulator for that. "
+                "With an emulator from the start, it moves that one. After a seek the emulator is a normal emulator at that "
+                "position: change registers or memory and start() it to fork the recording. Host writes "
+                "(syscall results, network data) are the environment's input: one whose live bytes differ "
+                "from the recording takes the recorded bytes, unless strict=True, which reports it as a "
+                "divergence (and exposes emulator bugs such as uninitialized host bytes).")
+                .def(nb::init<ttd_trace, sogen_windows_emulator*, bool>(), nb::arg("trace"), nb::arg("emulator").none() = nb::none(),
+                     nb::arg("strict") = false, nb::keep_alive<1, 3>())
+                .def("fork", &ttd_replay::fork, nb::arg("emulator"), nb::keep_alive<0, 2>(), nb::call_guard<nb::gil_scoped_release>(),
+                     "Bring an emulator (from ttd.create_emulator) to this position by running the recording's system calls again, and "
+                     "return the Replay that moves it. The emulator can then be changed and run on, so it needs what the program "
+                     "goes on to use: the recording's emulation root, files and registry.")
+                .def(
+                    "read_memory",
+                    [](const ttd_replay& self, const uint64_t address, const size_t size) {
+                        return to_bytes(self.read_memory(address, size));
+                    },
+                    nb::arg("address"), nb::arg("size"),
+                    "The guest's memory at the position. Without an emulator, the clock in KUSER_SHARED_DATA can be out of date.")
+                .def(
+                    "read_register", [](const ttd_replay& self, const x86_register reg) { return self.cpu().reg<uint64_t>(reg); },
+                    nb::arg("register"), "The low 64 bits of a register at the position")
                 .def("seek", &ttd_replay::seek, nb::arg("position"), nb::call_guard<nb::gil_scoped_release>(),
                      "Restore the last checkpoint at or before position and replay to it, verifying every recorded event. Raises "
                      "DivergenceError where the replay diverges from the recording, and RuntimeError for a trace recorded with "
@@ -1301,7 +1418,9 @@ namespace sogen::py
                      "After a seek: the recorded inputs outside the checkpoints (emulation_root, registry, system_dlls, "
                      "build) that differ for this emulator. A divergence error lists them too.")
                 .def_prop_ro("position", &ttd_replay::position)
-                .def_prop_ro("emulator", &ttd_replay::emulator, nb::rv_policy::reference_internal);
+                .def_prop_ro("has_emulator", &ttd_replay::has_emulator)
+                .def_prop_ro("emulator", &ttd_replay::emulator, nb::rv_policy::reference_internal,
+                             "The emulator this moves; raises RuntimeError without one");
         }
     }
 
