@@ -331,6 +331,19 @@ def main() -> None:
             assert [set(light.written_pages(interval)) for interval in range(len(written))] == written
 
             middle = light.instruction_count // 2
+
+            # Both show the same guest without an emulator.
+            shown = [ttd.Replay(recorded) for recorded in (light, full)]
+            general = [getattr(sogen.Register, name) for name in "rip rflags rax rbx rcx rdx rsi rdi rbp rsp r8 r15".split()]
+            syscall_position = light.syscalls[len(light.syscalls) // 2].position
+            for position in (middle, middle + 1, syscall_position, syscall_position - 1, light.instruction_count, 1):
+                states = []
+                for player in shown:
+                    player.seek(position)
+                    stack = player.read_register(sogen.Register.rsp) & ~0xFFF
+                    states.append(([player.read_register(name) for name in general], player.read_memory(stack, 0x1000)))
+                assert states[0] == states[1], position
+            del shown, player
             for query in (lambda: light.accesses(0, 1), lambda: light.next_access(0, 1, position=0, kinds=ttd.READ),
                           lambda: light.previous_access(0, 1, position=middle), lambda: light.events(),
                           lambda: light.memory_at(middle, 0, 1), lambda: light.cpu_at(middle), light.self_modifying_code):

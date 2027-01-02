@@ -416,6 +416,11 @@ namespace sogen::unicorn
             this->state_->region = 0;
         }
 
+        void report_register_changes(const bool enabled) override
+        {
+            *this->reports_register_changes_ = enabled;
+        }
+
         bool reports_block_start() const override
         {
             return this->state_->starts_block;

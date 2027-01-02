@@ -15,13 +15,15 @@
 
 namespace sogen::ttd
 {
-    // Plays a full recording back from the trace alone: the recorded instructions run on a standalone CPU, and everything the
+    // Plays a recording back from the trace alone: the recorded instructions run on a standalone CPU, and everything the
     // host did between them (registers, memory, mappings) comes from the trace. Needs no emulation root, and no system call
-    // runs again. Every access is checked against the recording; a difference throws divergence_error.
+    // runs again. Every access of a full recording is checked against it, and the system call arguments of a light one; a
+    // difference throws divergence_error.
     class playback
     {
       public:
-        // Whether the trace holds all a playback needs: the register snapshots and memory tables of a full recording.
+        // Whether the trace holds all a playback needs: register snapshots and memory tables, which older recordings may
+        // lack, and for a light one the clock.
         static bool supports(const trace& recorded);
 
         // Starts at the last checkpoint at or before `position` and plays up to `position`.

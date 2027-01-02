@@ -138,6 +138,7 @@ namespace sogen
         }
 
         KSYSTEM_TIME convert_to_ksystem_time(const std::chrono::system_clock::time_point& tp);
+        void update_shared_data_times(KUSER_SHARED_DATA64& kusd, clock& c);
         void convert_to_ksystem_time(volatile KSYSTEM_TIME* dest, const std::chrono::system_clock::time_point& tp);
         std::chrono::system_clock::time_point convert_from_ksystem_time(const KSYSTEM_TIME& time);
         std::chrono::system_clock::time_point convert_from_ksystem_time(const volatile KSYSTEM_TIME& time);

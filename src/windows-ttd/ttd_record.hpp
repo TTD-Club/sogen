@@ -187,8 +187,8 @@ namespace sogen::ttd
         background_compressor chunk_compressor_{{}, chunk_workers(), 2 * chunk_workers()};
         background_compressor checkpoint_compressor_{{}, checkpoint_workers, max_pending_checkpoints};
 
-        // Register snapshots (see register_snapshot_entry), taken when every access kind is recorded and the backend
-        // reports host register changes.
+        // Register snapshots (see register_snapshot_entry), taken in light recordings and when every access kind is recorded,
+        // if the backend reports host register changes.
         static constexpr uint64_t register_snapshot_interval = 25000;
         static constexpr size_t register_snapshots_per_base = 64;
         static constexpr size_t max_pending_register_snapshots = 64;
@@ -203,6 +203,9 @@ namespace sogen::ttd
         scoped_hook block_hook_{};
         std::vector<mapping_change> mapping_changes_{};
         void snapshot_registers(uint64_t position);
+        // In a light recording, what the guest's reads of KUSER_SHARED_DATA follow from.
+        recorded_clock clock_{};
+        void record_host_changes(uint64_t position);
         static constexpr uint64_t no_recent_page = UINT64_MAX;
         // Each chunk's entries for pages_, filled in by the worker that encodes it.
         std::vector<std::shared_ptr<std::vector<page_entry>>> chunk_pages_{};

@@ -390,6 +390,12 @@ namespace sogen::ttd
         // light traces have them.
         std::span<const uint64_t> written_pages(size_t interval) const;
 
+        // Only light traces have it, except those recorded before they did.
+        const std::optional<recorded_clock>& clock() const
+        {
+            return clock_;
+        }
+
         // Host window events delivered while recording, in delivery order.
         std::span<const ui_input_entry> ui_inputs() const
         {
@@ -794,6 +800,7 @@ namespace sogen::ttd
         std::vector<uint64_t> checkpoint_section_sizes_{};
         // Per checkpoint, whether it is a page checkpoint; empty for traces without any.
         std::vector<bool> page_checkpoints_{};
+        std::optional<recorded_clock> clock_{};
         // The registry hives section as stored (compressed); empty for traces without it.
         std::vector<std::byte> registry_hives_{};
         // The network inputs section, decoded; null for traces without it.

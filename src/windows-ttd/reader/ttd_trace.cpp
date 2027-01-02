@@ -847,6 +847,14 @@ namespace sogen::ttd
                 }
                 written_pages_ = decode_written_pages(read_bytes(section.offset, section.size));
             }
+            else if (section.type == section_type::clock)
+            {
+                if (!fits(section.offset, section.size, 1))
+                {
+                    throw std::runtime_error("Invalid TTD trace offsets");
+                }
+                clock_ = decode_clock(read_bytes(section.offset, section.size));
+            }
             else if (section.type == section_type::registry_hives)
             {
                 if (!fits(section.offset, section.size, 1))

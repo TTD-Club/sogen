@@ -1,10 +1,12 @@
 #include "ttd_playback.hpp"
+#include "ttd_counted_guest.hpp"
 #include "ttd_instruction_replay.hpp"
 #include "ttd_playback_memory.hpp"
 #include "ttd_view.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <ranges>
 #include <span>
@@ -13,11 +15,14 @@
 #include <utility>
 #include <vector>
 
+#include <utils/time.hpp>
+
 namespace sogen::ttd
 {
     namespace
     {
         constexpr uint64_t page_size = 0x1000;
+        constexpr uint64_t shared_data_address = 0x7ffe0000;
         // Address and size.
         using address_range = std::pair<uint64_t, uint64_t>;
 
@@ -30,6 +35,31 @@ namespace sogen::ttd
             }
             ranges.push_back(range);
         }
+
+        // The virtual time of a light recording.
+        class playback_clock final : public utils::tick_clock
+        {
+          public:
+            playback_clock(const recorded_clock& recorded, std::function<uint64_t()> position)
+                : tick_clock(recorded.frequency, system_time_point(std::chrono::duration_cast<system_duration>(
+                                                     std::chrono::nanoseconds(recorded.system_start)))),
+                  idle_times_(recorded.idle_times),
+                  position_(std::move(position))
+            {
+            }
+
+            uint64_t ticks() override
+            {
+                // An idle time counts for the instruction after its position, which is the one running.
+                const auto instruction = position_();
+                const auto next = std::ranges::lower_bound(idle_times_, instruction, {}, &idle_time::step);
+                return instruction + (next == idle_times_.begin() ? 0 : std::prev(next)->ticks);
+            }
+
+          private:
+            std::span<const idle_time> idle_times_;
+            std::function<uint64_t()> position_;
+        };
 
         std::string hex(const uint64_t value)
         {
@@ -45,11 +75,20 @@ namespace sogen::ttd
         engine(trace& recorded, const uint64_t position)
             : trace_(recorded),
               cpu_(create_replay_cpu()),
-              memory_(*cpu_, recorded.section_views()),
-              replayer_(
-                  *cpu_, [this](const access_event& event) { return this->accepts_mismatch(event); },
-                  [this](const access_event& event, const size_t index) { this->report(event, index); })
+              memory_(*cpu_, recorded.section_views())
         {
+            if (recorded.light())
+            {
+                counted_ = std::make_unique<counted_guest>(
+                    *cpu_, [this](const uint64_t address, const size_t size) { this->report_light(access_kind::execute, address, size); });
+                this->provide_shared_data();
+            }
+            else
+            {
+                replayer_ = std::make_unique<instruction_replayer>(
+                    *cpu_, [this](const access_event& event) { return this->accepts_mismatch(event); },
+                    [this](const access_event& event, const size_t index) { this->report(event, index); });
+            }
             this->install_trap_hooks();
             this->load_checkpoint(recorded.checkpoint_step_for(position));
         }
@@ -77,6 +116,18 @@ namespace sogen::ttd
         void observe(replay_observer* const observer)
         {
             observer_ = observer;
+            if (counted_)
+            {
+                counted_->watch_instructions(observer != nullptr);
+                if (observer && !watches_writes_)
+                {
+                    watches_writes_ = true;
+                    cpu_->hook_memory_write_data(0, UINT64_MAX,
+                                                 [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
+                                                     this->report_light(access_kind::write, address, data.size());
+                                                 });
+                }
+            }
         }
 
         std::vector<address_range> private_memory() const
@@ -128,13 +179,26 @@ namespace sogen::ttd
         trace& trace_;
         std::unique_ptr<x86_64_emulator> cpu_;
         playback_memory memory_;
-        instruction_replayer replayer_;
+        // For a full recording, whose events it checks.
+        std::unique_ptr<instruction_replayer> replayer_{};
+        // For a light one.
+        std::unique_ptr<counted_guest> counted_{};
+        std::optional<playback_clock> clock_{};
+        KUSER_SHARED_DATA64 shared_data_{};
+        bool watches_writes_{};
+        size_t next_syscall_{};
+        size_t next_checkpoint_{};
+        // Entries of the trace's tables after this position have not happened yet, whatever their event number: a light trace
+        // has few events to order them by.
+        uint64_t reached_{UINT64_MAX};
         replay_observer* observer_{};
         // The number of the first event the replayer runs.
         uint64_t replayed_from_{};
         uint64_t position_{};
         // The first event that has not happened yet.
         uint64_t next_event_{};
+        std::optional<event_reader> host_writes_{};
+        std::optional<access_event> next_host_write_{};
         size_t next_snapshot_{};
         size_t next_region_{};
         size_t next_mapping_change_{};
@@ -152,16 +216,49 @@ namespace sogen::ttd
         {
             auto& cpu = *cpu_;
             const auto trap = [this](cpu_interface&, uint64_t) {
-                replayer_.trap();
+                this->trap();
                 return instruction_hook_continuation::skip_instruction;
             };
             cpu.hook_instruction(x86_hookable_instructions::syscall, trap);
             cpu.hook_instruction(x86_hookable_instructions::invalid, trap);
-            cpu.hook_interrupt([this](cpu_interface&, int) { replayer_.trap(); });
+            cpu.hook_interrupt([this](cpu_interface&, int) { this->trap(); });
             cpu.hook_memory_violation([this](cpu_interface&, uint64_t, size_t, memory_operation, memory_violation_type) {
-                replayer_.trap();
+                this->trap();
                 return memory_violation_continuation::restart;
             });
+        }
+
+        void trap()
+        {
+            if (counted_)
+            {
+                counted_->trap();
+                return;
+            }
+            replayer_->trap();
+        }
+
+        // Every read of KUSER_SHARED_DATA sees the time of its instruction.
+        void provide_shared_data()
+        {
+            const auto& recorded = trace_.clock().value();
+            if (recorded.shared_data.size() != sizeof(shared_data_))
+            {
+                throw std::runtime_error("This TTD trace has an unknown KUSER_SHARED_DATA layout");
+            }
+            std::ranges::copy(recorded.shared_data, std::as_writable_bytes(std::span(&shared_data_, 1)).begin());
+            clock_.emplace(recorded, [this] { return counted_->position(); });
+            cpu_->hook_memory_read_before(shared_data_address, page_size,
+                                          [this](cpu_interface&, uint64_t, size_t) { this->update_shared_data(); });
+        }
+
+        void update_shared_data()
+        {
+            if (memory_.is_shared_with_host(shared_data_address))
+            {
+                utils::update_shared_data_times(shared_data_, *clock_);
+                cpu_->write_memory(shared_data_address, &shared_data_, sizeof(shared_data_));
+            }
         }
 
         void load_checkpoint(const uint64_t step)
@@ -197,7 +294,7 @@ namespace sogen::ttd
             {
                 if (shared_with_host)
                 {
-                    if (trace_.has_checkpoint_section_memory() && memory_.is_section_view(address))
+                    if (counted_ || (trace_.has_checkpoint_section_memory() && memory_.is_section_view(address)))
                     {
                         continue;
                     }
@@ -220,12 +317,37 @@ namespace sogen::ttd
                 }
             }
 
-            restore_snapshot_registers(*cpu_, cpu_view(trace_, step).registers());
             position_ = step;
             next_event_ = boundary->event_number;
             const auto snapshots = trace_.register_snapshots();
+            if (counted_)
+            {
+                restore_snapshot_registers(*cpu_, this->checkpoint_registers(*pages));
+                counted_->set_position(step);
+                host_writes_.emplace(trace_, next_event_);
+                next_host_write_ = host_writes_->next();
+                next_checkpoint_ = static_cast<size_t>(trace_.checkpoint_index(step)) + 1;
+                next_snapshot_ =
+                    static_cast<size_t>(std::ranges::lower_bound(snapshots, step, {}, &register_snapshot_entry::step) - snapshots.begin());
+                const auto syscalls = trace_.syscalls();
+                next_syscall_ = static_cast<size_t>(std::ranges::upper_bound(syscalls, step, {}, &syscall_entry::step) - syscalls.begin());
+                return;
+            }
+            restore_snapshot_registers(*cpu_, cpu_view(trace_, step).registers());
             next_snapshot_ = static_cast<size_t>(
                 std::ranges::lower_bound(snapshots, next_event_, {}, &register_snapshot_entry::event_number) - snapshots.begin());
+        }
+
+        std::vector<std::byte> checkpoint_registers(const checkpoint_pages& checkpoint)
+        {
+            const auto size = cpu_->save_registers().size();
+            const auto state = checkpoint.objects_through_registers();
+            if (state.size() < size)
+            {
+                throw std::runtime_error("TTD checkpoint has no registers");
+            }
+            const auto registers = state.last(size);
+            return {registers.begin(), registers.end()};
         }
 
         void load_sections(const uint64_t step)
@@ -245,6 +367,11 @@ namespace sogen::ttd
             {
                 throw std::invalid_argument("A TTD playback only runs forward");
             }
+            if (counted_)
+            {
+                this->run_light(target, position);
+                return;
+            }
             const auto snapshots = trace_.register_snapshots();
             while (next_snapshot_ < snapshots.size() && snapshots[next_snapshot_].event_number <= target)
             {
@@ -256,6 +383,119 @@ namespace sogen::ttd
                 this->play(target, std::nullopt);
             }
             position_ = position;
+        }
+
+        // Runs the guest from one change the host made to the next, up to `position` and the event `target`.
+        void run_light(const uint64_t target, const uint64_t position)
+        {
+            while (true)
+            {
+                position_ = std::min(this->next_host_change(), position);
+                counted_->run_to(position_);
+                registers_known_ = !counted_->trapped();
+                this->check_syscall();
+
+                reached_ = position_;
+                const auto checkpoints = trace_.checkpoints();
+                if (next_checkpoint_ < checkpoints.size() && checkpoints[next_checkpoint_].step == position_)
+                {
+                    const auto boundary = trace_.checkpoint_boundary(position_);
+                    this->apply_host_writes(std::min(target, boundary->event_number));
+                    this->take_sections_of_checkpoint();
+                    ++next_checkpoint_;
+                }
+                this->apply_host_writes(target);
+
+                const auto snapshots = trace_.register_snapshots();
+                for (; next_snapshot_ < snapshots.size() && snapshots[next_snapshot_].step <= position_; ++next_snapshot_)
+                {
+                    restore_snapshot_registers(*cpu_, trace_.snapshot_registers(next_snapshot_));
+                    registers_known_ = true;
+                }
+                if (position_ == position)
+                {
+                    break;
+                }
+            }
+            this->update_shared_data();
+        }
+
+        void apply_host_writes(const uint64_t target)
+        {
+            while (next_host_write_ && next_event_ < target && next_host_write_->step <= position_)
+            {
+                this->apply_changes(next_event_);
+                this->write(*next_host_write_);
+                next_host_write_ = host_writes_->next();
+                ++next_event_;
+            }
+            this->apply_changes(next_event_);
+        }
+
+        uint64_t next_host_change()
+        {
+            auto step = UINT64_MAX;
+            const auto consider = [&](const auto& entries, const size_t next) {
+                if (next < entries.size())
+                {
+                    step = std::min(step, entries[next].step);
+                }
+            };
+            consider(trace_.register_snapshots(), next_snapshot_);
+            consider(trace_.mapping_changes(), next_mapping_change_);
+            consider(trace_.memory_regions().regions, next_region_);
+            consider(trace_.section_views(), next_view_);
+            consider(trace_.syscalls(), next_syscall_);
+            if (!memory_.sections().empty())
+            {
+                consider(trace_.checkpoints(), next_checkpoint_);
+            }
+            if (next_host_write_)
+            {
+                step = std::min(step, next_host_write_->step);
+            }
+            for (const auto* view : mapped_views_)
+            {
+                step = std::min(step, view->unmap_step);
+            }
+            return std::max(step, position_);
+        }
+
+        // A system call changes none of the registers compared here before the trace gives the CPU its results.
+        void check_syscall()
+        {
+            const auto syscalls = trace_.syscalls();
+            if (next_syscall_ == syscalls.size() || syscalls[next_syscall_].step != position_)
+            {
+                return;
+            }
+            const auto& expected = trace_.syscall_registers()[next_syscall_++];
+            auto& cpu = *cpu_;
+            const std::array arguments{cpu.reg<uint64_t>(x86_register::r10), cpu.reg<uint64_t>(x86_register::rdx),
+                                       cpu.reg<uint64_t>(x86_register::r8), cpu.reg<uint64_t>(x86_register::r9)};
+            if (arguments != expected.arguments || cpu.reg<uint64_t>(x86_register::rsp) != expected.stack_pointer)
+            {
+                throw divergence_error("TTD replay diverged from the recording: other system call arguments at position " + hex(position_));
+            }
+        }
+
+        void report_light(const access_kind kind, const uint64_t address, const size_t size)
+        {
+            if (!observer_ || !size)
+            {
+                return;
+            }
+            const access_event event{.step = counted_->position(),
+                                     .ip = kind == access_kind::execute ? address : cpu_->read_instruction_pointer(),
+                                     .address = address,
+                                     .size = size,
+                                     .kind = kind};
+            if (kind == access_kind::execute)
+            {
+                observer_->on_execute(event);
+                return;
+            }
+            observer_->on_write(event, next_event_);
         }
 
         // Plays the events before `end`, where `snapshot` was taken.
@@ -322,9 +562,9 @@ namespace sogen::ttd
 
         void run(const std::span<const access_event> events, const std::optional<access_event>& following)
         {
-            replayer_.begin(events, {}, following, events.back().step);
-            replayer_.run_to_instruction(replayer_.instruction_count());
-            registers_known_ = !replayer_.trapped();
+            replayer_->begin(events, {}, following, events.back().step);
+            replayer_->run_to_instruction(replayer_->instruction_count());
+            registers_known_ = !replayer_->trapped();
         }
 
         void report(const access_event& event, const size_t index)
@@ -362,7 +602,7 @@ namespace sogen::ttd
             cpu_->write_memory(event.address, bytes.data(), bytes.size());
         }
 
-        // The changes to the memory map made before event `number`.
+        // The changes to the memory map made before event `number` and up to the position `reached_`.
         void apply_changes(const uint64_t number)
         {
             const auto changes = trace_.mapping_changes();
@@ -370,8 +610,11 @@ namespace sogen::ttd
             const auto& regions = trace_.memory_regions().regions;
             const auto change_end = limit_ ? static_cast<size_t>(limit_->mapping_change_count) : changes.size();
             const auto region_end = limit_ ? static_cast<size_t>(limit_->memory_region_count) : regions.size();
+            const auto happened = [&](const uint64_t step, const uint64_t event) { return step <= reached_ && event <= number; };
+            const auto reaches = [&](const auto& entry) { return happened(entry.step, entry.event_number); };
+            const auto keeps = [&](const section_view& view) { return !happened(view.unmap_step, view.unmap_event_number); };
             bool changed = false;
-            for (; next_mapping_change_ < change_end && changes[next_mapping_change_].event_number <= number; ++next_mapping_change_)
+            for (; next_mapping_change_ < change_end && reaches(changes[next_mapping_change_]); ++next_mapping_change_)
             {
                 const auto& change = changes[next_mapping_change_];
                 memory_.discard_contents(change);
@@ -381,21 +624,20 @@ namespace sogen::ttd
                 }
                 changed = true;
             }
-            for (; next_region_ < region_end && regions[next_region_].event_number <= number; ++next_region_)
+            for (; next_region_ < region_end && reaches(regions[next_region_]); ++next_region_)
             {
                 memory_.change_region(regions[next_region_]);
                 changed = true;
             }
-            const auto unmapped =
-                std::ranges::stable_partition(mapped_views_, [&](const section_view* view) { return view->unmap_event_number > number; });
+            const auto unmapped = std::ranges::stable_partition(mapped_views_, [&](const section_view* view) { return keeps(*view); });
             for (const auto* view : unmapped)
             {
                 memory_.unmap_view(*view);
             }
             mapped_views_.erase(unmapped.begin(), unmapped.end());
-            for (; next_view_ < views.size() && views[next_view_].event_number <= number; ++next_view_)
+            for (; next_view_ < views.size() && reaches(views[next_view_]); ++next_view_)
             {
-                if (views[next_view_].unmap_event_number > number)
+                if (keeps(views[next_view_]))
                 {
                     memory_.map_view(views[next_view_]);
                     mapped_views_.push_back(&views[next_view_]);
@@ -477,28 +719,22 @@ namespace sogen::ttd
             {
                 return true;
             }
-            const auto played = cpu_->save_registers();
-            const auto state = expected.objects_through_registers();
-            if (state.size() < played.size())
-            {
-                throw std::runtime_error("TTD checkpoint has no registers");
-            }
-            const auto recorded = state.last(played.size());
-            return this->with_flags_in_register(played) == this->with_flags_in_register({recorded.begin(), recorded.end()});
+            return this->with_flags_in_register(cpu_->save_registers()) ==
+                   this->with_flags_in_register(this->checkpoint_registers(expected));
         }
     };
 
     bool playback::supports(const trace& recorded)
     {
-        return !recorded.light() && !recorded.register_snapshots().empty() && recorded.has_memory_regions() &&
-               recorded.has_mapping_changes() && recorded.has_section_views();
+        return !recorded.register_snapshots().empty() && recorded.has_memory_regions() && recorded.has_mapping_changes() &&
+               recorded.has_section_views() && (!recorded.light() || recorded.clock());
     }
 
     playback::playback(trace& recorded, const uint64_t position)
     {
         if (!supports(recorded))
         {
-            throw std::runtime_error("This TTD trace does not hold what a playback needs (a full recording does)");
+            throw std::runtime_error("This TTD trace does not hold what a playback needs (older recordings may lack it)");
         }
         engine_ = std::make_unique<engine>(recorded, position);
         engine_->run_to(position);

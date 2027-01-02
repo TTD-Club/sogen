@@ -168,6 +168,9 @@ namespace sogen::ttd
         // What the process manager answered the emulator about other processes (see process_inputs), encoded as described
         // at encode_process_inputs; size = compressed bytes. A replay takes the answers from it and starts no process.
         process_inputs = 34,
+        // What the guest's reads of KUSER_SHARED_DATA follow from, in light traces (see recorded_clock); encoded as described
+        // at encode_clock; size = compressed bytes.
+        clock = 35,
     };
 
     // A question the emulator asked the host network: its socket factory, one of its sockets, or its DNS lookup.
@@ -480,7 +483,8 @@ namespace sogen::ttd
     // The recorder takes one before the first instruction, after anything but a guest instruction changed registers or
     // memory (syscalls, thread switches, exception dispatch, instruction hooks, host writes), and at least every so many
     // instructions, so the instructions up to the next snapshot depend only on these registers and the bytes the trace
-    // records for them. A snapshot with a base is a zstd delta against the base's registers; a base has none.
+    // records for them. In a light trace, only changed registers cause one, and its event number counts host writes. A
+    // snapshot with a base is a zstd delta against the base's registers; a base has none.
     struct register_snapshot_entry
     {
         uint64_t step{};
@@ -488,6 +492,26 @@ namespace sogen::ttd
         uint64_t offset{};
         uint64_t size{};
         uint64_t base{UINT64_MAX};
+    };
+
+    // From position `step` on, the virtual time was `ticks` ahead of the instruction count, as it passes while every thread
+    // waits.
+    struct idle_time
+    {
+        uint64_t step{};
+        uint64_t ticks{};
+    };
+
+    // The virtual time of a recording, whose reads of KUSER_SHARED_DATA leave no events in a light trace.
+    struct recorded_clock
+    {
+        // Ticks per second; an instruction takes one.
+        uint64_t frequency{};
+        // The system time at tick 0, in nanoseconds since 1970.
+        int64_t system_start{};
+        std::vector<idle_time> idle_times{};
+        // KUSER_SHARED_DATA. Its time fields are out of date.
+        std::vector<std::byte> shared_data{};
     };
 
     // A syscall instruction the emulator dispatched: its handler ran after `event_number` events had been recorded,

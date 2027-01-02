@@ -101,6 +101,21 @@ def main() -> None:
             scanned = run_alone("--ttd-replay", trace, *scan)
             assert scanned.returncode == 0, scanned.stdout + scanned.stderr
 
+        # A light recording, which has no events of its instructions, is enough too.
+        light = str(pathlib.Path(directory) / "light.sogttd")
+        run("--ttd-record", light, "--ttd-light", "--ttd-checkpoint-interval", "100000", *emulator_args, sample)
+        played = play(light)
+        assert played.returncode == 0, played.stdout + played.stderr
+        assert played.stdout.count(" matches") >= checkpoint_count, played.stdout
+        for position, expected in ((write_step - 1, OLD_VALUE), (write_step, NEW_VALUE)):
+            sought = run_alone("--ttd-replay", light, "--ttd-seek", hex(position), "--ttd-read", hex(address))
+            assert f"TTD memory {address:x} = {expected:x}" in sought.stdout, sought.stdout + sought.stderr
+        found = [pathlib.Path(directory) / f"{kind}-strings.tsv" for kind in ("full", "light")]
+        for recording_path, strings_path in zip((trace, light), found):
+            scanned = run_alone("--ttd-replay", recording_path, "--ttd-strings", str(strings_path))
+            assert scanned.returncode == 0, scanned.stdout + scanned.stderr
+        assert found[0].read_bytes() == found[1].read_bytes()
+
         # A recording that ends before its second checkpoint plays back too.
         short = str(pathlib.Path(directory) / "short.sogttd")
         run("--ttd-record", short, "--ttd-max-instructions", "50000", *emulator_args, sample)
@@ -110,6 +125,10 @@ def main() -> None:
         # A child writes into memory it shares with its parent, which the parent's trace has no events for.
         shared = str(pathlib.Path(directory) / "shared.sogttd")
         run("--enable-children", "--ttd-record", shared, "--ttd-checkpoint-interval", "20000", *emulator_args, sample,
+            "ttd-section-parent")
+        played = play(shared)
+        assert played.returncode == 0, played.stdout + played.stderr
+        run("--enable-children", "--ttd-record", shared, "--ttd-light", "--ttd-checkpoint-interval", "20000", *emulator_args, sample,
             "ttd-section-parent")
         played = play(shared)
         assert played.returncode == 0, played.stdout + played.stderr
