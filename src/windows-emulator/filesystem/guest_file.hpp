@@ -48,6 +48,8 @@ namespace sogen
         bool resize(uint64_t size) const;
         [[nodiscard]] std::optional<struct compat_stat> stat() const;
         [[nodiscard]] std::optional<file_identity> get_identity() const;
+        // Where the path is on the host now, empty if no mount resolves it.
+        [[nodiscard]] std::filesystem::path find_host_path() const;
 
         void defer_rename(const windows_path& new_path, std::u16string spelled = {});
         void set_delete_on_close(bool delete_on_close);
