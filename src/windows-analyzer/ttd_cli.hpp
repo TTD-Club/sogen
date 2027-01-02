@@ -20,6 +20,7 @@ namespace sogen::ttd
     {
         std::filesystem::path record{};
         std::filesystem::path replay{};
+        std::filesystem::path index{};
         bool scan_selfmod{false};
         bool verify_checkpoints{false};
         // Report host writes whose bytes differ from the recording instead of taking the recorded bytes.
@@ -68,6 +69,17 @@ namespace sogen::ttd
             return !this->replay.empty();
         }
 
+        bool indexes() const
+        {
+            return !this->index.empty();
+        }
+
+        // The trace the emulator replays, if any.
+        const std::filesystem::path& replayed_trace() const
+        {
+            return this->indexes() ? this->index : this->replay;
+        }
+
         bool is_plain_seek() const
         {
             return this->replays() && !this->scan_selfmod && !this->verify_checkpoints && this->strings.empty() && this->buffers.empty();
@@ -100,4 +112,5 @@ namespace sogen::ttd
     void prepare_replay(windows_emulator& win_emu, const cli_options& options);
     replay_result replay(windows_emulator& win_emu, const cli_options& options);
     void record(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted);
+    replay_result build_index(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted);
 }

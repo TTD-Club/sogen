@@ -160,6 +160,16 @@ namespace sogen::ttd
     seek_result record_range(windows_emulator& win_emu, trace& recorded, uint64_t from, uint64_t position,
                              const std::filesystem::path& path, uint64_t access_mask = all_access_kinds);
 
+    // Adds the events of `intervals` (between checkpoint i and i + 1) to the index of a light trace, by replaying each like
+    // record_range on one of `emulators`, which work in parallel. An interval is added only if its replay ends with the
+    // recorded registers and memory. `control` as in prepare_keyframes; what was added before an interruption or a failure stays.
+    void index_intervals(trace& recorded, std::span<windows_emulator* const> emulators, std::span<const size_t> intervals,
+                         const operation_control& control = {});
+
+    // The same for the intervals holding positions `start` to `end` that the index lacks.
+    void build_index(trace& recorded, std::span<windows_emulator* const> emulators, uint64_t start = 0, uint64_t end = UINT64_MAX,
+                     const operation_control& control = {});
+
     // Restores the trace's initial state, calls `attach` (to hook analyses such as the replay scans onto the restored
     // emulator), and replays the whole trace, one checkpoint interval at a time as it was recorded, verifying every
     // recorded event. Throws like seek. Without `restore`, the replay starts from the application's own setup on a

@@ -1,4 +1,5 @@
 #include "ttd_session.hpp"
+#include "ttd_index_writer.hpp"
 #include "emulator_state.hpp"
 #include "ttd_build_info.hpp"
 
@@ -795,6 +796,84 @@ namespace sogen::ttd
         }
     }
 
+    namespace
+    {
+        // Runs `work` on `workers` threads, which together replay `total` instructions. For each replay it makes, `work`
+        // takes a control, which adds the replay's progress to that of the others and passes on a cancellation. Only the
+        // calling thread calls `control`.
+        void replay_in_parallel(const size_t workers, const uint64_t total, const operation_control& control,
+                                const std::function<void(size_t worker, const std::function<operation_control()>& next_control)>& work)
+        {
+            std::vector<std::exception_ptr> failures(workers);
+            std::vector<std::thread> threads{};
+            threads.reserve(workers);
+            std::atomic<uint64_t> replayed{};
+            std::atomic<bool> cancelled{};
+            std::atomic<bool> failed{};
+            std::atomic<size_t> finished{};
+            const auto next_control = [&] {
+                return operation_control{
+                    .interrupted = [&] { return cancelled || failed; },
+                    .progress =
+                        [&, reported = uint64_t{}](const uint64_t done, uint64_t) mutable {
+                            replayed += done - reported;
+                            reported = done;
+                        },
+                };
+            };
+            for (size_t worker = 0; worker < workers; ++worker)
+            {
+                threads.emplace_back([&, worker] {
+                    try
+                    {
+                        work(worker, next_control);
+                    }
+                    catch (const operation_cancelled&)
+                    {
+                        // By the calling thread, or because another worker failed.
+                    }
+                    catch (...)
+                    {
+                        failures[worker] = std::current_exception();
+                        failed = true;
+                    }
+                    ++finished;
+                });
+            }
+            while ((control.interrupted || control.progress) && finished < workers)
+            {
+                if (!cancelled)
+                {
+                    try
+                    {
+                        control.report(replayed, total);
+                    }
+                    catch (const operation_cancelled&)
+                    {
+                        cancelled = true;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+            if (cancelled)
+            {
+                throw operation_cancelled();
+            }
+            for (const auto& failure : failures)
+            {
+                if (failure)
+                {
+                    std::rethrow_exception(failure);
+                }
+            }
+            control.report(total, total);
+        }
+    }
+
     seek_result seek(windows_emulator& win_emu, trace& recorded, const uint64_t position, const bool strict,
                      const operation_control& control)
     {
@@ -842,76 +921,19 @@ namespace sogen::ttd
         // Each emulator replays a contiguous run of checkpoint intervals, so it decodes one checkpoint and then keeps
         // going forward. Every emulator needs its own reader: a trace is not safe to use from several threads.
         const auto workers = std::min(emulators.size(), starts.size());
-        std::vector<std::exception_ptr> failures(workers);
-        std::vector<std::thread> threads{};
-        // The workers stop at every keyframe anyway; there they add their progress and look for a cancellation, which
-        // only the calling thread decides (`control` is not called from the workers).
-        std::atomic<uint64_t> replayed{};
-        std::atomic<bool> cancelled{};
-        std::atomic<size_t> finished{};
-        for (size_t worker = 0; worker < workers; ++worker)
-        {
-            const auto first = starts[worker * starts.size() / workers];
-            const auto next = (worker + 1) * starts.size() / workers;
-            const auto last = next < starts.size() ? starts[next] : end;
-            threads.emplace_back([&, emulator = emulators[worker], worker, first, last] {
-                uint64_t reported = 0;
-                const operation_control worker_control{
-                    .interrupted = [&] { return cancelled.load(); },
-                    .progress =
-                        [&](const uint64_t done, uint64_t) {
-                            replayed += done - reported;
-                            reported = done;
-                        },
-                };
-                try
-                {
-                    trace reader(recorded.path());
-                    share_keyframes(reader, recorded);
-                    restore_checkpoint(*emulator, reader, first);
-                    auto& store = keyframes(reader);
-                    store.capture(*emulator, true);
-                    replay_range(*emulator, reader, first, last, false, true, {}, &store, true, true, worker_control);
-                }
-                catch (...)
-                {
-                    failures[worker] = std::current_exception();
-                }
-                ++finished;
-            });
-        }
-        const auto total = end - recorded.start_position();
-        while ((control.interrupted || control.progress) && finished < workers)
-        {
-            if (!cancelled)
-            {
-                try
-                {
-                    control.report(replayed, total);
-                }
-                catch (const operation_cancelled&)
-                {
-                    cancelled = true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        for (auto& thread : threads)
-        {
-            thread.join();
-        }
-        if (cancelled)
-        {
-            throw operation_cancelled();
-        }
-        for (const auto& failure : failures)
-        {
-            if (failure)
-            {
-                std::rethrow_exception(failure);
-            }
-        }
-        control.report(total, total);
+        replay_in_parallel(workers, end - recorded.start_position(), control,
+                           [&](const size_t worker, const std::function<operation_control()>& next_control) {
+                               const auto first = starts[worker * starts.size() / workers];
+                               const auto next = (worker + 1) * starts.size() / workers;
+                               const auto last = next < starts.size() ? starts[next] : end;
+                               auto& emulator = *emulators[worker];
+                               trace reader(recorded.path());
+                               share_keyframes(reader, recorded);
+                               restore_checkpoint(emulator, reader, first);
+                               auto& store = keyframes(reader);
+                               store.capture(emulator, true);
+                               replay_range(emulator, reader, first, last, false, true, {}, &store, true, true, next_control());
+                           });
     }
 
     seek_result run_to(windows_emulator& win_emu, trace& recorded, const uint64_t position, const bool strict,
@@ -936,6 +958,162 @@ namespace sogen::ttd
         return replay_range(win_emu, recorded, from, position, strict, false, {}, nullptr, true, false, control);
     }
 
+    namespace
+    {
+        enum class state_comparison : uint8_t
+        {
+            complete,
+            // Registers, memory and section contents. Open files and other host objects, which the events do not show, can
+            // differ when an interval is replayed long after the recording.
+            guest,
+        };
+
+        bool has_recorded_state(const windows_emulator& win_emu, const std::span<const std::byte> expected,
+                                const state_comparison comparison)
+        {
+            windows_emulator::state_layout layout{};
+            const auto state = snapshot::create_emulator_state(win_emu, expected.size(), {}, layout);
+            if (comparison == state_comparison::complete)
+            {
+                return std::ranges::equal(state, expected);
+            }
+            const auto observed = std::span(state);
+            const auto memory_end = layout.memory_contents.second;
+            const auto section_size = observed.size() - layout.section_views;
+            return expected.size() >= memory_end + section_size &&
+                   std::ranges::equal(observed.first(memory_end), expected.first(memory_end)) &&
+                   std::ranges::equal(observed.last(section_size), expected.last(section_size));
+        }
+
+        // Replays from the checkpoint at `from` to `position` beside the recorder that `create_recorder` makes, which
+        // gets a checkpoint at each of `checkpoints`. The file at `path`, which it writes, is removed if that fails.
+        seek_result record_replay(windows_emulator& win_emu, trace& recorded, const uint64_t from, const uint64_t position,
+                                  const std::filesystem::path& path, const std::span<const uint64_t> checkpoints,
+                                  const state_comparison comparison, const std::function<std::unique_ptr<recorder>()>& create_recorder,
+                                  const operation_control& control = {})
+        {
+            prepare_emulator(win_emu, recorded);
+            restore_checkpoint(win_emu, recorded, from);
+            const event_read_ahead read_ahead(recorded, from, position);
+            auto discard = utils::finally([&] {
+                std::error_code ignored{};
+                std::filesystem::remove(path, ignored);
+            });
+            try
+            {
+                replay_verifier verifier(win_emu, recorded, from);
+                const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from),
+                                   [&verifier] { return verifier.position(); });
+                const auto replay_recorder = create_recorder();
+                verifier.share_with(*replay_recorder);
+                const auto at_checkpoint = [&] {
+                    if (!verifier.diverged())
+                    {
+                        replay_recorder->checkpoint();
+                    }
+                };
+                const auto reached = run_intervals(win_emu, recorded, position, checkpoints, at_checkpoint, control);
+                verifier.finish();
+                if (!reached)
+                {
+                    std::ostringstream message;
+                    message << "TTD replay reached position " << std::hex << win_emu.get_executed_instructions() << " instead of "
+                            << position;
+                    throw divergence_error(message.str());
+                }
+                if (recorded.checkpoint_step_for(position) == position &&
+                    !has_recorded_state(win_emu, *recorded.checkpoint_for_step(position).state, comparison))
+                {
+                    std::ostringstream message;
+                    message << "TTD replay reached checkpoint " << std::hex << position << " in another state than the recording";
+                    throw divergence_error(message.str());
+                }
+                replay_recorder->finish();
+                discard.cancel();
+                return {
+                    .checkpoint = from, .verified_events = verifier.verified_events(), .substituted_inputs = verifier.substituted_inputs()};
+            }
+            catch (const divergence_error& e)
+            {
+                throw divergence_error(e.what() + difference_suffix(manifest_differences(win_emu, recorded)));
+            }
+        }
+
+        void index_interval(windows_emulator& win_emu, trace& recorded, const size_t interval, index_writer& writer,
+                            const operation_control& control)
+        {
+            const auto checkpoints = recorded.checkpoints();
+            const auto from = interval ? checkpoints[interval - 1].step : recorded.start_position();
+            auto path = index_path(recorded.path());
+            path += "." + std::to_string(interval) + ".tmp";
+            segment_recording segment{.bulk_block = checkpoints.size() + 1 + interval,
+                                      .recorded_bulk = {.block = interval, .bytes = recorded.large_access_data(interval)}};
+            record_replay(
+                win_emu, recorded, from, checkpoints[interval].step, path, {}, state_comparison::guest,
+                [&] {
+                    return std::make_unique<recorder>(win_emu, path, all_access_kinds, manifest_entries{}, &recorded, recording_mode::full,
+                                                      std::move(segment));
+                },
+                control);
+            const auto discard = utils::finally([&] {
+                std::error_code ignored{};
+                std::filesystem::remove(path, ignored);
+            });
+            {
+                std::ifstream file(path, std::ios::binary);
+                recorded.check_segment(
+                    interval, std::make_shared<const index_segment>(read_index_segment(file, 0, std::filesystem::file_size(path))));
+            }
+            writer.add(interval, path);
+        }
+    }
+
+    void index_intervals(trace& recorded, const std::span<windows_emulator* const> emulators, const std::span<const size_t> intervals,
+                         const operation_control& control)
+    {
+        if (!recorded.light())
+        {
+            throw std::invalid_argument("Only light TTD traces have an index");
+        }
+        if (emulators.empty())
+        {
+            throw std::invalid_argument("Indexing a TTD trace needs an emulator");
+        }
+        for (const auto* emulator : emulators)
+        {
+            require_deterministic(*emulator);
+        }
+        const auto checkpoints = recorded.checkpoints();
+        uint64_t total = 0;
+        for (const auto interval : intervals)
+        {
+            total += checkpoints[interval].step - (interval ? checkpoints[interval - 1].step : recorded.start_position());
+        }
+        if (intervals.empty())
+        {
+            return;
+        }
+
+        index_writer writer(recorded);
+        std::atomic<size_t> next{};
+        replay_in_parallel(std::min(emulators.size(), intervals.size()), total, control,
+                           [&](const size_t worker, const std::function<operation_control()>& next_control) {
+                               trace reader(recorded.path());
+                               for (auto index = next++; index < intervals.size(); index = next++)
+                               {
+                                   const auto worker_control = next_control();
+                                   worker_control.check();
+                                   index_interval(*emulators[worker], reader, intervals[index], writer, worker_control);
+                               }
+                           });
+    }
+
+    void build_index(trace& recorded, const std::span<windows_emulator* const> emulators, const uint64_t start, const uint64_t end,
+                     const operation_control& control)
+    {
+        index_intervals(recorded, emulators, recorded.unindexed_intervals(start, end), control);
+    }
+
     seek_result record_range(windows_emulator& win_emu, trace& recorded, const uint64_t from, const uint64_t position,
                              const std::filesystem::path& path, const uint64_t access_mask)
     {
@@ -952,9 +1130,6 @@ namespace sogen::ttd
         {
             throw std::invalid_argument("A replay cannot be recorded over its own trace");
         }
-        prepare_emulator(win_emu, recorded);
-        restore_checkpoint(win_emu, recorded, from);
-
         std::vector<uint64_t> checkpoints{};
         for (const auto& checkpoint : recorded.checkpoints())
         {
@@ -963,46 +1138,8 @@ namespace sogen::ttd
                 checkpoints.push_back(checkpoint.step);
             }
         }
-
-        const event_read_ahead read_ahead(recorded, from, position);
-        auto discard = utils::finally([&] {
-            std::error_code ignored{};
-            std::filesystem::remove(path, ignored);
-        });
-        try
-        {
-            replay_verifier verifier(win_emu, recorded, from);
-            const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from), [&verifier] { return verifier.position(); });
-            recorder replay_recorder(win_emu, path, access_mask, recorded.manifest(), &recorded);
-            verifier.share_with(replay_recorder);
-            const auto reached = run_intervals(win_emu, recorded, position, checkpoints, [&] {
-                if (!verifier.diverged())
-                {
-                    replay_recorder.checkpoint();
-                }
-            });
-            verifier.finish();
-            if (!reached)
-            {
-                std::ostringstream message;
-                message << "TTD replay reached position " << std::hex << win_emu.get_executed_instructions() << " instead of " << position;
-                throw divergence_error(message.str());
-            }
-            if (recorded.checkpoint_step_for(position) == position &&
-                !std::ranges::equal(snapshot::create_emulator_state(win_emu), *recorded.checkpoint_for_step(position).state))
-            {
-                std::ostringstream message;
-                message << "TTD replay reached checkpoint " << std::hex << position << " in another state than the recording";
-                throw divergence_error(message.str());
-            }
-            replay_recorder.finish();
-            discard.cancel();
-            return {.checkpoint = from, .verified_events = verifier.verified_events(), .substituted_inputs = verifier.substituted_inputs()};
-        }
-        catch (const divergence_error& e)
-        {
-            throw divergence_error(e.what() + difference_suffix(manifest_differences(win_emu, recorded)));
-        }
+        return record_replay(win_emu, recorded, from, position, path, checkpoints, state_comparison::complete,
+                             [&] { return std::make_unique<recorder>(win_emu, path, access_mask, recorded.manifest(), &recorded); });
     }
 
     seek_result replay_to_end(windows_emulator& win_emu, trace& recorded, const std::function<void()>& attach, const bool strict,

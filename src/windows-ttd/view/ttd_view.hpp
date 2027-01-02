@@ -50,6 +50,9 @@ namespace sogen::ttd
         }
 
       private:
+        friend std::vector<cpu_view> cpu_views_at(trace& recorded, std::span<const uint64_t> positions);
+        static std::vector<cpu_view> replay_cpu_views(trace& recorded, std::span<const uint64_t> positions);
+
         std::vector<std::byte> registers_{};
         std::unique_ptr<x86_64_emulator> cpu_{};
         uint64_t position_{};

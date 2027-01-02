@@ -477,6 +477,9 @@ namespace sogen::ttd
     {
         app.add_option("--ttd-record", options.record, "Record a checkpointed TTD trace");
         app.add_option("--ttd-replay", options.replay, "Restore a TTD trace snapshot");
+        app.add_option("--ttd-index", options.index,
+                       "Replay a light TTD trace (positions --ttd-from to --ttd-to) and keep the guest's accesses in the index file "
+                       "beside it, where queries find them");
         app.add_flag("--ttd-scan-selfmod", options.scan_selfmod, "Replay a TTD trace to find written-then-executed code waves");
         app.add_flag("--ttd-verify-checkpoints", options.verify_checkpoints,
                      "Replay each TTD checkpoint interval and compare the reached state with the next checkpoint");
@@ -518,15 +521,15 @@ namespace sogen::ttd
             ->check(CLI::IsMember({"read", "write", "host-write", "execute", "all"}));
         app.add_option("--ttd-address", options.address, "First address for TTD access query or self-modifying-code filter");
         app.add_option("--ttd-size", options.size, "Byte length for TTD access query or self-modifying-code filter");
-        app.add_option("--ttd-from", options.from, "First instruction position for TTD access query");
-        app.add_option("--ttd-to", options.to, "Last instruction position for TTD access query");
+        app.add_option("--ttd-from", options.from, "First instruction position for TTD access query or --ttd-index");
+        app.add_option("--ttd-to", options.to, "Last instruction position for TTD access query or --ttd-index");
         app.add_flag("--ttd-next-access,--ttd-next-write", options.next_access, "Find the next matching access after --ttd-from");
         app.add_flag("--ttd-prev-access,--ttd-prev-write", options.previous_access, "Find the previous matching access before --ttd-from");
     }
 
     void validate(const cli_options& options, const analyzer_configuration& configuration)
     {
-        const auto active = options.records() || options.replays();
+        const auto active = options.records() || options.replays() || options.indexes();
         if (active && configuration.vcpu_count != 1)
         {
             throw std::runtime_error("TTD POC requires --vcpus 1");
@@ -534,6 +537,10 @@ namespace sogen::ttd
         if (options.records() && options.replays())
         {
             throw std::runtime_error("TTD record and replay cannot be combined");
+        }
+        if (options.indexes() && (options.records() || options.replays()))
+        {
+            throw std::runtime_error("--ttd-index cannot be combined with --ttd-record or --ttd-replay");
         }
         if (active && (configuration.gdb || configuration.snapshot_input))
         {
@@ -611,11 +618,11 @@ namespace sogen::ttd
 
     void apply_recorded_clock_contract(cli_options& options)
     {
-        if (!options.replays())
+        if (options.replayed_trace().empty())
         {
             return;
         }
-        trace recorded{options.replay};
+        trace recorded{options.replayed_trace()};
         const auto value = recorded.manifest_value("virtual_clock_rate");
         if (!value)
         {
@@ -653,21 +660,21 @@ namespace sogen::ttd
 
     bool needs_hive_files(const cli_options& options)
     {
-        return !options.replays() || !trace(options.replay).has_registry_hives();
+        return options.replayed_trace().empty() || !trace(options.replayed_trace()).has_registry_hives();
     }
 
     void prepare_replay(windows_emulator& win_emu, const cli_options& options)
     {
-        if (!options.replays())
+        if (options.replayed_trace().empty())
         {
             return;
         }
         // Before anything sets up the process, which reads the registry and
         // exposes system geometry through the PEB and shared user data.
-        trace recorded(options.replay);
+        trace recorded(options.replayed_trace());
         prepare_emulator(win_emu, recorded);
-        // A plain seek and the string scan restore their checkpoint themselves; the other scans start from the setup.
-        if (options.scan_selfmod || !options.buffers.empty() || !options.strings.empty() || options.is_plain_seek())
+        // A plain seek, the string scan and indexing restore their checkpoint themselves; the other scans start from the setup.
+        if (options.indexes() || options.scan_selfmod || !options.buffers.empty() || !options.strings.empty() || options.is_plain_seek())
         {
             return;
         }
@@ -732,5 +739,29 @@ namespace sogen::ttd
                     },
                     interrupted);
         win_emu.log.log("TTD recorded %llu instructions\n", static_cast<unsigned long long>(win_emu.get_executed_instructions()));
+    }
+
+    replay_result build_index(windows_emulator& win_emu, const cli_options& options, const std::function<bool()>& interrupted)
+    {
+        trace recorded(options.index);
+        auto* const emulator = &win_emu;
+        try
+        {
+            ttd::build_index(recorded, std::span(&emulator, 1), options.from, options.to, {.interrupted = interrupted});
+        }
+        catch (const operation_cancelled&)
+        {
+            win_emu.log.warn("TTD indexing was interrupted\n");
+        }
+        catch (const std::runtime_error& e)
+        {
+            return {.failure = e.what()};
+        }
+        for (const auto& [first, last] : recorded.indexed_ranges())
+        {
+            win_emu.log.log("TTD index holds positions %llx to %llx\n", static_cast<unsigned long long>(first),
+                            static_cast<unsigned long long>(last));
+        }
+        return {};
     }
 }

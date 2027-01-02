@@ -48,6 +48,8 @@ namespace sogen
         opt_func<void(uint64_t address, uint64_t length, memory_permission)> on_memory_protect{};
         opt_func<void(uint64_t address, uint64_t length, memory_permission, bool commit)> on_memory_allocate{};
         opt_func<void(uint64_t address, uint64_t length, memory_operation, memory_violation_type type)> on_memory_violate{};
+        // A guest write that faulted, before anything handles that.
+        utils::callback_list<void(uint64_t address, size_t size)> on_write_fault{};
 
         opt_func<void()> on_rdtsc{};
         opt_func<void()> on_rdtscp{};

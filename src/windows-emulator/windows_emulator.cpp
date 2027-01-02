@@ -1997,6 +1997,11 @@ namespace sogen
             auto& vcpu = this->vcpu(cpu.index());
             const scoped_dispatch dispatch(*this, vcpu);
             auto* x64 = dynamic_cast<x86_64_cpu*>(&vcpu.cpu);
+            if (operation == memory_operation::write)
+            {
+                this->callbacks.on_write_fault(address, size);
+            }
+
             if (x64 && x64->reg<uint16_t>(x86_register::cs) == 0x33)
             {
                 // loading gs selector only works in 64-bit mode
