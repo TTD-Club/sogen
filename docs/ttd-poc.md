@@ -90,6 +90,7 @@ with ttd.Trace("sample.sogttd") as trace:
     # DLLs, NLS tables and other files the guest mapped are opened with their recorded contents where the root lacks
     # them or has other versions (also counted), so a replay does not need the recording's DLLs. Nor does it need
     # the program with create_emulator(..., trace=trace); add load_registry=False to leave out the registry hives too.
+    # Folders the guest opened as such are opened as empty ones where the root lacks them (counted too).
     # An emulation root then only needs the folders of its drives, such as filesys/c, where the guest creates files.
     emu = ttd.create_emulator("c:/sample.exe", emulation_root="root")
     replay = ttd.Replay(trace, emu)

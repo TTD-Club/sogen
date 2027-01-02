@@ -163,6 +163,27 @@ namespace sogen::test
         EXPECT_EQ(4, fs.stat(existing)->st_size);
     }
 
+    TEST_F(FileSystemTest, FolderFallbackDescribesOnlyMissingPaths)
+    {
+        const windows_path existing{'c', {u"x.txt"}};
+        const windows_path missing{'c', {u"missing"}};
+        const windows_path refused{'c', {u"other"}};
+
+        file_system fs{this->root, filesystem_mode::read_write};
+        fs.set_folder_fallback([&](const windows_path& path) { return path != refused; });
+
+        const auto folder = fs.stat(missing);
+        ASSERT_TRUE(folder);
+        EXPECT_EQ(S_IFDIR, folder->st_mode & S_IFMT);
+        EXPECT_TRUE(fs.list_directory(missing).empty());
+        EXPECT_FALSE(std::filesystem::exists(this->root / "c" / "missing"));
+        EXPECT_EQ(S_IFREG, fs.stat(existing)->st_mode & S_IFMT);
+        EXPECT_FALSE(fs.stat(refused));
+
+        fs.set_folder_fallback({});
+        EXPECT_FALSE(fs.stat(missing));
+    }
+
     TEST_F(FileSystemTest, DeepestMountWins)
     {
         file_system fs{this->root};

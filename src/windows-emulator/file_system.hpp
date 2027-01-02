@@ -66,6 +66,9 @@ namespace sogen
         // or not. Opens for writing still reach the file itself.
         void set_file_replacement(std::function<file_contents(const windows_path&)> replacement);
 
+        // While set, a path it accepts that does not exist is described as an empty folder.
+        void set_folder_fallback(std::function<bool(const windows_path&)> fallback);
+
         std::set<char> list_drives() const;
         uint8_t drive_type(char drive) const;
 
@@ -139,6 +142,7 @@ namespace sogen
         std::unordered_map<windows_path, mount_entry> mounts_{};
         std::unordered_map<windows_path, std::weak_ptr<file_state>> open_files_{};
         std::function<file_contents(const windows_path&)> replacement_{};
+        std::function<bool(const windows_path&)> folder_fallback_{};
 #ifdef OS_WINDOWS
         bool host_passthrough_{false};
 #endif

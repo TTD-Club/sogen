@@ -28,7 +28,8 @@ namespace sogen
             return !root_stat || is_directory(*root_stat);
         }
 
-        // Folders above a mount and replaced files have no file of their own, so their stable file ID comes from their path.
+        // Folders above a mount, replaced files and fallback folders have no file of their own, so their stable file ID comes
+        // from their path.
         uint64_t path_file_id(const windows_path& path)
         {
             uint64_t hash = 0xcbf29ce484222325;
@@ -222,6 +223,11 @@ namespace sogen
         this->replacement_ = std::move(replacement);
     }
 
+    void file_system::set_folder_fallback(std::function<bool(const windows_path&)> fallback)
+    {
+        this->folder_fallback_ = std::move(fallback);
+    }
+
     file_contents file_system::find_replacement(const windows_path& path) const
     {
         return this->replacement_ ? this->replacement_(path) : nullptr;
@@ -248,7 +254,15 @@ namespace sogen
             return this->describe_replacement(path, contents);
         }
 
-        return this->stat_mounted(path);
+        auto info = this->stat_mounted(path);
+        if (!info && this->folder_fallback_ && this->folder_fallback_(path))
+        {
+            info.emplace();
+            info->st_mode = S_IFDIR | 0755;
+            info->st_nlink = 1;
+            info->st_ino = path_file_id(path.lexically_normal());
+        }
+        return info;
     }
 
     std::optional<struct compat_stat> file_system::stat_mounted(const windows_path& path) const

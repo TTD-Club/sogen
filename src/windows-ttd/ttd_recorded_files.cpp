@@ -170,17 +170,20 @@ namespace sogen::ttd
         syscall_enter_ = syscall_callback(emu_.callbacks.on_syscall_enter, [this](const uint32_t id) { enter_syscall(id); });
         syscall_exit_ = syscall_callback(emu_.callbacks.on_syscall_exit, [this](uint32_t) { in_syscall_ = false; });
         emu_.file_sys.set_file_replacement([this](const windows_path& path) { return find(path); });
+        emu_.file_sys.set_folder_fallback([this](const windows_path&) { return provide_folder(); });
     }
 
     recorded_files::~recorded_files()
     {
         emu_.file_sys.set_file_replacement({});
+        emu_.file_sys.set_folder_fallback({});
     }
 
     void recorded_files::enter_syscall(const uint32_t id)
     {
         in_syscall_ = true;
         opens_files_ = false;
+        opens_folder_ = false;
         maps_files_ = false;
         counted_ = false;
         syscall_ = syscall_at(emu_.get_executed_instructions());
@@ -194,15 +197,39 @@ namespace sogen::ttd
         {
             // Any other disposition may create the file, so whether it exists has to come from the emulator's own files.
             constexpr uint64_t create_disposition_offset = 0x40;
-            auto& cpu = emu_.active_x64_cpu();
-            ULONG disposition{};
-            opens_files_ =
-                cpu.try_read_memory(cpu.reg<uint64_t>(x86_register::rsp) + create_disposition_offset, &disposition, sizeof(disposition)) &&
-                disposition == FILE_OPEN;
+            constexpr uint64_t create_options_offset = 0x48;
+            opens_files_ = stack_argument(create_disposition_offset) == FILE_OPEN;
+            opens_folder_ = opens_files_ && (stack_argument(create_options_offset) & FILE_DIRECTORY_FILE);
             return;
+        }
+        if (name == "NtOpenFile")
+        {
+            constexpr uint64_t open_options_offset = 0x30;
+            opens_folder_ = (stack_argument(open_options_offset) & FILE_DIRECTORY_FILE) != 0;
         }
         maps_files_ = is_one_of(mapping_syscalls, name);
         opens_files_ = maps_files_ || is_one_of(opening_syscalls, name);
+    }
+
+    ULONG recorded_files::stack_argument(const uint64_t offset) const
+    {
+        auto& cpu = emu_.active_x64_cpu();
+        ULONG value{};
+        return cpu.try_read_memory(cpu.reg<uint64_t>(x86_register::rsp) + offset, &value, sizeof(value)) ? value : 0;
+    }
+
+    // Without the folder, the emulator would store no handle for it, and its later handles would not be the recorded ones.
+    bool recorded_files::provide_folder()
+    {
+        if (!in_syscall_ || !opens_folder_)
+        {
+            return false;
+        }
+        if (!std::exchange(counted_, true))
+        {
+            ++uses_;
+        }
+        return true;
     }
 
     file_contents recorded_files::find(const windows_path& path)
