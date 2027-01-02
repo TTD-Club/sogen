@@ -88,7 +88,9 @@ with ttd.Trace("sample.sogttd") as trace:
     # divergence. Syscalls whose live writes or result differ (a network answer, a missing file) and host writes with
     # other live bytes take the recorded ones (result.substituted_inputs counts them) unless Replay(..., strict=True).
     # DLLs, NLS tables and other files the guest mapped are opened with their recorded contents where the root lacks
-    # them or has other versions (also counted), so a replay needs only the program, not the recording's DLLs.
+    # them or has other versions (also counted), so a replay does not need the recording's DLLs. Nor does it need
+    # the program with create_emulator(..., trace=trace); add load_registry=False to leave out the registry hives too.
+    # An emulation root then only needs the folders of its drives, such as filesys/c, where the guest creates files.
     emu = ttd.create_emulator("c:/sample.exe", emulation_root="root")
     replay = ttd.Replay(trace, emu)
     replay.seek(store.position - 1)                 # also seeks backwards
@@ -139,7 +141,7 @@ checkpoint, and replays deliver them from there. An emulator made with `sogen.wi
 also lacks the CPUID overrides and would diverge at the first CPUID. `test/ttd_python_test.py` covers queries,
 the manifest, replay of a CLI trace, a fork and a recorded fork (replayed in Python and the CLI), divergence and
 CPUID-mismatch errors, the replay scans (also on a fork), the syscall, module, and thread lists, a replay after an
-input file the recording saw was deleted, a replay without any DLLs, and replay of a Python trace in the CLI. The Python
+input file the recording saw was deleted, a replay in an empty root, and replay of a Python trace in the CLI. The Python
 scans start from the trace's initial checkpoint, so they also work on a recorded fork, as does `--ttd-strings`;
 `--ttd-buffers` and `--ttd-scan-selfmod` start from the application's setup and need a trace that starts at
 position 0. Every replay scan verifies all recorded events, takes recorded inputs unless strict, and delivers
@@ -377,8 +379,7 @@ stub or legitimate generated code rather than an unpacked payload entry.
 Replay to one step before the selected execution and use `--ttd-dump-image`
 with `--ttd-dump-address` and `--ttd-dump-size` to capture the relevant guest
 region. The output is raw mapped memory, with unmapped pages zero-filled; it
-is not a reconstructed on-disk PE with repaired imports or sections. The dump
-still needs the original application; the DLLs come from the trace.
+is not a reconstructed on-disk PE with repaired imports or sections.
 
 For a trace with write events, `--ttd-scan-selfmod` starts a fresh emulation,
 verifies every recorded event as a seek does (taking recorded inputs unless

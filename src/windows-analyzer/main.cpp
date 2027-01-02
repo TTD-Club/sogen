@@ -1217,6 +1217,12 @@ namespace sogen
             return app_settings;
         }
 
+        PEMachineType detect_application_machine(const analysis_options& options, const application_settings& app_settings)
+        {
+            const auto recorded = ttd::recorded_machine(options.ttd);
+            return recorded ? *recorded : get_application_machine(create_emulator_settings(options), app_settings);
+        }
+
 #ifndef OS_EMSCRIPTEN
         PEMachineType get_target_machine(const analysis_options& options, const std::span<const std::string_view> args)
         {
@@ -1235,7 +1241,7 @@ namespace sogen
                 return PEMachineType::AMD64;
             }
 
-            return get_application_machine(create_emulator_settings(options), create_application_settings(options, args));
+            return detect_application_machine(options, create_application_settings(options, args));
         }
 #endif
 
@@ -1252,7 +1258,7 @@ namespace sogen
                                                                       emulator_interfaces interfaces = {})
         {
             auto app_settings = create_application_settings(options, args);
-            const auto machine = get_application_machine(create_emulator_settings(options), app_settings);
+            const auto machine = detect_application_machine(options, app_settings);
             const auto settings = create_emulator_settings(options, machine);
             return std::make_unique<windows_emulator>(create_configured_backend(options, machine), std::move(app_settings), settings,
                                                       emulator_callbacks{}, std::move(interfaces));
