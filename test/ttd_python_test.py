@@ -762,6 +762,21 @@ def main() -> None:
                         del open_replay
                 assert not (bare_root / "filesys" / "c" / "windows").exists()
 
+            # A file the recording did not find, which the emulator now has: an open that succeeded would give the DLL loaded
+            # after it another handle than the recorded one.
+            missing_trace = str(pathlib.Path(directory) / "missing-file.sogttd")
+            with ttd.record(ttd.create_emulator(sample, ["ttd-missing-file"], headless=True, **settings), missing_trace,
+                            checkpoint_interval=100000) as missing_file:
+                input_file.write_text("ttd")
+                try:
+                    found_replay = ttd.Replay(
+                        missing_file, ttd.create_emulator(sample, ["ttd-missing-file"], headless=True, **settings))
+                    assert found_replay.strings() and found_replay.position == missing_file.instruction_count
+                    assert found_replay.emulator.process.exit_status == 0, found_replay.emulator.process.exit_status
+                    del found_replay
+                finally:
+                    input_file.unlink()
+
             # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the
             # replay took from the recording instead of its own results.
             host_writes_trace = str(pathlib.Path(directory) / "host-writes.sogttd")

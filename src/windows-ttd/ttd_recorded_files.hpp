@@ -25,8 +25,9 @@ namespace sogen::ttd
 
     // While it exists, the files the recording mapped into the guest (images, file views and NLS tables) are opened with
     // their recorded contents where the emulator's own file is missing or another one. Other files and folders the
-    // recording opened get a stand-in where the emulator cannot open them. Create it before restoring a checkpoint, which
-    // reopens the guest's files, and keep it until the replay ends.
+    // recording opened get a stand-in where the emulator cannot open them, and those it failed to open fail again where the
+    // emulator has them. Create it before restoring a checkpoint, which reopens the guest's files, and keep it until the
+    // replay ends.
     class recorded_files
     {
       public:
@@ -80,14 +81,18 @@ namespace sogen::ttd
         bool in_syscall_{};
         bool opens_files_{};
         bool opens_path_{};
+        bool fails_open_{};
         bool maps_files_{};
         bool counted_{};
         bool reading_own_file_{};
         uint64_t uses_{};
         syscall_callback syscall_enter_{};
         syscall_callback syscall_exit_{};
+        // The emulator's own callback, which this replaces.
+        std::optional<decltype(emulator_callbacks::on_syscall)> observer_{};
 
         void enter_syscall(uint32_t id);
+        instruction_hook_continuation dispatch_syscall(uint32_t id, std::string_view name) const;
         bool provides_open();
         file_contents find(const windows_path& path);
         std::span<const mapping> mappings_of(const windows_path& path);
