@@ -2502,6 +2502,10 @@ namespace sogen::ttd
     void replay_verifier::diverge(const std::string& message)
     {
         error_ = message;
+        if (!first_other_outcome_.empty())
+        {
+            *error_ += "\nThe cause can be an earlier difference: " + first_other_outcome_;
+        }
         emu_.stop();
     }
 
@@ -2643,6 +2647,16 @@ namespace sogen::ttd
             }
             diverge(message.str());
             return;
+        }
+
+        const auto name = trace_.syscall_name(expected.id).value_or("");
+        const auto returns_status = name.starts_with("Nt") && !name.starts_with("NtUser") && !name.starts_with("NtGdi");
+        if (returns_status && first_other_outcome_.empty() &&
+            NT_SUCCESS(static_cast<NTSTATUS>(result)) != NT_SUCCESS(static_cast<NTSTATUS>(expected.result)))
+        {
+            std::ostringstream outcome;
+            outcome << syscall_description(expected) << " returned 0x" << std::hex << result << ", recorded 0x" << expected.result;
+            first_other_outcome_ = outcome.str();
         }
 
         // The guest gets what the recording gave it: the live host writes are undone, newest first, then the recorded

@@ -574,6 +574,9 @@ namespace sogen::ttd
         // Set while writing recorded bytes, whose own host-write notification is not an event.
         bool substituting_{};
         uint64_t substituted_inputs_{};
+        // The first system call that succeeded or failed unlike the recorded one: what the emulator then lacks or has too much
+        // can make the replay diverge much later.
+        std::string first_other_outcome_{};
         const recorded_files* files_{};
         uint64_t earlier_file_uses_{};
 

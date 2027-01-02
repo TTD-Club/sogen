@@ -169,12 +169,18 @@ namespace sogen::ttd
         }
         syscall_enter_ = syscall_callback(emu_.callbacks.on_syscall_enter, [this](const uint32_t id) { enter_syscall(id); });
         syscall_exit_ = syscall_callback(emu_.callbacks.on_syscall_exit, [this](uint32_t) { in_syscall_ = false; });
+        observer_ = std::exchange(emu_.callbacks.on_syscall,
+                                  [this](const uint32_t id, const std::string_view name) { return dispatch_syscall(id, name); });
         emu_.file_sys.set_file_replacement([this](const windows_path& path) { return find(path); });
         emu_.file_sys.set_open_fallback([this](const windows_path&) { return provides_open(); });
     }
 
     recorded_files::~recorded_files()
     {
+        if (observer_)
+        {
+            emu_.callbacks.on_syscall = std::move(*observer_);
+        }
         emu_.file_sys.set_file_replacement({});
         emu_.file_sys.set_open_fallback({});
     }
@@ -185,14 +191,20 @@ namespace sogen::ttd
         opens_files_ = false;
         opens_path_ = false;
         maps_files_ = false;
+        fails_open_ = false;
         counted_ = false;
         syscall_ = syscall_at(emu_.get_executed_instructions());
-        if (!syscall_ || syscall_->id != id || !NT_SUCCESS(static_cast<NTSTATUS>(syscall_->result)))
+        if (!syscall_ || syscall_->id != id)
         {
             syscall_ = nullptr;
             return;
         }
         const auto name = trace_.syscall_name(id).value_or("");
+        if (!NT_SUCCESS(static_cast<NTSTATUS>(syscall_->result)))
+        {
+            fails_open_ = name == "NtCreateFile" || name == "NtOpenFile";
+            return;
+        }
         if (name == "NtCreateFile")
         {
             // Any other disposition may create the file, so whether it exists has to come from the emulator's own files.
@@ -208,6 +220,18 @@ namespace sogen::ttd
         opens_path_ = name == "NtOpenFile";
         maps_files_ = is_one_of(mapping_syscalls, name);
         opens_files_ = maps_files_ || is_one_of(opening_syscalls, name);
+    }
+
+    // A handle for an open that failed in the recording would shift the values of all later ones, so the handler does not run.
+    instruction_hook_continuation recorded_files::dispatch_syscall(const uint32_t id, const std::string_view name) const
+    {
+        const auto continuation = (*observer_)(id, name);
+        if (!fails_open_ || emu_.process.instrumentation_callback || continuation == instruction_hook_continuation::skip_instruction)
+        {
+            return continuation;
+        }
+        emu_.active_x64_cpu().reg<uint64_t>(x86_register::rax, syscall_->result);
+        return instruction_hook_continuation::skip_instruction;
     }
 
     // Without an object for a recorded open, the emulator's later handles would not be the recorded ones. The guest gets the

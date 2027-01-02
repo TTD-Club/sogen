@@ -325,6 +325,13 @@ namespace
         return library && read && std::string_view(text.data(), size) == "ttd" ? 0 : 14;
     }
 
+    // The input file, which is missing, and then a DLL, whose file gets the next handle.
+    int load_library_after_missing_file()
+    {
+        auto* const file = CreateFileA(input_path().data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        return file == INVALID_HANDLE_VALUE && LoadLibraryA("version.dll") ? 0 : 15;
+    }
+
     // Window input arrives between instruction slices; each Sleep gives the emulator a chance to deliver it.
     void wait_for_window_input()
     {
@@ -384,6 +391,10 @@ int main(const int argc, char** argv)
     if (argc > 1 && std::strcmp(argv[1], "ttd-open-files") == 0)
     {
         return load_library_beside_open_files();
+    }
+    if (argc > 1 && std::strcmp(argv[1], "ttd-missing-file") == 0)
+    {
+        return load_library_after_missing_file();
     }
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* illegal = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
