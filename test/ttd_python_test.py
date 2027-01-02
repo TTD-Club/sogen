@@ -461,6 +461,46 @@ def main() -> None:
         buffers = replay.buffers()
         assert buffers and all(buffer.size == len(buffer.data) for buffer in buffers), buffers
 
+        # Without an emulator a replay needs only the trace, and shows the same guest. It moves backwards too.
+        alone = ttd.Replay(trace)
+        assert alone.position == trace.start_position and not alone.has_emulator
+        registers = [sogen.Register.rip, sogen.Register.rsp, sogen.Register.rax, sogen.Register.rflags]
+        for position in (load.position, store.position - 1, store.position, trace.checkpoints[1], trace.instruction_count):
+            alone.seek(position)
+            replay.seek(position)
+            assert alone.position == position
+            assert [alone.read_register(name) for name in registers] == [replay.read_register(name) for name in registers], position
+            stack = alone.read_register(sogen.Register.rsp) & ~0xFFF
+            for start, size in ((stack, 0x1000), (address, 8)):
+                assert alone.read_memory(start, size) == emulator.read_memory(start, size), (position, hex(start))
+        alone.seek(store.position - 1)
+        assert alone.read_memory(address, 8) != store.data
+        alone.run_to(store.position)
+        assert alone.read_memory(address, 8) == store.data
+        try:
+            alone.run_to(store.position - 1)
+        except IndexError:
+            pass
+        else:
+            raise AssertionError("Replay.run_to moved backwards")
+        assert [(found.address, found.value) for found in alone.strings()
+                if "SOGEN_TTD_TRANSIENT_STRING_FOR_RECOVERY" in found.value] == [(found.address, found.value) for found in transient]
+        assert any(wave.address == code and wave.size == 5 for wave in alone.self_modifying_waves())
+
+        # Running on takes an emulator, which fork brings to the same position.
+        try:
+            alone.emulator
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("A replay without an emulator has one")
+        forked = alone.fork(emulator)
+        assert forked.position == alone.position == store.position
+        forked.emulator.write_memory(address, FORKED_VALUE.to_bytes(8, "little"))
+        forked.emulator.start(load.position - store.position)
+        assert read_u64(emulator, address) == FORKED_VALUE and alone.read_memory(address, 8) == store.data
+        del forked, alone
+
         # Recording after a seek forks the trace: the new trace starts at the seek position and replays on its own,
         # in Python and in the CLI.
         fork_trace = str(pathlib.Path(directory) / "fork.sogttd")
