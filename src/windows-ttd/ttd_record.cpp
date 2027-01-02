@@ -658,8 +658,8 @@ namespace sogen::ttd
         }
 
         auto& cpu = emu_.emu();
-        snapshots_registers_ = header_.access_mask == all_access_kinds && cpu.get_register_generation().has_value();
-        if (snapshots_registers_)
+        snapshots_registers_ = (light_ || header_.access_mask == all_access_kinds) && cpu.get_register_generation().has_value();
+        if (snapshots_registers_ && !light_)
         {
             start_execution_log();
         }
@@ -709,7 +709,7 @@ namespace sogen::ttd
                     append_data_event(access_kind::host_write, address, data);
                 }));
         }
-        if (snapshots_registers_ && !logs_execution_)
+        if (snapshots_registers_ && !logs_execution_ && !light_)
         {
             // Within a translated block the backend may keep part of the CPU state (such as how to compute the flags)
             // outside the registers it saves, so snapshots are only taken where a block starts.
@@ -807,6 +807,7 @@ namespace sogen::ttd
         if (light_)
         {
             const auto step = emu_.get_executed_instructions();
+            record_host_changes(step - 1);
             note_syscall_resume(note_thread(step, event_count()));
         }
         const auto length = executed_size(emu_, address, reported_size);
@@ -849,6 +850,12 @@ namespace sogen::ttd
         {
             throw std::runtime_error("Light TTD recordings need the Unicorn backend");
         }
+        clock_.frequency = emu_.virtual_time_frequency();
+        clock_.system_start = std::chrono::nanoseconds(emu_.virtual_time_start().time_since_epoch()).count();
+        emu_.process.kusd.access([this](const KUSER_SHARED_DATA64& kusd) {
+            const auto bytes = std::as_bytes(std::span(&kusd, 1));
+            clock_.shared_data.assign(bytes.begin(), bytes.end());
+        });
         write_fault_callback_ = {emu_.callbacks.on_write_fault, [this](const uint64_t address, const size_t size) {
                                      const auto last = last_byte(address, std::max<uint64_t>(size, 1)) / page_size;
                                      for (auto page = address / page_size; page <= last; ++page)
@@ -856,6 +863,19 @@ namespace sogen::ttd
                                          write_fault_pages_.push_back(page);
                                      }
                                  }};
+    }
+
+    void recorder::record_host_changes(const uint64_t position)
+    {
+        const auto idle_ticks = emu_.virtual_time_ticks() - emu_.get_executed_instructions();
+        if (clock_.idle_times.empty() || clock_.idle_times.back().ticks != idle_ticks)
+        {
+            clock_.idle_times.push_back({.step = position, .ticks = idle_ticks});
+        }
+        if (snapshots_registers_ && (register_snapshots_.empty() || emu_.emu().get_register_generation() != snapshot_register_generation_))
+        {
+            snapshot_registers(position);
+        }
     }
 
     void recorder::record_external_state()
@@ -2204,6 +2224,8 @@ namespace sogen::ttd
         {
             sections.push_back(
                 {.type = section_type::written_pages, .offset = append_to_file(written_pages), .size = written_pages.size()});
+            const auto clock = encode_clock(clock_);
+            sections.push_back({.type = section_type::clock, .offset = append_to_file(clock), .size = clock.size()});
         }
         write_sections(sections);
     }

@@ -512,20 +512,7 @@ namespace sogen
 
     void kusd_mmio::update()
     {
-        const auto time = this->clock_->system_now();
-        utils::convert_to_ksystem_time(&this->kusd_.SystemTime, time);
-
-        const auto ticks = this->clock_->steady_now();
-        const auto duration_100ns =
-            std::chrono::duration_cast<std::chrono::duration<uint64_t, std::ratio<1, 10000000>>>(ticks.time_since_epoch()).count();
-        const auto duration_ms = duration_100ns / 10000;
-
-        this->kusd_.TickCount.TickCountQuad = (duration_ms << 24) / this->kusd_.TickCountMultiplier;
-        this->kusd_.TickCount.TickCount.High2Time = this->kusd_.TickCount.TickCount.High1Time;
-
-        this->kusd_.InterruptTime.High2Time = static_cast<int32_t>(duration_100ns >> 32);
-        this->kusd_.InterruptTime.LowPart = static_cast<uint32_t>(duration_100ns & 0xFFFFFFFF);
-        this->kusd_.InterruptTime.High1Time = static_cast<int32_t>(duration_100ns >> 32);
+        utils::update_shared_data_times(this->kusd_, *this->clock_);
     }
 
     void kusd_mmio::register_mmio()

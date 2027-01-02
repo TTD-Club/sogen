@@ -1640,6 +1640,7 @@ namespace sogen
         }
 
         this->instruction_tracker_->reader = std::move(reader);
+        this->instruction_tracker_->counter->report_register_changes(true);
         // Code translated before did not ask the reader.
         this->emu().flush_translations(0, std::numeric_limits<uint64_t>::max());
         return true;

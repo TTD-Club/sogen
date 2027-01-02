@@ -412,6 +412,11 @@ namespace sogen::ttd
     std::vector<std::byte> encode_written_pages(std::span<const std::vector<uint64_t>> intervals);
     std::vector<std::vector<uint64_t>> decode_written_pages(std::span<const std::byte> compressed);
 
+    // The clock section is a zstd frame: the frequency, the zigzag encoded system start, the idle time count, then per entry
+    // the step delta and the zigzag encoded tick delta, all as varints, followed by the shared data.
+    std::vector<std::byte> encode_clock(const recorded_clock& clock);
+    recorded_clock decode_clock(std::span<const std::byte> compressed);
+
     // The registry hives section is a zstd frame: the hive count as a varint, then per hive its name as a varint length
     // and UTF-8 bytes, the file size and the range count as varints, and per range the gap from the end of the previous
     // range (from 0 for the first), the length, and the bytes.

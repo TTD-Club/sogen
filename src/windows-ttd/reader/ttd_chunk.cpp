@@ -2377,6 +2377,46 @@ namespace sogen::ttd
         return indices;
     }
 
+    std::vector<std::byte> encode_clock(const recorded_clock& clock)
+    {
+        std::vector<std::byte> raw{};
+        put_varint(raw, clock.frequency);
+        put_varint(raw, zigzag(static_cast<uint64_t>(clock.system_start)));
+        put_varint(raw, clock.idle_times.size());
+        idle_time previous{};
+        for (const auto& entry : clock.idle_times)
+        {
+            put_varint(raw, entry.step - previous.step);
+            put_varint(raw, zigzag(entry.ticks - previous.ticks));
+            previous = entry;
+        }
+        raw.insert(raw.end(), clock.shared_data.begin(), clock.shared_data.end());
+        return compress_table(raw, "clock");
+    }
+
+    recorded_clock decode_clock(const std::span<const std::byte> compressed)
+    {
+        const auto raw = utils::compression::zstd::decompress(compressed);
+        stream_reader reader(raw);
+        recorded_clock clock{.frequency = reader.varint(), .system_start = static_cast<int64_t>(unzigzag(reader.varint()))};
+        const auto count = reader.varint();
+        if (!clock.frequency || count > raw.size())
+        {
+            throw std::runtime_error("Invalid TTD clock");
+        }
+        clock.idle_times.resize(static_cast<size_t>(count));
+        idle_time previous{};
+        for (auto& entry : clock.idle_times)
+        {
+            entry.step = previous.step + reader.varint();
+            entry.ticks = previous.ticks + unzigzag(reader.varint());
+            previous = entry;
+        }
+        const auto shared_data = reader.bytes(raw.size() - reader.offset());
+        clock.shared_data.assign(shared_data.begin(), shared_data.end());
+        return clock;
+    }
+
     std::vector<std::byte> encode_written_pages(const std::span<const std::vector<uint64_t>> intervals)
     {
         std::vector<std::byte> raw{};

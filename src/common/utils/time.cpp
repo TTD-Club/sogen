@@ -61,6 +61,23 @@ namespace sogen
             memcpy(const_cast<KSYSTEM_TIME*>(dest), &time, sizeof(*dest));
         }
 
+        void update_shared_data_times(KUSER_SHARED_DATA64& kusd, clock& c)
+        {
+            convert_to_ksystem_time(&kusd.SystemTime, c.system_now());
+
+            const auto ticks = c.steady_now();
+            const auto duration_100ns =
+                std::chrono::duration_cast<std::chrono::duration<uint64_t, std::ratio<1, 10000000>>>(ticks.time_since_epoch()).count();
+            const auto duration_ms = duration_100ns / 10000;
+
+            kusd.TickCount.TickCountQuad = (duration_ms << 24) / kusd.TickCountMultiplier;
+            kusd.TickCount.TickCount.High2Time = kusd.TickCount.TickCount.High1Time;
+
+            kusd.InterruptTime.High2Time = static_cast<int32_t>(duration_100ns >> 32);
+            kusd.InterruptTime.LowPart = static_cast<uint32_t>(duration_100ns & 0xFFFFFFFF);
+            kusd.InterruptTime.High1Time = static_cast<int32_t>(duration_100ns >> 32);
+        }
+
         std::chrono::system_clock::time_point convert_from_ksystem_time(const KSYSTEM_TIME& time)
         {
             auto totalTicks = (static_cast<int64_t>(time.High1Time) << 32) | time.LowPart;

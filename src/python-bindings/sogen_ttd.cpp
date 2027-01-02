@@ -354,8 +354,8 @@ namespace sogen::py
                 }
                 if (!ttd::playback::supports(this->trace_.native()))
                 {
-                    throw std::runtime_error("This TTD trace does not hold what a Replay without an emulator needs (a full "
-                                             "recording does); give Replay an emulator from ttd.create_emulator");
+                    throw std::runtime_error("This TTD trace does not hold what a Replay without an emulator needs (older "
+                                             "recordings may lack it); give Replay an emulator from ttd.create_emulator");
                 }
             }
 

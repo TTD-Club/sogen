@@ -120,6 +120,9 @@ namespace sogen
         virtual void report_every_instruction(bool enabled) = 0;
         virtual void report_next_block() = 0;
 
+        // Also reports the next block after the host changes a register.
+        virtual void report_register_changes(bool enabled) = 0;
+
         // Whether the instruction being reported is the first of its block.
         virtual bool reports_block_start() const = 0;
 

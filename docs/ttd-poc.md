@@ -84,7 +84,7 @@ with ttd.Trace("sample.sogttd") as trace:
     # e.g. arguments and return values of every call: [p for c in calls for p in (c.entry_position, c.return_position)].
     cpus = trace.cpu_at_many([call.entry_position for call in trace.calls_to(module.base + export.rva)])
 
-    # Replay from the trace alone (a full recording): no emulator, program, emulation root or registry.
+    # Replay from the trace alone: no emulator, program, emulation root or registry.
     player = ttd.Replay(trace)
     player.seek(store.position)                     # also seeks backwards; run_to moves forward
     rsp = player.read_register(sogen.Register.rsp)
@@ -164,7 +164,7 @@ verifies all recorded events, takes recorded inputs unless strict, and delivers 
 | --- | --- | --- | --- |
 | `windows-ttd-reader` | `ttd_trace.hpp`, `ttd_format.hpp`, `ttd_chunk.hpp` | `emulator-common` (zstd) | `ttd::trace` and every query that does not replay: accesses, `memory_at`, calls, `calls_to`, `indirect_branches`, `exceptions`, modules, threads, syscalls, ids |
 | `ttd-recorder` | `native_ttd_recorder.hpp` | the reader, `emulator`, `disassembler` | backend-neutral architectural recording plus optional module, thread, syscall, and memory-map observations |
-| `windows-ttd-view` | `ttd_view.hpp`, `ttd_playback.hpp` | the reader, `emulator`, `unicorn-emulator` | `ttd::cpu_view` (`Trace.cpu_at`): registers at a position on a standalone Unicorn CPU; `ttd::cpu_views_at` (`Trace.cpu_at_many`) for many positions, one replay per snapshot interval; `ttd::playback` plays a full recording back from the trace alone |
+| `windows-ttd-view` | `ttd_view.hpp`, `ttd_playback.hpp` | the reader, `emulator`, `unicorn-emulator` | `ttd::cpu_view` (`Trace.cpu_at`): registers at a position on a standalone Unicorn CPU; `ttd::cpu_views_at` (`Trace.cpu_at_many`) for many positions, one replay per snapshot interval; `ttd::playback` plays a recording back from the trace alone |
 | `windows-ttd` | `ttd_record.hpp`, `ttd_session.hpp`, scans | both, `windows-emulator` | recording, replay (`seek`, `run_to`, `replay_to_end`), keyframes, replay scans |
 
 `ttd::keyframes(trace)` and `ttd::share_keyframes(reader, other)` are free functions of `windows-ttd`
@@ -359,7 +359,7 @@ verification also exposed emulator writes that copied uninitialized host
 stack bytes (struct padding) into the guest, for `TokenBnoIsolation` and for
 window-message callback arguments; those are fixed.
 
-`--ttd-playback T` plays a full recording back from the file alone: it needs no
+`--ttd-playback T` plays a recording back from the file alone: it needs no
 program, emulation root or registry, and builds no emulated process. The
 recorded instructions run on a standalone CPU. What the host did between them
 comes from the trace: the register snapshots, host writes, mappings and section
@@ -372,14 +372,15 @@ trace has no events for: such bytes are taken from the recorded reads and the
 checkpoints, and counted in the last line. Full recordings made before they
 stored where a checkpoint has section memory (section type 33) only have the
 reads.
-Light recordings and traces without register snapshots or section views are
-refused.
+Traces without register snapshots or section views are refused, as are light
+recordings without a clock (see "Light recordings").
 
 `--ttd-replay` plays such a recording back the same way for `--ttd-seek`,
 `--ttd-read`, `--ttd-dump-image` and the scans (`--ttd-strings`,
 `--ttd-buffers`, `--ttd-scan-selfmod`), so they need only the trace; an
 application or `-e` on the command line is ignored. The clock in
-`KUSER_SHARED_DATA` can be out of date at a position reached this way. An
+`KUSER_SHARED_DATA` can be out of date at a position reached this way in a
+full recording. An
 emulator that runs the system call handlers again replays every other
 recording, and every recording with `--ttd-strict` or
 `--ttd-verify-checkpoints`. In Python, `Replay(trace)` plays back and
@@ -519,6 +520,11 @@ taint flow may be incomplete.
 what a replay needs, such as checkpoints, host writes and syscalls, along with modules, threads and the memory map.
 Recording takes about 1.5 to 3 times as long as a plain run. Checkpoints are 5,000,000 instructions apart by default.
 
+Like a full recording, the file alone is enough for a seek, `--ttd-strings`, `--ttd-playback` and `ttd.Replay(trace)`.
+Between what the host did, the guest runs on without its accesses being checked: a difference shows at the next system
+call, whose arguments are, or at a checkpoint with `--ttd-playback`. Light recordings made before they had a clock section
+still need the emulator that runs the system call handlers again.
+
 Replays and seeks work as with a full recording. Event numbers count host writes only, so use positions to refer to a
 moment. `Trace.written_pages(interval)` lists the pages that guest instructions wrote to between two checkpoints.
 
@@ -550,9 +556,16 @@ The index stays valid for later sessions and for the command line queries; delet
 again. Only one process can add to it at a time, while others read it.
 
 Light recordings have format version 11, which older builds refuse: version 10 with host writes as the only events, a
-checkpoint at the end, and one more section, a zstd frame of varints:
+checkpoint at the end, and two more sections, each a zstd frame of varints:
 
 - Written pages (type 32): the interval count, then per interval the page count and the page number deltas.
+- Clock (type 35; absent in older traces), which the guest's reads of `KUSER_SHARED_DATA` follow from: the ticks per
+  second, the zigzag encoded system time at tick 0 in nanoseconds since 1970, and the count of idle times, then per idle
+  time the step delta and the zigzag encoded delta of its ticks. The virtual time at an instruction is its step plus the
+  ticks of the last idle time at a smaller step. After the varints follow the bytes of `KUSER_SHARED_DATA`, whose
+  `SystemTime`, `InterruptTime` and `TickCount` a replay computes.
+
+Their register snapshots (type 13) are taken only where something other than a guest instruction changed the registers.
 
 Like full recordings, they also have the checkpoint section memory (type 33), a zstd frame of varints: the checkpoint
 count, then per checkpoint the size of the section view state its decoded state ends with. `memory_at` reads shared memory

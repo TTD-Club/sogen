@@ -824,6 +824,12 @@ namespace sogen
             return this->use_relative_time_ ? this->relative_time_frequency_ : 0;
         }
 
+        // The system time at which the virtual time began.
+        std::chrono::system_clock::time_point virtual_time_start() const
+        {
+            return this->relative_time_start_;
+        }
+
         void set_virtual_time_limit(const uint64_t ticks)
         {
             this->virtual_time_limit_ticks_ = ticks;
@@ -937,7 +943,8 @@ namespace sogen
 
         // Returns null if the backend has no such log.
         execution_log* start_execution_log(execution_log_reader reader);
-        // Only reports those instructions, without a log. Returns false if the backend does not count instructions.
+        // Only reports those instructions and the next block after the host changes a register, without a log. Returns false if the backend
+        // does not count instructions.
         bool start_instruction_reports(execution_log_reader reader);
         // Ends either.
         void stop_execution_log();
