@@ -687,6 +687,25 @@ def main() -> None:
                     "--ttd-replay", file_trace, "--ttd-buffers", str(bare_buffers), "-e", str(bare_root), sample)
                 assert "TTD replay verified" in run("--ttd-replay", file_trace, "--ttd-scan-selfmod", "-e", str(bare_root), sample)
 
+                # Folders and a file the empty root lacks, open while DLLs are mapped: the working directory, which the loader
+                # opens, and what the sample opens.
+                open_files_trace = str(pathlib.Path(directory) / "open-files.sogttd")
+                for arguments, options in (([], {"working_directory": "c:/windows"}), (["ttd-open-files"], {})):
+                    input_file.write_text("ttd")
+                    try:
+                        open_files = ttd.record(ttd.create_emulator(sample, arguments, headless=True, **options, **settings),
+                                                open_files_trace, checkpoint_interval=100000)
+                    finally:
+                        input_file.unlink()
+                    with open_files:
+                        open_settings = {**bare_settings, **options, "trace": open_files}
+                        open_replay = ttd.Replay(open_files, ttd.create_emulator(sample, arguments, headless=True, **open_settings))
+                        assert open_replay.strings() and open_replay.position == open_files.instruction_count
+                        for checkpoint in reversed(open_files.checkpoints[1:]):
+                            open_replay.seek(checkpoint + 1)
+                        del open_replay
+                assert not (bare_root / "filesys" / "c" / "windows").exists()
+
             # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the
             # replay took from the recording instead of its own results.
             host_writes_trace = str(pathlib.Path(directory) / "host-writes.sogttd")

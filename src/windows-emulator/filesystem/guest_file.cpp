@@ -48,7 +48,7 @@ namespace sogen
 
         void validate_writable_after_restore(const file_system& file_sys, const windows_path& path, const std::string_view saved_state)
         {
-            if (!file_sys.is_writable(path))
+            if (!file_sys.is_writable(path) && !file_sys.has_open_fallback(path))
             {
                 throw std::runtime_error(path.string() + " was saved " + std::string(saved_state) + ", but its mount is not writable now");
             }
@@ -343,6 +343,11 @@ namespace sogen
         if (!result.file && missing && recreate_file(*this->file_sys_, this->path_))
         {
             result = this->file_sys_->open(this->path_, mode);
+        }
+
+        if (!result.file && this->file_sys_->has_open_fallback(this->path_))
+        {
+            return this->file_sys_->open_stand_in(this->path_);
         }
 
         if (!result.file)

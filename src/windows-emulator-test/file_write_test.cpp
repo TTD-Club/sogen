@@ -13,6 +13,8 @@ namespace sogen::syscalls
                                  emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
                                  emulator_object<LARGE_INTEGER> allocation_size, ULONG file_attributes, ULONG share_access,
                                  ULONG create_disposition, ULONG create_options, uint64_t ea_buffer, ULONG ea_length);
+    NTSTATUS handle_NtFlushBuffersFile(const syscall_context& c, handle file_handle,
+                                       emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block);
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
     NTSTATUS handle_NtLockFile(const syscall_context& c, handle file_handle, handle event_handle, uint64_t apc_routine,
                                uint64_t apc_context, emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
@@ -38,8 +40,9 @@ namespace sogen::test
             return directory;
         }
 
-        handle create_guest_file(windows_emulator& emu, const syscall_context& context, const uint64_t storage,
-                                 const std::u16string_view name, const ACCESS_MASK access)
+        NTSTATUS try_create_guest_file(windows_emulator& emu, const syscall_context& context, const uint64_t storage,
+                                       const std::u16string_view name, const ACCESS_MASK access, const ULONG disposition,
+                                       const ULONG options)
         {
             const auto name_bytes = static_cast<USHORT>(name.size() * sizeof(char16_t));
             emu.memory.write_memory(storage + 0x400, name.data(), name_bytes);
@@ -53,11 +56,17 @@ namespace sogen::test
             attributes.ObjectName = storage + 0x300;
             emu.memory.write_memory(storage + 0x200, attributes);
 
-            const emulator_object<handle> file_handle{emu.memory, storage};
-            EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtCreateFile(context, file_handle, access, {emu.memory, storage + 0x200},
-                                                                    {emu.memory, storage + 0x10}, {emu.memory}, 0, 0, FILE_OVERWRITE_IF,
-                                                                    FILE_SYNCHRONOUS_IO_NONALERT, 0, 0));
-            return file_handle.read();
+            return syscalls::handle_NtCreateFile(context, {emu.memory, storage}, access, {emu.memory, storage + 0x200},
+                                                 {emu.memory, storage + 0x10}, {emu.memory}, 0, 0, disposition,
+                                                 FILE_SYNCHRONOUS_IO_NONALERT | options, 0, 0);
+        }
+
+        handle create_guest_file(windows_emulator& emu, const syscall_context& context, const uint64_t storage,
+                                 const std::u16string_view name, const ACCESS_MASK access, const ULONG disposition = FILE_OVERWRITE_IF,
+                                 const ULONG options = 0)
+        {
+            EXPECT_EQ(STATUS_SUCCESS, try_create_guest_file(emu, context, storage, name, access, disposition, options));
+            return emu.memory.read_memory<handle>(storage);
         }
     }
 
@@ -92,6 +101,63 @@ namespace sogen::test
         std::ifstream written{directory / "offsets.bin", std::ios::binary};
         const std::string contents{std::istreambuf_iterator<char>(written), {}};
         EXPECT_EQ(std::string("AAAA\0\0\0\0BBBB", 12), contents);
+    }
+
+    TEST(FileWriteTest, FolderHandlesRefuseReadsAndAcceptFlushes)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+        std::filesystem::create_directory(directory / "folder");
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto folder = create_guest_file(emu, context, storage, u"\\??\\x:\\folder", GENERIC_READ | GENERIC_WRITE, FILE_OPEN);
+
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage + 0x10};
+        const emulator_object<LARGE_INTEGER> offset{emu.memory, storage + 0x20};
+        offset.write({});
+        EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST,
+                  syscalls::handle_NtReadFile(context, folder, 0, 0, 0, status, storage + 0x100, 4, offset, {emu.memory}));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtFlushBuffersFile(context, folder, status));
+    }
+
+    TEST(FileWriteTest, FailedOpensGetAStandInWithAnOpenFallback)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        constexpr ACCESS_MASK access = GENERIC_READ | GENERIC_WRITE;
+        constexpr std::u16string_view missing = u"\\??\\x:\\missing";
+        constexpr std::u16string_view below_missing = u"\\??\\x:\\missing\\new.txt";
+
+        EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND,
+                  try_create_guest_file(emu, context, storage, missing, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE));
+
+        emu.file_sys.set_open_fallback([](const windows_path&) { return true; });
+        const auto folder = create_guest_file(emu, context, storage, missing, access, FILE_OPEN);
+        const auto file = create_guest_file(emu, context, storage, missing, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE);
+        const auto created = create_guest_file(emu, context, storage, below_missing, access, FILE_CREATE, FILE_NON_DIRECTORY_FILE);
+        EXPECT_TRUE(emu.process.files.get(folder)->is_directory());
+        EXPECT_TRUE(emu.process.files.get(created)->is_file());
+
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage + 0x10};
+        EXPECT_EQ(STATUS_END_OF_FILE,
+                  syscalls::handle_NtReadFile(context, file, 0, 0, 0, status, storage + 0x100, 4, {emu.memory}, {emu.memory}));
+        EXPECT_EQ(STATUS_ACCESS_DENIED,
+                  syscalls::handle_NtWriteFile(context, file, 0, 0, 0, status, storage + 0x100, 4, {emu.memory}, {emu.memory}));
+        EXPECT_TRUE(std::filesystem::is_empty(directory));
     }
 
     // The guest does not see host attributes, so overwriting a file that is hidden on a Windows host must work like overwriting any

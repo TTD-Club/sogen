@@ -170,17 +170,20 @@ namespace sogen::ttd
         syscall_enter_ = syscall_callback(emu_.callbacks.on_syscall_enter, [this](const uint32_t id) { enter_syscall(id); });
         syscall_exit_ = syscall_callback(emu_.callbacks.on_syscall_exit, [this](uint32_t) { in_syscall_ = false; });
         emu_.file_sys.set_file_replacement([this](const windows_path& path) { return find(path); });
+        emu_.file_sys.set_open_fallback([this](const windows_path&) { return provides_open(); });
     }
 
     recorded_files::~recorded_files()
     {
         emu_.file_sys.set_file_replacement({});
+        emu_.file_sys.set_open_fallback({});
     }
 
     void recorded_files::enter_syscall(const uint32_t id)
     {
         in_syscall_ = true;
         opens_files_ = false;
+        opens_path_ = false;
         maps_files_ = false;
         counted_ = false;
         syscall_ = syscall_at(emu_.get_executed_instructions());
@@ -199,10 +202,27 @@ namespace sogen::ttd
             opens_files_ =
                 cpu.try_read_memory(cpu.reg<uint64_t>(x86_register::rsp) + create_disposition_offset, &disposition, sizeof(disposition)) &&
                 disposition == FILE_OPEN;
+            opens_path_ = true;
             return;
         }
+        opens_path_ = name == "NtOpenFile";
         maps_files_ = is_one_of(mapping_syscalls, name);
         opens_files_ = maps_files_ || is_one_of(opening_syscalls, name);
+    }
+
+    // Without an object for a recorded open, the emulator's later handles would not be the recorded ones. The guest gets the
+    // recorded results of what it does with the handle, so the object may be another one.
+    bool recorded_files::provides_open()
+    {
+        if (in_syscall_ && !opens_path_)
+        {
+            return false;
+        }
+        if (in_syscall_ && !std::exchange(counted_, true))
+        {
+            ++uses_;
+        }
+        return true;
     }
 
     file_contents recorded_files::find(const windows_path& path)
