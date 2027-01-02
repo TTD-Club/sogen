@@ -156,11 +156,19 @@ namespace sogen::ttd
             }
             memory_.apply_changes();
 
+            if (trace_.has_checkpoint_section_memory())
+            {
+                this->load_sections(step);
+            }
             for (const auto& [address, size, shared_with_host] : memory_.committed_ranges())
             {
                 if (shared_with_host)
                 {
-                    // A checkpoint does not have this memory. What no access shows stays zero.
+                    if (trace_.has_checkpoint_section_memory() && memory_.is_section_view(address))
+                    {
+                        continue;
+                    }
+                    // The checkpoint does not have this memory. What no access shows stays zero.
                     std::vector<uint8_t> contents{};
                     contents.reserve(static_cast<size_t>(size));
                     for (const auto value : trace_.memory_at(step, address, size))
@@ -185,6 +193,17 @@ namespace sogen::ttd
             const auto snapshots = trace_.register_snapshots();
             next_snapshot_ = static_cast<size_t>(
                 std::ranges::lower_bound(snapshots, next_event_, {}, &register_snapshot_entry::event_number) - snapshots.begin());
+        }
+
+        void load_sections(const uint64_t step)
+        {
+            for (auto& [storage, memory] : memory_.sections())
+            {
+                if (const auto contents = trace_.section_memory_at(step, storage, 0, memory.size()))
+                {
+                    std::ranges::transform(*contents, memory.data(), [](const std::optional<uint8_t> value) { return value.value_or(0); });
+                }
+            }
         }
 
         void run_to_event(const uint64_t target, const uint64_t position)
@@ -381,6 +400,22 @@ namespace sogen::ttd
                     {
                         const auto offset = std::ranges::mismatch(observed, recorded).in1 - observed.begin();
                         return "memory at " + hex(page + static_cast<uint64_t>(offset));
+                    }
+                }
+            }
+            return trace_.has_checkpoint_section_memory() ? this->section_difference() : std::nullopt;
+        }
+
+        std::optional<std::string> section_difference()
+        {
+            for (auto& [storage, memory] : memory_.sections())
+            {
+                const auto recorded = trace_.section_memory_at(position_, storage, 0, memory.size());
+                for (size_t offset = 0; recorded && offset < memory.size(); ++offset)
+                {
+                    if (const auto value = (*recorded)[offset]; value && *value != memory.data()[offset])
+                    {
+                        return "section memory " + std::to_string(storage) + " at offset " + hex(offset);
                     }
                 }
             }

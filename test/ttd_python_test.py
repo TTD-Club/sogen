@@ -414,18 +414,21 @@ def main() -> None:
                             assert bytes(shown) == replayed, (position, hex(first_byte))
             del light_replay
 
-        # The same for a section whose bytes changed through another view.
+        # The same for a section whose bytes changed through another view, in both kinds of recordings: a checkpoint also
+        # has the bytes that no access shows.
         view_emulator = ttd.create_emulator(sample, headless=True, **settings)
-        ttd.Replay(trace, view_emulator).seek(stores[1].position)
-        with ttd.record(view_emulator, str(pathlib.Path(directory) / "light-views.sogttd"), light=True, checkpoint_interval=5,
-                        max_instructions=stores[6].position - stores[1].position) as light:
-            light_replay = ttd.Replay(light, view_emulator)
-            for position in light.checkpoints:
-                light_replay.seek(position)
-                for offset in view_offsets:
-                    shown = light.memory_at(position, watched + offset, 8)
-                    assert bytes(shown) == view_emulator.read_memory(watched + offset, 8), (position, hex(offset), shown)
-            del light_replay
+        for light in (True, False):
+            ttd.Replay(trace, view_emulator).seek(stores[1].position)
+            with ttd.record(view_emulator, str(pathlib.Path(directory) / f"views-{light}.sogttd"), light=light,
+                            checkpoint_interval=5, max_instructions=stores[6].position - stores[1].position) as views:
+                views_replay = ttd.Replay(views, view_emulator)
+                for position in views.checkpoints:
+                    views_replay.seek(position)
+                    for offset in view_offsets:
+                        shown = views.memory_at(position, watched + offset, 8)
+                        assert None not in shown, (light, position, hex(offset), shown)
+                        assert bytes(shown) == view_emulator.read_memory(watched + offset, 8), (position, hex(offset), shown)
+                del views_replay
         del view_emulator
 
         # The manifest says how a trace was recorded; tools/ttd_format.py reads the same entries.

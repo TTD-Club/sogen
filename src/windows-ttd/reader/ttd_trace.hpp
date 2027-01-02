@@ -545,6 +545,18 @@ namespace sogen::ttd
             return has_section_views_;
         }
 
+        // Whether the checkpoints' contents of section memory can be read, so memory_at can take bytes of section views that
+        // no access shows from them.
+        bool has_checkpoint_section_memory() const
+        {
+            return !checkpoint_section_sizes_.empty();
+        }
+
+        // The bytes [offset, offset + size) of section memory `storage` (section_view::storage) at a checkpoint, unset beyond
+        // its end, or nothing if the checkpoint does not have it. Needs has_checkpoint_section_memory.
+        std::optional<std::vector<std::optional<uint8_t>>> section_memory_at(uint64_t checkpoint_step, uint64_t storage, uint64_t offset,
+                                                                             uint64_t size);
+
         // Whether memory_at can take bytes no access shows from checkpoints (traces recorded with the checkpoint memory
         // section).
         bool has_checkpoint_memory() const
@@ -823,11 +835,6 @@ namespace sogen::ttd
         // memory_at from the checkpoint and the writes since (has_checkpoint_memory).
         std::vector<std::optional<uint8_t>> memory_from_checkpoint(uint64_t position, uint64_t address, uint64_t size,
                                                                    const operation_control& control);
-
-        // The bytes [offset, offset + size) of section memory `storage` at the checkpoint at `checkpoint_step`; null if it
-        // has no such section memory.
-        std::optional<std::vector<std::optional<uint8_t>>> section_memory_at(uint64_t checkpoint_step, uint64_t storage, uint64_t offset,
-                                                                             uint64_t size);
 
         // The committed memory of a checkpoint: by address, each range's length and its offset in the state
         // (no_contents for MMIO, whose contents are not saved).

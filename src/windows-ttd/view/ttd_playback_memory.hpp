@@ -41,6 +41,12 @@ namespace sogen::ttd
         bool is_shared_with_host(uint64_t address) const;
         bool is_section_view(uint64_t address) const;
 
+        // The section memory by section_view::storage, mapped or not.
+        std::map<uint64_t, utils::shared_host_buffer>& sections()
+        {
+            return sections_;
+        }
+
       private:
         struct range
         {

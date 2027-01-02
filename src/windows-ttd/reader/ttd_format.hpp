@@ -162,7 +162,7 @@ namespace sogen::ttd
         // The pages guest instructions wrote to between two checkpoints each, in light traces; encoded as described at
         // encode_written_pages; size = compressed bytes.
         written_pages = 32,
-        // Per checkpoint of a light trace, the size of the section view manager's state, with which its decoded state ends;
+        // Per checkpoint, the size of the section view manager's state, with which its decoded state ends;
         // encoded like checkpoint_memory; size = compressed bytes.
         checkpoint_section_memory = 33,
         // What the process manager answered the emulator about other processes (see process_inputs), encoded as described

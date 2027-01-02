@@ -1118,9 +1118,13 @@ namespace sogen::ttd
         }
         if (this->light() &&
             (access_mask_ != static_cast<uint64_t>(access_kind::host_write) || checkpoints_.back().step != metadata_.instruction_count ||
-             written_pages_.size() + 1 != checkpoints_.size() || checkpoint_section_sizes_.size() != checkpoints_.size()))
+             written_pages_.size() + 1 != checkpoints_.size() || checkpoint_section_sizes_.empty()))
         {
             throw std::runtime_error("Invalid light TTD trace");
+        }
+        if (!checkpoint_section_sizes_.empty() && checkpoint_section_sizes_.size() != checkpoints_.size())
+        {
+            throw std::runtime_error("Invalid TTD checkpoint section memory");
         }
     }
 
@@ -2952,12 +2956,13 @@ namespace sogen::ttd
                                .first_event = other.event_number,
                                .end_event = other.unmap_event_number});
         }
-        if (!checkpoint_section_sizes_.empty())
+        // An execute event has the bytes the backend ran, which it may have translated before a write through another view.
+        constexpr auto shown_by = all_access_kinds & ~static_cast<uint64_t>(access_kind::execute);
+        if (this->has_checkpoint_section_memory())
         {
             const auto checkpoint_step = checkpoint_step_for(position);
             if (auto value = section_memory_at(checkpoint_step, view.storage, first, size))
             {
-                constexpr auto writes = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write);
                 const auto after_checkpoint = first_event_after_state(checkpoint_step);
                 const auto boundary = first_event_after(position);
                 for (auto& alias : aliases)
@@ -2965,21 +2970,19 @@ namespace sogen::ttd
                     alias.first_event = std::max(alias.first_event, after_checkpoint);
                     alias.end_event = std::min(alias.end_event, boundary);
                 }
-                const auto written = memory_from_aliases(position, aliases, size, writes, false, control);
-                for (size_t index = 0; index < written.size(); ++index)
+                const auto accessed = memory_from_aliases(position, aliases, size, shown_by, false, control);
+                for (size_t index = 0; index < accessed.size(); ++index)
                 {
-                    if (written[index])
+                    if (accessed[index])
                     {
-                        (*value)[index] = written[index];
+                        (*value)[index] = accessed[index];
                     }
                 }
                 return *std::move(value);
             }
         }
         require_events(all_access_kinds);
-        // An execute event has the bytes the backend ran, which it may have translated before a write through another view.
-        return memory_from_aliases(position, aliases, size, all_access_kinds & ~static_cast<uint64_t>(access_kind::execute), false,
-                                   control);
+        return memory_from_aliases(position, aliases, size, shown_by, false, control);
     }
 
     std::vector<std::optional<uint8_t>> trace::memory_from_checkpoint(const uint64_t position, const uint64_t address, const uint64_t size,
