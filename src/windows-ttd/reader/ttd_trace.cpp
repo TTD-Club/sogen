@@ -3663,6 +3663,8 @@ namespace sogen::ttd
         std::shared_ptr<const std::map<uint64_t, std::pair<uint64_t, size_t>>> base_ranges{};
         // The state without memory contents, and its memory layout.
         std::vector<std::byte> state_objects{};
+        // The memory manager's state follows the CPU's.
+        size_t registers_end{};
         memory_layout layout{};
         // The layout's ranges with contents, by address.
         std::vector<std::pair<uint64_t, uint64_t>> committed{};
@@ -3674,6 +3676,16 @@ namespace sogen::ttd
         std::span<const std::byte> objects() const override
         {
             return state_objects;
+        }
+
+        std::span<const std::byte> objects_through_registers() const override
+        {
+            return std::span(state_objects).first(registers_end);
+        }
+
+        std::span<const std::pair<uint64_t, uint64_t>> committed_ranges() const override
+        {
+            return committed;
         }
 
         std::optional<const std::byte*> page(const uint64_t address) const override
@@ -3724,6 +3736,7 @@ namespace sogen::ttd
         void set_objects(std::vector<std::byte> state, const size_t memory_offset)
         {
             state_objects = std::move(state);
+            registers_end = memory_offset;
             layout = parse_memory_layout(state_objects, memory_offset, true);
             committed.clear();
             for (const auto& range : layout.committed)
@@ -3853,7 +3866,8 @@ namespace sogen::ttd
 
     std::shared_ptr<const page_chain> trace::checkpoint_pages_at(const uint64_t index)
     {
-        if (page_checkpoints_.empty() || version_ < 9)
+        // A trace whose only checkpoint is its initial state has no list of page checkpoints.
+        if (version_ < 9 || checkpoint_memory_offsets_.empty() || (page_checkpoints_.empty() && checkpoints_.size() > 1))
         {
             return nullptr;
         }

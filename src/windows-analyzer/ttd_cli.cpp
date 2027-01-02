@@ -3,6 +3,7 @@
 #include "ttd_cli.hpp"
 #include "ttd_buffer_scan.hpp"
 #include "ttd_string_scan.hpp"
+#include "ttd_playback.hpp"
 #include "ttd_session.hpp"
 #include "ttd_trace.hpp"
 #include "emulator_state.hpp"
@@ -211,6 +212,24 @@ namespace sogen::ttd
             {
                 throw std::runtime_error(std::string("Writing TTD ") + description + " failed");
             }
+        }
+
+        int run_playback(const cli_options& options)
+        {
+            trace recorded(options.playback);
+            ttd::playback player(recorded, recorded.start_position());
+            size_t mismatches = 0;
+            for (const auto& checkpoint : recorded.checkpoints())
+            {
+                const auto difference = player.run_to_checkpoint(checkpoint.step);
+                mismatches += difference ? 1 : 0;
+                printf("TTD checkpoint %" PRIx64 ":0 %s%s\n", checkpoint.step, difference ? "differs: " : "matches",
+                       difference ? difference->c_str() : "");
+            }
+            player.run_to(recorded.metadata().instruction_count);
+            printf("TTD playback reached position %" PRIx64 ":0 (%" PRIu64 " unexplained section reads)\n", player.position(),
+                   player.unexplained_section_reads());
+            return mismatches ? 1 : 0;
         }
 
         // Replays the whole trace with event verification and the recorded window input (see ttd::replay_to_end), calling
@@ -503,6 +522,8 @@ namespace sogen::ttd
         app.add_option("--ttd-buffers", options.buffers, "Recover written buffers during deterministic replay into a TSV file");
         app.add_option("--ttd-min-string-length", options.min_string_length, "Minimum recovered string length")->capture_default_str();
 
+        app.add_option("--ttd-playback", options.playback,
+                       "Play a full TTD trace back from the file alone, comparing registers and memory with every checkpoint");
         app.add_option("--ttd-query", options.query, "Query memory accesses in a TTD trace");
         app.add_option("--ttd-history", options.history,
                        "List every read and write of --ttd-address/--ttd-size in a TTD trace with the range's value after each");
@@ -638,6 +659,10 @@ namespace sogen::ttd
         if (!options.selfmod.empty())
         {
             return run_selfmod(options);
+        }
+        if (!options.playback.empty())
+        {
+            return run_playback(options);
         }
         if (!options.query.empty())
         {

@@ -1,4 +1,4 @@
-# Registers at a trace position (cpu_view): the reader plus a standalone Unicorn CPU, without windows-emulator.
+# Registers at a trace position (cpu_view) and playback of whole traces: the reader plus a standalone Unicorn CPU, without windows-emulator.
 file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
   *.cpp
   *.hpp

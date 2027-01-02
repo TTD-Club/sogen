@@ -154,7 +154,7 @@ verifies all recorded events, takes recorded inputs unless strict, and delivers 
 | --- | --- | --- | --- |
 | `windows-ttd-reader` | `ttd_trace.hpp`, `ttd_format.hpp`, `ttd_chunk.hpp` | `emulator-common` (zstd) | `ttd::trace` and every query that does not replay: accesses, `memory_at`, calls, `calls_to`, `indirect_branches`, `exceptions`, modules, threads, syscalls, ids |
 | `ttd-recorder` | `native_ttd_recorder.hpp` | the reader, `emulator`, `disassembler` | backend-neutral architectural recording plus optional module, thread, syscall, and memory-map observations |
-| `windows-ttd-view` | `ttd_view.hpp` | the reader, `emulator`, `unicorn-emulator` | `ttd::cpu_view` (`Trace.cpu_at`): registers at a position on a standalone Unicorn CPU; `ttd::cpu_views_at` (`Trace.cpu_at_many`) for many positions, one replay per snapshot interval |
+| `windows-ttd-view` | `ttd_view.hpp`, `ttd_playback.hpp` | the reader, `emulator`, `unicorn-emulator` | `ttd::cpu_view` (`Trace.cpu_at`): registers at a position on a standalone Unicorn CPU; `ttd::cpu_views_at` (`Trace.cpu_at_many`) for many positions, one replay per snapshot interval; `ttd::playback` plays a full recording back from the trace alone |
 | `windows-ttd` | `ttd_record.hpp`, `ttd_session.hpp`, scans | both, `windows-emulator` | recording, replay (`seek`, `run_to`, `replay_to_end`), keyframes, replay scans |
 
 `ttd::keyframes(trace)` and `ttd::share_keyframes(reader, other)` are free functions of `windows-ttd`
@@ -348,6 +348,19 @@ focus event arriving at a different moment in the replay rewrote the shared
 verification also exposed emulator writes that copied uninitialized host
 stack bytes (struct padding) into the guest, for `TokenBnoIsolation` and for
 window-message callback arguments; those are fixed.
+
+`--ttd-playback T` plays a full recording back from the file alone: it needs no
+program, emulation root or registry, and builds no emulated process. The
+recorded instructions run on a standalone CPU. What the host did between them
+comes from the trace: the register snapshots, host writes, mappings and section
+views. No system call handler runs, so files that were added to or removed from
+a root cannot change the result. Every access is checked against its event, and
+registers and committed memory are compared with every checkpoint (`matches` or
+`differs`). Reads of `KUSER_SHARED_DATA`, whose clock changes without events,
+get their recorded bytes. Section views are only checked where the guest reads
+them, as full recordings do not say where a checkpoint has their contents.
+Light recordings and traces without register snapshots or section views are
+refused. Seeks, scans and the Python API still use `--ttd-replay`'s emulator.
 
 `--ttd-access` accepts `read`, `write` (the default), `host-write`, `execute`,
 or `all`. The directional query flags also use that access filter.

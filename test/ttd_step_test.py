@@ -80,6 +80,22 @@ def main() -> None:
         verified = run("--ttd-replay", trace, "--ttd-verify-checkpoints", *emulator_args, sample)
         assert verified.count(" matches ") == checkpoint_count, verified
 
+        # The trace alone is enough to play it back: nothing but the trace is in the working directory, and no emulation
+        # root or program is named. Registers and memory must match every checkpoint.
+        def play(path: str) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as empty:
+                return subprocess.run([str(analyzer), "--ttd-playback", path], text=True, capture_output=True, cwd=empty)
+
+        played = play(trace)
+        assert played.returncode == 0, played.stdout + played.stderr
+        assert played.stdout.count(" matches") == checkpoint_count, played.stdout
+
+        # A recording that ends before its second checkpoint plays back too.
+        short = str(pathlib.Path(directory) / "short.sogttd")
+        run("--ttd-record", short, "--ttd-max-instructions", "50000", *emulator_args, sample)
+        played = play(short)
+        assert played.returncode == 0, played.stdout + played.stderr
+
         # RDRAND and RDSEED do not give the guest host randomness: their results differ from each other, and a replay
         # gets the recorded ones.
         random = int(re.search(r"ttd-random ([0-9A-Fa-f]+)", recording).group(1), 16)
@@ -109,6 +125,7 @@ def main() -> None:
                                      sample], text=True, capture_output=True, cwd=analyzer.parent)
             assert result.returncode != 0
             assert failure in result.stdout + result.stderr, result.stdout + result.stderr
+            assert play(str(tampered)).returncode != 0
 
         seek_tampered("address", address + 8, "TTD replay diverged from the recording")
         seek_tampered("data", (0x3333333333333333).to_bytes(8, "little"), "accessed different data")

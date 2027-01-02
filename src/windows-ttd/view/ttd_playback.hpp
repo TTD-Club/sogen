@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include <arch_emulator.hpp>
+
+#include "ttd_trace.hpp"
+
+namespace sogen::ttd
+{
+    // Plays a full recording back from the trace alone: the recorded instructions run on a standalone CPU, and everything the
+    // host did between them (registers, memory, mappings) comes from the trace. Needs no emulation root, and no system call
+    // runs again. Every access is checked against the recording; a difference throws divergence_error.
+    class playback
+    {
+      public:
+        // Whether the trace holds all a playback needs: the register snapshots and memory tables of a full recording.
+        static bool supports(const trace& recorded);
+
+        // Starts at the last checkpoint at or before `position` and plays up to `position`.
+        playback(trace& recorded, uint64_t position);
+        ~playback();
+
+        playback(const playback&) = delete;
+        playback& operator=(const playback&) = delete;
+        playback(playback&&) = delete;
+        playback& operator=(playback&&) = delete;
+
+        uint64_t position() const;
+
+        // How many reads found section memory that nothing in the trace changed, as another process can. They got the recorded
+        // bytes.
+        uint64_t unexplained_section_reads() const;
+
+        // Plays forward to a later position. The guest then is as before its next instruction.
+        void run_to(uint64_t position);
+
+        // Plays forward to a checkpoint and compares registers and memory with it. Returns what differs, if anything.
+        std::optional<std::string> run_to_checkpoint(uint64_t step);
+
+        // The guest at the position, for reading its registers and memory.
+        x86_64_emulator& cpu();
+
+      private:
+        class engine;
+        std::unique_ptr<engine> engine_;
+    };
+}
