@@ -1,10 +1,12 @@
 #pragma once
 
-#include "ttd_record.hpp"
+#include <arch_emulator.hpp>
+
+#include "ttd_replay_observer.hpp"
 
 #include <filesystem>
 #include <map>
-#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -23,15 +25,15 @@ namespace sogen::ttd
         std::vector<uint8_t> data{};
     };
 
-    class buffer_scanner
+    class buffer_scanner final : public replay_observer
     {
       public:
-        buffer_scanner(windows_emulator& emu, trace& recorded_writes);
-        ~buffer_scanner();
-        buffer_scanner(const buffer_scanner&) = delete;
-        buffer_scanner& operator=(const buffer_scanner&) = delete;
+        buffer_scanner(x86_64_emulator& cpu, trace& recorded);
 
-        void finish();
+        void on_execute(const access_event& event) override;
+        void on_write(const access_event& event, uint64_t number) override;
+        void on_mapping_change(uint64_t address, uint64_t size) override;
+        void on_end(uint64_t step) override;
         void save(const std::filesystem::path& path) const;
 
         size_t count() const
@@ -80,18 +82,12 @@ namespace sogen::ttd
         void emit(region&& value);
         void evict_oldest();
 
-        windows_emulator& emu_;
-        trace& trace_;
-        event_reader expected_writes_;
+        x86_64_emulator& cpu_;
         std::map<uint64_t, region> active_{};
         std::vector<pending_write> pending_{};
         std::vector<recovered_buffer> results_{};
-        std::optional<std::string> error_{};
-        scoped_hook write_hook_{};
-        scoped_hook execute_hook_{};
         uint64_t verified_writes_{};
         uint64_t skipped_bytes_{};
         size_t retained_bytes_{};
-        bool finished_{};
     };
 }

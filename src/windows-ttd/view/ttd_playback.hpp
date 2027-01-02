@@ -5,9 +5,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <arch_emulator.hpp>
 
+#include "ttd_replay_observer.hpp"
 #include "ttd_trace.hpp"
 
 namespace sogen::ttd
@@ -31,6 +34,12 @@ namespace sogen::ttd
         playback& operator=(playback&&) = delete;
 
         uint64_t position() const;
+
+        // Shows `observer` what happens from here on, until another call replaces it; nullptr for none.
+        void observe(replay_observer* observer);
+
+        // Address and size of the committed memory, without what the host shares with the guest (KUSER_SHARED_DATA, sections).
+        std::vector<std::pair<uint64_t, uint64_t>> private_memory() const;
 
         // How many reads found section memory that nothing in the trace changed, as another process can. They got the recorded
         // bytes.

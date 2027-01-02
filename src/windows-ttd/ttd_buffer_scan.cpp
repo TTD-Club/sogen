@@ -133,118 +133,97 @@ namespace sogen::ttd
         }
     }
 
-    buffer_scanner::buffer_scanner(windows_emulator& emu, trace& recorded_writes)
-        : emu_(emu),
-          trace_(recorded_writes),
-          expected_writes_(recorded_writes, recorded_writes.first_event_after(emu.get_executed_instructions()))
+    buffer_scanner::buffer_scanner(x86_64_emulator& cpu, trace& recorded)
+        : cpu_(cpu)
     {
-        if (!(trace_.access_mask() & static_cast<uint64_t>(access_kind::write)))
+        if (!(recorded.access_mask() & static_cast<uint64_t>(access_kind::write)))
         {
             throw std::runtime_error("TTD buffer scan requires a trace recorded with write events");
         }
-        auto& cpu = emu_.emu();
-        emu_.memory.set_mapping_change_callback([this](const uint64_t address, const uint64_t size) {
-            if (!size)
+    }
+
+    void buffer_scanner::on_mapping_change(const uint64_t address, const uint64_t size)
+    {
+        if (!size)
+        {
+            return;
+        }
+        const auto end = address + std::min<uint64_t>(size, UINT64_MAX - address);
+        for (auto it = active_.begin(); it != active_.end();)
+        {
+            if (it->first < end && it->first + it->second.bytes.size() > address)
             {
-                return;
-            }
-            const auto end = address + std::min<uint64_t>(size, UINT64_MAX - address);
-            for (auto it = active_.begin(); it != active_.end();)
-            {
-                if (it->first < end && it->first + it->second.bytes.size() > address)
+                auto& value = it->second;
+                const auto clear_begin = static_cast<size_t>(std::max(it->first, address) - it->first);
+                const auto clear_end = static_cast<size_t>(std::min(it->first + value.bytes.size(), end) - it->first);
+                region removed{};
+                removed.base = it->first + clear_begin;
+                removed.bytes.assign(value.bytes.begin() + static_cast<ptrdiff_t>(clear_begin),
+                                     value.bytes.begin() + static_cast<ptrdiff_t>(clear_end));
+                removed.known.assign(value.known.begin() + static_cast<ptrdiff_t>(clear_begin),
+                                     value.known.begin() + static_cast<ptrdiff_t>(clear_end));
+                removed.executed.assign(value.executed.begin() + static_cast<ptrdiff_t>(clear_begin),
+                                        value.executed.begin() + static_cast<ptrdiff_t>(clear_end));
+                removed.first_step = value.first_step;
+                removed.last_step = value.last_step;
+                removed.writer_ip = value.writer_ip;
+                removed.writes = value.writes;
+                emit(std::move(removed));
+                std::fill(value.known.begin() + static_cast<ptrdiff_t>(clear_begin),
+                          value.known.begin() + static_cast<ptrdiff_t>(clear_end), uint8_t{0});
+                std::fill(value.executed.begin() + static_cast<ptrdiff_t>(clear_begin),
+                          value.executed.begin() + static_cast<ptrdiff_t>(clear_end), uint8_t{0});
+                if (std::ranges::none_of(value.known, [](uint8_t byte) { return byte != 0; }))
                 {
-                    auto& value = it->second;
-                    const auto clear_begin = static_cast<size_t>(std::max(it->first, address) - it->first);
-                    const auto clear_end = static_cast<size_t>(std::min(it->first + value.bytes.size(), end) - it->first);
-                    region removed{};
-                    removed.base = it->first + clear_begin;
-                    removed.bytes.assign(value.bytes.begin() + static_cast<ptrdiff_t>(clear_begin),
-                                         value.bytes.begin() + static_cast<ptrdiff_t>(clear_end));
-                    removed.known.assign(value.known.begin() + static_cast<ptrdiff_t>(clear_begin),
-                                         value.known.begin() + static_cast<ptrdiff_t>(clear_end));
-                    removed.executed.assign(value.executed.begin() + static_cast<ptrdiff_t>(clear_begin),
-                                            value.executed.begin() + static_cast<ptrdiff_t>(clear_end));
-                    removed.first_step = value.first_step;
-                    removed.last_step = value.last_step;
-                    removed.writer_ip = value.writer_ip;
-                    removed.writes = value.writes;
-                    emit(std::move(removed));
-                    std::fill(value.known.begin() + static_cast<ptrdiff_t>(clear_begin),
-                              value.known.begin() + static_cast<ptrdiff_t>(clear_end), uint8_t{0});
-                    std::fill(value.executed.begin() + static_cast<ptrdiff_t>(clear_begin),
-                              value.executed.begin() + static_cast<ptrdiff_t>(clear_end), uint8_t{0});
-                    if (std::ranges::none_of(value.known, [](uint8_t byte) { return byte != 0; }))
-                    {
-                        it = active_.erase(it);
-                    }
-                    else
-                    {
-                        ++it;
-                    }
+                    it = active_.erase(it);
                 }
                 else
                 {
                     ++it;
                 }
             }
-        });
-        write_hook_ = scoped_hook(
-            cpu, cpu.hook_memory_write_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
-                const auto size = data.size();
-                if (error_ || !size)
-                {
-                    return;
-                }
-                const auto expected = expected_writes_.next(static_cast<uint64_t>(access_kind::write));
-                if (!expected)
-                {
-                    error_ = "TTD buffer scan produced an unrecorded write";
-                    emu_.stop();
-                    return;
-                }
-                const auto step = emu_.get_executed_instructions();
-                const auto ip = emu_.active_cpu().read_instruction_pointer();
-                if (expected->step != step || expected->ip != ip || expected->address != address || expected->size != size)
-                {
-                    error_ = "TTD buffer scan replay diverged at write event " + std::to_string(expected_writes_.last_number());
-                    emu_.stop();
-                    return;
-                }
-                pending_.push_back({.address = address, .size = size, .step = step, .ip = ip});
-                ++verified_writes_;
-            }));
-        execute_hook_ = scoped_hook(cpu, cpu.hook_memory_execution_metadata([this](cpu_interface&, uint64_t address, size_t size) {
-            flush_pending();
-            if (!size)
+            else
             {
-                return;
+                ++it;
             }
-            auto it = active_.upper_bound(address);
-            while (it != active_.begin())
+        }
+    }
+
+    void buffer_scanner::on_write(const access_event& event, const uint64_t /*number*/)
+    {
+        pending_.push_back({.address = event.address, .size = static_cast<size_t>(event.size), .step = event.step, .ip = event.ip});
+        ++verified_writes_;
+    }
+
+    void buffer_scanner::on_execute(const access_event& event)
+    {
+        const auto address = event.address;
+        const auto size = static_cast<size_t>(event.size);
+        flush_pending();
+        if (!size)
+        {
+            return;
+        }
+        auto it = active_.upper_bound(address);
+        while (it != active_.begin())
+        {
+            --it;
+            if (address - it->first >= maximum_region)
             {
-                --it;
-                if (address - it->first >= maximum_region)
+                break;
+            }
+            if (address - it->first < it->second.known.size())
+            {
+                const auto offset = static_cast<size_t>(address - it->first);
+                for (size_t byte = offset; byte < std::min(it->second.known.size(), offset + size); ++byte)
                 {
-                    break;
-                }
-                if (address - it->first < it->second.known.size())
-                {
-                    const auto offset = static_cast<size_t>(address - it->first);
-                    for (size_t byte = offset; byte < std::min(it->second.known.size(), offset + size); ++byte)
+                    if (it->second.known[byte])
                     {
-                        if (it->second.known[byte])
-                        {
-                            it->second.executed[byte] = 1;
-                        }
+                        it->second.executed[byte] = 1;
                     }
                 }
             }
-        }));
-    }
-
-    buffer_scanner::~buffer_scanner()
-    {
-        emu_.memory.set_mapping_change_callback({});
+        }
     }
 
     void buffer_scanner::flush_pending()
@@ -255,7 +234,7 @@ namespace sogen::ttd
             {
                 const auto length = std::min(maximum_region, write.size - offset);
                 std::vector<uint8_t> bytes(length);
-                if (emu_.emu().try_read_memory(write.address + offset, bytes.data(), length))
+                if (cpu_.try_read_memory(write.address + offset, bytes.data(), length))
                 {
                     ingest({.address = write.address + offset, .size = length, .step = write.step, .ip = write.ip}, bytes);
                 }
@@ -517,31 +496,15 @@ namespace sogen::ttd
         }
     }
 
-    void buffer_scanner::finish()
+    void buffer_scanner::on_end(const uint64_t /*step*/)
     {
-        if (finished_)
-        {
-            return;
-        }
-        write_hook_.remove();
-        execute_hook_.remove();
         flush_pending();
-        emu_.memory.set_mapping_change_callback({});
         for (auto& [address, value] : active_)
         {
             (void)address;
             emit(std::move(value));
         }
         active_.clear();
-        finished_ = true;
-        if (error_)
-        {
-            throw std::runtime_error(*error_);
-        }
-        if (expected_writes_.next(static_cast<uint64_t>(access_kind::write)))
-        {
-            throw std::runtime_error("TTD buffer scan ended before all recorded writes occurred");
-        }
     }
 
     void buffer_scanner::save(const std::filesystem::path& path) const

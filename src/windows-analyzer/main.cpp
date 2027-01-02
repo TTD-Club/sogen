@@ -2007,6 +2007,10 @@ namespace sogen
                                                .instruction_precision = options.instruction_precision.value_or(true),
                                                .backend_name = backend_name,
                                            });
+                if (const auto exit_code = ttd::replay_without_emulator(options.ttd))
+                {
+                    return *exit_code;
+                }
                 ttd::apply_recorded_clock_contract(options.ttd);
                 if (options.ttd.records() || options.ttd.replays() || options.ttd.indexes())
                 {

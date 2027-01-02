@@ -390,7 +390,7 @@ namespace sogen::ttd
                                           }});
     }
 
-    std::optional<PEMachineType> recorded_application_machine(const trace& recorded)
+    std::optional<module_entry> recorded_application(const trace& recorded)
     {
         // The manifest names the application's host file, the modules their guest paths.
         const auto file_name = [](const std::string_view path) { return path.substr(path.find_last_of("/\\") + 1); };
@@ -398,11 +398,13 @@ namespace sogen::ttd
         const auto modules = recorded.modules();
         const auto module = std::ranges::find_if(
             modules, [&](const module_entry& entry) { return utils::string::equals_ignore_case(file_name(entry.path), application); });
-        if (module == modules.end() || module->machine == 0)
-        {
-            return std::nullopt;
-        }
-        return static_cast<PEMachineType>(module->machine);
+        return module == modules.end() ? std::nullopt : std::optional(*module);
+    }
+
+    std::optional<PEMachineType> recorded_application_machine(const trace& recorded)
+    {
+        const auto module = recorded_application(recorded);
+        return module && module->machine ? std::optional(static_cast<PEMachineType>(module->machine)) : std::nullopt;
     }
 
     std::vector<std::string> environment_differences(const trace& recorded, const emulator_settings& settings)

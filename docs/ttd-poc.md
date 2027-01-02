@@ -183,14 +183,14 @@ analyzer --ttd-query sample.sogttd --ttd-access read --ttd-address 0x401000 --tt
 analyzer --ttd-query sample.sogttd --ttd-access execute --ttd-address 0x401000 --ttd-size 0x100
 analyzer --ttd-query sample.sogttd --ttd-address 0x401000 --ttd-size 0x100 --ttd-from 1000 --ttd-to 2000
 analyzer --ttd-query sample.sogttd --ttd-access all --ttd-address 0x401000 --ttd-from 1000 --ttd-next-access
-analyzer --ttd-replay sample.sogttd --ttd-seek 1000 --ttd-read 0x401000 -e root c:/sample.exe
+analyzer --ttd-replay sample.sogttd --ttd-seek 1000 --ttd-read 0x401000
 analyzer --ttd-selfmod sample.sogttd
 analyzer --ttd-record packed.sogttd --ttd-max-instructions 12000000 --ttd-no-read-trace -e root c:/sample.exe
 analyzer --ttd-first-selfmod packed.sogttd
 analyzer --ttd-first-selfmod packed.sogttd --ttd-address 0x140001000 --ttd-size 0x11000
-analyzer --ttd-replay packed.sogttd --ttd-seek 9343590 --ttd-dump-image unpacked.mem -e root c:/sample.exe
-analyzer --ttd-replay dll.sogttd --ttd-seek 8493589 --ttd-dump-image unpacked-dll.mem --ttd-dump-address 0x104a70000 --ttd-dump-size 0x4c000 -e root c:/loader.exe
-analyzer --ttd-replay sample.sogttd --ttd-strings strings.tsv -e root c:/sample.exe
+analyzer --ttd-replay packed.sogttd --ttd-seek 9343590 --ttd-dump-image unpacked.mem
+analyzer --ttd-replay dll.sogttd --ttd-seek 8493589 --ttd-dump-image unpacked-dll.mem --ttd-dump-address 0x104a70000 --ttd-dump-size 0x4c000
+analyzer --ttd-replay sample.sogttd --ttd-strings strings.tsv
 python3 tools/ttd_taint.py sample.sogttd --taint input:0x140002000:35 --register rax
 ```
 
@@ -363,7 +363,16 @@ checkpoints, and counted in the last line. Full recordings made before they
 stored where a checkpoint has section memory (section type 33) only have the
 reads.
 Light recordings and traces without register snapshots or section views are
-refused. Seeks, scans and the Python API still use `--ttd-replay`'s emulator.
+refused.
+
+`--ttd-replay` plays such a recording back the same way for `--ttd-seek`,
+`--ttd-read`, `--ttd-dump-image` and the scans (`--ttd-strings`,
+`--ttd-buffers`, `--ttd-scan-selfmod`), so they need only the trace; an
+application or `-e` on the command line is ignored. The clock in
+`KUSER_SHARED_DATA` can be out of date at a position reached this way. An
+emulator that runs the system call handlers again replays every other
+recording, and every recording with `--ttd-strict` or
+`--ttd-verify-checkpoints`. The Python API's `Replay` uses that emulator too.
 
 `--ttd-access` accepts `read`, `write` (the default), `host-write`, `execute`,
 or `all`. The directional query flags also use that access filter.

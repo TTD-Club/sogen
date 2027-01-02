@@ -4,6 +4,8 @@
 #include "ttd_buffer_scan.hpp"
 #include "ttd_string_scan.hpp"
 #include "ttd_playback.hpp"
+#include "ttd_scan.hpp"
+#include "ttd_selfmod_scan.hpp"
 #include "ttd_session.hpp"
 #include "ttd_trace.hpp"
 #include "emulator_state.hpp"
@@ -233,88 +235,64 @@ namespace sogen::ttd
             return mismatches ? 1 : 0;
         }
 
-        // Replays the whole trace with event verification and the recorded window input (see ttd::replay_to_end), calling
-        // `attach` to hook a scan onto the emulator first. Returns the divergence, if any.
-        std::optional<std::string> replay_whole_trace(windows_emulator& win_emu, trace& recorded, const cli_options& options,
-                                                      const std::function<void()>& attach)
+        using scan_runner = std::function<void(trace& recorded, const scan_factory& create)>;
+
+        struct memory_range
         {
-            try
+            uint64_t address{};
+            uint64_t size{};
+        };
+
+        memory_range dump_range(const cli_options& options, const trace& recorded, const uint64_t maximum_size)
+        {
+            const auto application = recorded_application(recorded);
+            if (!application && !options.dump_address)
             {
-                const auto result = replay_to_end(win_emu, recorded, attach, options.strict);
-                win_emu.log.log("TTD replay verified %llu recorded events (%llu inputs taken from the recording)\n",
-                                static_cast<unsigned long long>(result.verified_events),
-                                static_cast<unsigned long long>(result.substituted_inputs));
-                return std::nullopt;
+                throw std::runtime_error("This TTD trace does not name its application; give --ttd-dump-address and --ttd-dump-size");
             }
-            catch (const divergence_error& e)
+            const memory_range range{.address = options.dump_address ? *options.dump_address : application->base,
+                                     .size = options.dump_size ? *options.dump_size : application->size};
+            if (!range.size || range.size > maximum_size || range.address > UINT64_MAX - range.size)
             {
-                return e.what();
+                throw std::runtime_error("TTD dump size is invalid or exceeds " + std::to_string(maximum_size / (1024 * 1024)) + " MiB");
             }
+            return range;
         }
 
-        replay_result scan_strings(windows_emulator& win_emu, const cli_options& options)
+        void scan_strings(trace& recorded, const cli_options& options, const scan_runner& run)
         {
-            trace recorded(options.replay);
             std::optional<string_scanner> scanner{};
-            if (auto failure = replay_whole_trace(win_emu, recorded, options, [&] {
-                    scanner.emplace(win_emu, options.min_string_length);
-                    scanner->scan_initial_memory();
-                }))
-            {
-                return {.failure = std::move(failure)};
-            }
-            scanner->finish();
+            run(recorded, [&](const scanned_guest& guest) -> replay_observer& {
+                scanner.emplace(guest.cpu, options.min_string_length);
+                scanner->scan_initial_memory(guest.committed, guest.position);
+                return *scanner;
+            });
             scanner->save(options.strings);
-            win_emu.log.log("TTD recovered %zu strings to %s\n", scanner->count(), options.strings.string().c_str());
-            return {.exit_status = win_emu.process.exit_status};
+            printf("TTD recovered %zu strings to %s\n", scanner->count(), options.strings.string().c_str());
         }
 
-        replay_result scan_buffers(windows_emulator& win_emu, const cli_options& options)
+        void scan_buffers(trace& recorded, const cli_options& options, const scan_runner& run)
         {
-            trace recorded(options.replay);
             std::optional<buffer_scanner> scanner{};
-            if (auto failure = replay_whole_trace(win_emu, recorded, options, [&] { scanner.emplace(win_emu, recorded); }))
-            {
-                return {.failure = std::move(failure)};
-            }
-            scanner->finish();
+            run(recorded, [&](const scanned_guest& guest) -> replay_observer& { return scanner.emplace(guest.cpu, recorded); });
             scanner->save(options.buffers);
             printf("TTD buffer scan verified %" PRIu64 " writes; recovered %zu candidates to %s; skipped %" PRIu64 " unreadable bytes\n",
                    scanner->verified_writes(), scanner->count(), options.buffers.string().c_str(), scanner->skipped_bytes());
-            return {};
         }
 
-        replay_result scan_selfmod(windows_emulator& win_emu, const cli_options& options)
+        void scan_selfmod(trace& recorded, const cli_options& options, const scan_runner& run)
         {
-            trace recorded(options.replay);
-            uint64_t capture_address = 0;
-            size_t capture_size = 0;
+            const auto capture = options.dump_image.empty() ? memory_range{} : dump_range(options, recorded, 64ull * 1024 * 1024);
             std::optional<replay_selfmod_scanner> selfmod{};
-            const auto failure = replay_whole_trace(win_emu, recorded, options, [&] {
-                if (!options.dump_image.empty())
-                {
-                    const auto& image = *win_emu.mod_manager.executable;
-                    capture_address = options.dump_address.value_or(image.image_base);
-                    const auto requested_size = options.dump_size.value_or(image.size_of_image);
-                    if (!requested_size || requested_size > 64ull * 1024 * 1024 || capture_address > UINT64_MAX - requested_size)
-                    {
-                        throw std::runtime_error("TTD first-hit dump size is invalid or exceeds 64 MiB");
-                    }
-                    capture_size = static_cast<size_t>(requested_size);
-                }
-                selfmod.emplace(win_emu, recorded, capture_address, capture_size, options.dump_wave);
+            run(recorded, [&](const scanned_guest& guest) -> replay_observer& {
+                return selfmod.emplace(guest.cpu, recorded, capture.address, static_cast<size_t>(capture.size), options.dump_wave);
             });
-            if (failure)
-            {
-                return {.failure = failure};
-            }
-            selfmod->finish();
             const auto& scanner = *selfmod;
-            if (!scanner.captured_memory().empty() && capture_size)
+            if (!scanner.captured_memory().empty())
             {
                 write_file(options.dump_image, scanner.captured_memory(), "first-hit dump");
-                printf("TTD wave %zu dump %s base=%" PRIx64 " size=%zx missing_pages=%" PRIu64 "\n", options.dump_wave,
-                       options.dump_image.string().c_str(), capture_address, capture_size, scanner.missing_capture_pages());
+                printf("TTD wave %zu dump %s base=%" PRIx64 " size=%" PRIx64 " missing_pages=%" PRIu64 "\n", options.dump_wave,
+                       options.dump_image.string().c_str(), capture.address, capture.size, scanner.missing_capture_pages());
             }
             for (size_t index = 0; index < scanner.hits().size(); ++index)
             {
@@ -326,8 +304,28 @@ namespace sogen::ttd
                 printf("TTD self-modifying-code report reached its 256-wave limit\n");
             }
             printf("TTD replay verified %" PRIu64 " writes across %" PRIu64 " instructions\n", scanner.verified_writes(),
-                   win_emu.get_executed_instructions());
-            return {};
+                   recorded.metadata().instruction_count);
+        }
+
+        // Runs the scan the options ask for, if any.
+        bool scan(trace& recorded, const cli_options& options, const scan_runner& run)
+        {
+            if (!options.strings.empty())
+            {
+                scan_strings(recorded, options, run);
+                return true;
+            }
+            if (!options.buffers.empty())
+            {
+                scan_buffers(recorded, options, run);
+                return true;
+            }
+            if (options.scan_selfmod)
+            {
+                scan_selfmod(recorded, options, run);
+                return true;
+            }
+            return false;
         }
 
         // Where an offset into the serialized state of `win_emu` lies: in which committed guest page, or outside guest memory
@@ -418,39 +416,37 @@ namespace sogen::ttd
             return {};
         }
 
-        void dump_image(windows_emulator& win_emu, const cli_options& options)
+        void dump_image(memory_interface& memory, const trace& recorded, const cli_options& options)
         {
-            const auto& image = *win_emu.mod_manager.executable;
-            const auto dump_address = options.dump_address.value_or(image.image_base);
-            const auto dump_size = options.dump_size.value_or(image.size_of_image);
-            if (!dump_size || dump_size > 512ull * 1024 * 1024 || dump_address > UINT64_MAX - dump_size)
-            {
-                throw std::runtime_error("TTD image dump size is invalid or exceeds 512 MiB");
-            }
-            std::ofstream dump(options.dump_image, std::ios::binary | std::ios::trunc);
-            if (!dump)
-            {
-                throw std::runtime_error("Cannot open TTD image dump");
-            }
-            std::array<char, 4096> page{};
+            const auto range = dump_range(options, recorded, 512ull * 1024 * 1024);
+            std::vector<uint8_t> bytes(static_cast<size_t>(range.size));
             uint64_t missing_pages = 0;
-            for (uint64_t offset = 0; offset < dump_size; offset += page.size())
+            constexpr size_t page_size = 0x1000;
+            for (size_t offset = 0; offset < bytes.size(); offset += page_size)
             {
-                page.fill(0);
-                const auto length = static_cast<size_t>(std::min<uint64_t>(page.size(), dump_size - offset));
-                if (!win_emu.emu().try_read_memory(dump_address + offset, page.data(), length))
+                const auto page = std::span(bytes).subspan(offset, std::min(page_size, bytes.size() - offset));
+                if (!memory.try_read_memory(range.address + offset, page.data(), page.size()))
                 {
+                    std::ranges::fill(page, uint8_t{0});
                     ++missing_pages;
                 }
-                dump.write(page.data(), static_cast<std::streamsize>(length));
             }
-            if (!dump)
+            write_file(options.dump_image, bytes, "image dump");
+            printf("TTD image dump %s base=%" PRIx64 " size=%" PRIx64 " missing_pages=%" PRIu64 "\n", options.dump_image.string().c_str(),
+                   range.address, range.size, missing_pages);
+        }
+
+        void print_position(x86_64_emulator& cpu, const trace& recorded, const cli_options& options)
+        {
+            printf("TTD position %" PRIx64 ":0 RIP %" PRIx64 "\n", options.seek, cpu.read_instruction_pointer());
+            if (options.read)
             {
-                throw std::runtime_error("Writing TTD image dump failed");
+                printf("TTD memory %" PRIx64 " = %" PRIx64 "\n", *options.read, cpu.read_memory<uint64_t>(*options.read));
             }
-            win_emu.log.log("TTD image dump %s base=%llx size=%llx missing_pages=%llu\n", options.dump_image.string().c_str(),
-                            static_cast<unsigned long long>(dump_address), static_cast<unsigned long long>(dump_size),
-                            static_cast<unsigned long long>(missing_pages));
+            if (!options.dump_image.empty())
+            {
+                dump_image(cpu, recorded, options);
+            }
         }
 
         replay_result seek(windows_emulator& win_emu, const cli_options& options)
@@ -469,18 +465,7 @@ namespace sogen::ttd
                             static_cast<unsigned long long>(result.verified_events),
                             static_cast<unsigned long long>(result.substituted_inputs));
             win_emu.log.log("TTD checkpoint %llx:0\n", static_cast<unsigned long long>(result.checkpoint));
-            win_emu.log.log("TTD position %llx:0 RIP %llx\n", static_cast<unsigned long long>(options.seek),
-                            static_cast<unsigned long long>(win_emu.active_cpu().read_instruction_pointer()));
-            if (options.read)
-            {
-                const auto value = win_emu.emu().read_memory<uint64_t>(*options.read);
-                win_emu.log.log("TTD memory %llx = %llx\n", static_cast<unsigned long long>(*options.read),
-                                static_cast<unsigned long long>(value));
-            }
-            if (!options.dump_image.empty())
-            {
-                dump_image(win_emu, options);
-            }
+            print_position(win_emu.x64_emu(), recorded, options);
             return {};
         }
     }
@@ -676,6 +661,25 @@ namespace sogen::ttd
         return std::nullopt;
     }
 
+    std::optional<int> replay_without_emulator(const cli_options& options)
+    {
+        if (!options.replays() || options.strict || options.verify_checkpoints)
+        {
+            return std::nullopt;
+        }
+        trace recorded(options.replay);
+        if (!playback::supports(recorded))
+        {
+            return std::nullopt;
+        }
+        if (!scan(recorded, options, scan_playback))
+        {
+            playback player(recorded, options.seek);
+            print_position(player.cpu(), recorded, options);
+        }
+        return 0;
+    }
+
     bool needs_hive_files(const cli_options& options)
     {
         return options.replayed_trace().empty() || !trace(options.replayed_trace()).has_registry_hives();
@@ -704,17 +708,22 @@ namespace sogen::ttd
 
     replay_result replay(windows_emulator& win_emu, const cli_options& options)
     {
-        if (!options.strings.empty())
+        trace recorded(options.replay);
+        try
         {
-            return scan_strings(win_emu, options);
+            if (scan(recorded, options, [&](trace& scanned, const scan_factory& create) {
+                    const auto result = scan_replay(win_emu, scanned, create, options.strict);
+                    win_emu.log.log("TTD replay verified %llu recorded events (%llu inputs taken from the recording)\n",
+                                    static_cast<unsigned long long>(result.verified_events),
+                                    static_cast<unsigned long long>(result.substituted_inputs));
+                }))
+            {
+                return {.exit_status = win_emu.process.exit_status};
+            }
         }
-        if (!options.buffers.empty())
+        catch (const divergence_error& e)
         {
-            return scan_buffers(win_emu, options);
-        }
-        if (options.scan_selfmod)
-        {
-            return scan_selfmod(win_emu, options);
+            return {.failure = e.what()};
         }
         if (options.verify_checkpoints)
         {

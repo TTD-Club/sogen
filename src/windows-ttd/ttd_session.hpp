@@ -111,6 +111,9 @@ namespace sogen::ttd
     // replay_to_end, record_range and prepare_keyframes do it themselves.
     std::unique_ptr<recorded_files> use_recorded_files(windows_emulator& win_emu, trace& recorded, bool strict);
 
+    // The recorded application's module, if the trace names it.
+    std::optional<module_entry> recorded_application(const trace& recorded);
+
     // The machine type of the recorded application, so that a replay needs no application file. Nothing for a trace that does
     // not hold it (one without the module machines section).
     std::optional<PEMachineType> recorded_application_machine(const trace& recorded);
