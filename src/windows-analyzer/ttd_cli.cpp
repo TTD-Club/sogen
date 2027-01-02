@@ -215,15 +215,12 @@ namespace sogen::ttd
 
         // Replays the whole trace with event verification and the recorded window input (see ttd::replay_to_end), calling
         // `attach` to hook a scan onto the emulator first. Returns the divergence, if any.
-        //
-        // The buffer and self-modifying-code scans start from the application's own setup rather than the initial
-        // snapshot: one sample diverged after restoring its snapshot, while a fresh setup verified its whole run.
         std::optional<std::string> replay_whole_trace(windows_emulator& win_emu, trace& recorded, const cli_options& options,
-                                                      const std::function<void()>& attach, const bool restore)
+                                                      const std::function<void()>& attach)
         {
             try
             {
-                const auto result = replay_to_end(win_emu, recorded, attach, options.strict, restore);
+                const auto result = replay_to_end(win_emu, recorded, attach, options.strict);
                 win_emu.log.log("TTD replay verified %llu recorded events (%llu inputs taken from the recording)\n",
                                 static_cast<unsigned long long>(result.verified_events),
                                 static_cast<unsigned long long>(result.substituted_inputs));
@@ -239,13 +236,10 @@ namespace sogen::ttd
         {
             trace recorded(options.replay);
             std::optional<string_scanner> scanner{};
-            if (auto failure = replay_whole_trace(
-                    win_emu, recorded, options,
-                    [&] {
-                        scanner.emplace(win_emu, options.min_string_length);
-                        scanner->scan_initial_memory();
-                    },
-                    true))
+            if (auto failure = replay_whole_trace(win_emu, recorded, options, [&] {
+                    scanner.emplace(win_emu, options.min_string_length);
+                    scanner->scan_initial_memory();
+                }))
             {
                 return {.failure = std::move(failure)};
             }
@@ -259,7 +253,7 @@ namespace sogen::ttd
         {
             trace recorded(options.replay);
             std::optional<buffer_scanner> scanner{};
-            if (auto failure = replay_whole_trace(win_emu, recorded, options, [&] { scanner.emplace(win_emu, recorded); }, false))
+            if (auto failure = replay_whole_trace(win_emu, recorded, options, [&] { scanner.emplace(win_emu, recorded); }))
             {
                 return {.failure = std::move(failure)};
             }
@@ -276,23 +270,20 @@ namespace sogen::ttd
             uint64_t capture_address = 0;
             size_t capture_size = 0;
             std::optional<replay_selfmod_scanner> selfmod{};
-            const auto failure = replay_whole_trace(
-                win_emu, recorded, options,
-                [&] {
-                    if (!options.dump_image.empty())
+            const auto failure = replay_whole_trace(win_emu, recorded, options, [&] {
+                if (!options.dump_image.empty())
+                {
+                    const auto& image = *win_emu.mod_manager.executable;
+                    capture_address = options.dump_address.value_or(image.image_base);
+                    const auto requested_size = options.dump_size.value_or(image.size_of_image);
+                    if (!requested_size || requested_size > 64ull * 1024 * 1024 || capture_address > UINT64_MAX - requested_size)
                     {
-                        const auto& image = *win_emu.mod_manager.executable;
-                        capture_address = options.dump_address.value_or(image.image_base);
-                        const auto requested_size = options.dump_size.value_or(image.size_of_image);
-                        if (!requested_size || requested_size > 64ull * 1024 * 1024 || capture_address > UINT64_MAX - requested_size)
-                        {
-                            throw std::runtime_error("TTD first-hit dump size is invalid or exceeds 64 MiB");
-                        }
-                        capture_size = static_cast<size_t>(requested_size);
+                        throw std::runtime_error("TTD first-hit dump size is invalid or exceeds 64 MiB");
                     }
-                    selfmod.emplace(win_emu, recorded, capture_address, capture_size, options.dump_wave);
-                },
-                false);
+                    capture_size = static_cast<size_t>(requested_size);
+                }
+                selfmod.emplace(win_emu, recorded, capture_address, capture_size, options.dump_wave);
+            });
             if (failure)
             {
                 return {.failure = failure};
@@ -679,16 +670,10 @@ namespace sogen::ttd
         // exposes system geometry through the PEB and shared user data.
         trace recorded(options.replayed_trace());
         prepare_emulator(win_emu, recorded);
-        if (options.scan_selfmod || !options.buffers.empty())
-        {
-            return;
-        }
-        // A plain seek, the string scan and indexing restore their checkpoint themselves. They still need a process here, which the
-        // trace can provide without the application and its DLLs.
-        const auto restores_later = options.indexes() || !options.strings.empty() || options.is_plain_seek();
-        const auto position = restores_later ? recorded.start_position() : options.seek;
+        // Every replay restores its checkpoint itself. Each still needs a process here, which the trace can provide without the
+        // application and its DLLs.
         const auto files = use_recorded_files(win_emu, recorded, options.strict);
-        snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(position).state);
+        snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(recorded.start_position()).state);
     }
 
     replay_result replay(windows_emulator& win_emu, const cli_options& options)

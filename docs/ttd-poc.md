@@ -141,11 +141,9 @@ checkpoint, and replays deliver them from there. An emulator made with `sogen.wi
 also lacks the CPUID overrides and would diverge at the first CPUID. `test/ttd_python_test.py` covers queries,
 the manifest, replay of a CLI trace, a fork and a recorded fork (replayed in Python and the CLI), divergence and
 CPUID-mismatch errors, the replay scans (also on a fork), the syscall, module, and thread lists, a replay after an
-input file the recording saw was deleted, a replay in an empty root, and replay of a Python trace in the CLI. The Python
-scans start from the trace's initial checkpoint, so they also work on a recorded fork, as does `--ttd-strings`;
-`--ttd-buffers` and `--ttd-scan-selfmod` start from the application's setup and need a trace that starts at
-position 0. Every replay scan verifies all recorded events, takes recorded inputs unless strict, and delivers
-recorded window input.
+input file the recording saw was deleted, a replay in an empty root, and replay of a Python trace in the CLI. The replay
+scans start from the trace's initial checkpoint, so they also work on a recorded fork. Every replay scan
+verifies all recorded events, takes recorded inputs unless strict, and delivers recorded window input.
 
 ## Native library
 
@@ -381,9 +379,9 @@ with `--ttd-dump-address` and `--ttd-dump-size` to capture the relevant guest
 region. The output is raw mapped memory, with unmapped pages zero-filled; it
 is not a reconstructed on-disk PE with repaired imports or sections.
 
-For a trace with write events, `--ttd-scan-selfmod` starts a fresh emulation,
-verifies every recorded event as a seek does (taking recorded inputs unless
-`--ttd-strict`, and delivering recorded window input), and also
+For a trace with write events, `--ttd-scan-selfmod` restores the initial snapshot,
+replays the whole trace, verifies every recorded event as a seek does (taking
+recorded inputs unless `--ttd-strict`, and delivering recorded window input), and also
 compares each observed write with its recorded position, instruction
 pointer, address, and size, and checks the byte range of each executed
 instruction against earlier writes. It prints the first overlap only after
@@ -398,15 +396,11 @@ select a different range, such as an allocated code region. This capture is
 taken before the matched instruction executes and saved only after the full
 replay verifies. The scan capture limit is 64 MiB.
 
-The scan starts a fresh emulation of the recorded application rather than
-restoring the initial snapshot. Give it a fresh, writable copy of the same
-emulation root and guest files used for recording. Guest file creation can
-change a branch: replaying a trace recorded with a writable root against a
-read-only root diverged at `NtCreateFile` in one packed sample. A separate
-sample diverged after restoring the initial snapshot even though its
-serialized bytes round-tripped unchanged; fresh setup verified its full
-340,386,267-instruction run. Snapshot-based seeks still need independent
-determinism validation before relying on them for long traces.
+The scan needs neither the recorded application nor its DLLs, but file
+syscalls still run against the emulation root. Guest file creation can change
+a branch: replaying a trace recorded with a writable root against a read-only
+root diverged at `NtCreateFile` in one packed sample. Give a trace recorded
+with a writable root a writable one, with the folders the guest used.
 
 `--ttd-strings` restores the initial snapshot and deterministically replays
 the application up to the recorded instruction count, verifying every recorded
@@ -417,13 +411,13 @@ heuristics currently recognize NUL-terminated printable ASCII and ASCII-range
 UTF-16LE strings of 6 to 4096 characters. `--ttd-min-string-length` changes
 the lower bound. Growing prefixes at one address are coalesced into the
 longest observed value; distinct replacements at that address are retained.
-The replay needs the same application and root as the recording. This scan
-costs a full replay and cannot recover bytes that were never present at an
+Like `--ttd-scan-selfmod`, the scan needs neither the application nor its DLLs.
+It costs a full replay and cannot recover bytes that were never present at an
 instruction boundary, writes made outside the hooked guest CPU, nonprintable
 encodings, or strings outside the heuristic length and termination rules.
 
-`--ttd-buffers OUT.tsv` replays a trace with write events from a fresh
-setup, verifying every event as `--ttd-scan-selfmod` does, and groups
+`--ttd-buffers OUT.tsv` replays a trace with write events from its
+initial snapshot, verifying every event as `--ttd-scan-selfmod` does, and groups
 guest writes into regions: writes within 16 bytes and 250,000 instructions of
 a region extend it, and overwrites update it in place. A region is classified
 when a write changes bytes that were executed, when it would exceed its size

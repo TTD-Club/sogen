@@ -1168,28 +1168,15 @@ namespace sogen::ttd
     }
 
     seek_result replay_to_end(windows_emulator& win_emu, trace& recorded, const std::function<void()>& attach, const bool strict,
-                              const bool restore, const operation_control& control)
+                              const operation_control& control)
     {
         require_deterministic(win_emu);
         const auto start = recorded.start_position();
         const auto end = recorded.metadata().instruction_count;
         const event_read_ahead read_ahead(recorded, start, end);
         const auto files = use_recorded_files(win_emu, recorded, strict);
-        if (restore)
-        {
-            prepare_emulator(win_emu, recorded);
-            restore_checkpoint(win_emu, recorded, start);
-        }
-        else
-        {
-            if (start || win_emu.get_executed_instructions())
-            {
-                throw std::runtime_error("A TTD replay from the application's setup needs a trace and an emulator at position 0, "
-                                         "not a forked trace");
-            }
-            prepare_emulator(win_emu, recorded);
-            win_emu.setup_process_if_necessary();
-        }
+        prepare_emulator(win_emu, recorded);
+        restore_checkpoint(win_emu, recorded, start);
         attach();
         try
         {
