@@ -47,6 +47,7 @@ namespace sogen::ttd
         std::filesystem::path buffers{};
         size_t min_string_length{6};
 
+        std::filesystem::path playback{};
         std::filesystem::path query{};
         std::filesystem::path history{};
         std::filesystem::path selfmod{};

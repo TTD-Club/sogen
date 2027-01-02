@@ -78,6 +78,10 @@ namespace sogen::ttd
         checkpoint_pages& operator=(const checkpoint_pages&) = delete;
 
         virtual std::span<const std::byte> objects() const = 0;
+        // The part of objects() that ends with the CPU registers, as the backend's save_registers returned them.
+        virtual std::span<const std::byte> objects_through_registers() const = 0;
+        // The committed memory with contents, as ascending ranges of address and size.
+        virtual std::span<const std::pair<uint64_t, uint64_t>> committed_ranges() const = 0;
         // The 4096 bytes at a page address, null for zeros; nothing where no memory with contents is committed.
         virtual std::optional<const std::byte*> page(uint64_t address) const = 0;
     };

@@ -1,16 +1,13 @@
 #include "ttd_view.hpp"
-
-#if !defined(_M_ARM64)
-#include <unicorn_x86_64_emulator.hpp>
-#endif
+#include "ttd_instruction_replay.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <numeric>
 #include <optional>
 #include <ranges>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,29 +18,10 @@ namespace sogen::ttd
     {
         constexpr size_t page_size = 0x1000;
 
-        std::string describe(const std::string_view what, const access_kind kind, const uint64_t address, const size_t size)
-        {
-            std::ostringstream text;
-            text << what << ' ' << access_kind_name(kind) << " address=0x" << std::hex << address << std::dec << " size=" << size;
-            return text.str();
-        }
-
-        std::unique_ptr<x86_64_emulator> create_cpu()
-        {
-#if defined(_M_ARM64)
-            throw std::runtime_error("Unicorn is not available in this Windows ARM64 build");
-#else
-            return unicorn::create_x86_64_emulator();
-#endif
-        }
-
         std::unique_ptr<x86_64_emulator> cpu_with_registers(const std::vector<std::byte>& registers)
         {
-            auto cpu = create_cpu();
-            cpu->restore_registers(registers);
-            // Snapshots are taken while the recording CPU runs, where the backend keeps the arithmetic and direction flags
-            // outside the flags register; starting the CPU would rebuild them from the flags register and lose them.
-            cpu->reg<uint64_t>(x86_register::rflags, cpu->reg<uint64_t>(x86_register::rflags));
+            auto cpu = create_replay_cpu();
+            restore_snapshot_registers(*cpu, registers);
             return cpu;
         }
     }
@@ -55,56 +33,9 @@ namespace sogen::ttd
     {
       public:
         view_engine()
-            : cpu_(create_cpu())
+            : cpu_(create_replay_cpu()),
+              replayer_(*cpu_)
         {
-            auto& cpu = *cpu_;
-            cpu.hook_memory_execution_metadata([this](cpu_interface&, const uint64_t address, const size_t size) {
-                // The backend can abandon an instruction before its effects land and run it again (when a store looks
-                // like it could change translated code). Its events then repeat; any difference still shows as a
-                // divergence.
-                const auto restarted =
-                    this->running_ && this->events_[*this->running_].address == address &&
-                    (this->cursor_ >= this->events_.size() || this->events_[this->cursor_].kind != access_kind::execute ||
-                     this->events_[this->cursor_].address != address);
-                if (restarted)
-                {
-                    this->cursor_ = *this->running_;
-                }
-                if (this->expect(access_kind::execute, address, size))
-                {
-                    this->running_ = this->cursor_++;
-                }
-            });
-            cpu.hook_memory_read_before(0, UINT64_MAX, [this](cpu_interface&, const uint64_t address, const size_t size) {
-                const auto* event = this->expect(access_kind::read, address, size);
-                if (!event)
-                {
-                    return;
-                }
-                // The read then returns exactly the recorded bytes, so it needs no check afterwards. Memory already holds
-                // them unless prepare_memory found otherwise; writing memory needlessly would make the CPU retranslate
-                // code that shares the page.
-                if (this->inject_[this->cursor_])
-                {
-                    this->cpu_->write_memory(address, event->payload.data(), size);
-                }
-                ++this->cursor_;
-            });
-            cpu.hook_memory_write_data(
-                0, UINT64_MAX, [this](cpu_interface&, const uint64_t address, const std::span<const std::byte> data) {
-                    const auto* event = this->expect(access_kind::write, address, data.size());
-                    if (!event)
-                    {
-                        return;
-                    }
-                    if (memcmp(data.data(), event->payload.data(), data.size()) != 0)
-                    {
-                        this->divergence_ = describe("TTD replay produced other bytes for", event->kind, event->address, data.size());
-                        this->cpu_->stop();
-                        return;
-                    }
-                    ++this->cursor_;
-                });
         }
 
         // Whether the engine replayed before.
@@ -129,152 +60,32 @@ namespace sogen::ttd
                                                    const uint64_t position)
         {
             this->used_ = true;
-            this->prepare_memory(events, following);
-            auto& cpu = *this->cpu_;
-            cpu.restore_registers(registers);
-            cpu.reg<uint64_t>(x86_register::rflags, cpu.reg<uint64_t>(x86_register::rflags));
-
-            this->events_ = events;
-            this->cursor_ = 0;
-            this->running_.reset();
-            this->divergence_.reset();
-
-            // The backend's instruction count stops the CPU where its state is complete (a stop from a hook can leave the
-            // flags uncomputed). A restarted instruction counts twice, so the rest runs again until every one ran.
-            std::vector<size_t> instructions_from(events.size() + 1);
-            std::vector<size_t> execute_events{};
-            for (auto i = events.size(); i-- > 0;)
-            {
-                instructions_from[i] = instructions_from[i + 1] + (events[i].kind == access_kind::execute ? 1 : 0);
-            }
-            for (size_t i = 0; i < events.size(); ++i)
-            {
-                if (events[i].kind == access_kind::execute)
-                {
-                    execute_events.push_back(i);
-                }
-            }
+            auto inject = this->prepare_memory(events, following);
+            restore_snapshot_registers(*this->cpu_, registers);
+            this->replayer_.begin(events, std::move(inject), following, position);
 
             std::vector<std::vector<std::byte>> results{};
             results.reserve(stops.size());
-            constexpr size_t max_restarts = 64;
-            size_t furthest = 0;
-            size_t restarts = 0;
             for (const auto stop : stops)
             {
-                // The stop comes before the events of instruction `stop` + 1, which is `next`.
-                const auto end = stop < execute_events.size() ? execute_events[static_cast<size_t>(stop)] : events.size();
-                const access_event* next = following ? &*following : nullptr;
-                if (stop < execute_events.size())
-                {
-                    next = &events[end];
-                }
-                while (!this->divergence_ && this->cursor_ <= end)
-                {
-                    auto remaining = instructions_from[this->cursor_] - instructions_from[end];
-                    // An instruction abandoned just before the count ran out has to run again.
-                    if (!remaining && next && this->running_ && cpu.read_instruction_pointer() != next->address &&
-                        cpu.read_instruction_pointer() == events[*this->running_].address)
-                    {
-                        this->cursor_ = *this->running_;
-                        remaining = instructions_from[this->cursor_] - instructions_from[end];
-                    }
-                    if (!remaining)
-                    {
-                        break;
-                    }
-                    const auto before = this->cursor_;
-                    cpu.start(remaining);
-                    if (this->cursor_ == before)
-                    {
-                        break;
-                    }
-                    // Translations from earlier replays can make the backend abandon an instruction every time it runs
-                    // (it takes one of its stores for a change to translated code). That shows as a divergence, which a
-                    // fresh engine settles (see replay_snapshot_interval).
-                    if (this->cursor_ > furthest)
-                    {
-                        furthest = this->cursor_;
-                        restarts = 0;
-                    }
-                    else if (++restarts > max_restarts)
-                    {
-                        this->divergence_ = describe("TTD replay keeps restarting the instruction at", access_kind::execute,
-                                                     cpu.read_instruction_pointer(), 0);
-                        break;
-                    }
-                }
-
-                if (this->divergence_)
-                {
-                    break;
-                }
-                if (this->cursor_ != end)
-                {
-                    this->events_ = {};
-                    throw divergence_error("TTD replay to position " + std::to_string(position) + " stopped after " +
-                                           std::to_string(this->cursor_) + " of " + std::to_string(end) + " recorded events");
-                }
-                results.push_back(cpu.save_registers());
-            }
-            this->events_ = {};
-
-            if (this->divergence_)
-            {
-                std::string context{};
-                const auto cursor = this->cursor_;
-                for (auto i = cursor > 8 ? cursor - 8 : 0; i < std::min(cursor + 2, events.size()); ++i)
-                {
-                    context += "\n  " + std::string(i == cursor ? "> " : "  ") +
-                               describe("", events[i].kind, events[i].address, static_cast<size_t>(events[i].size)) +
-                               " step=" + std::to_string(events[i].step);
-                }
-                throw divergence_error(*this->divergence_ + " replaying to position " + std::to_string(position) + context);
+                this->replayer_.run_to_instruction(static_cast<size_t>(stop));
+                results.push_back(this->cpu_->save_registers());
             }
             return results;
         }
 
       private:
         std::unique_ptr<x86_64_emulator> cpu_{};
+        instruction_replayer replayer_;
         // Sorted page numbers mapped so far.
         std::vector<uint64_t> mapped_{};
 
-        std::span<const access_event> events_{};
-        // Per event, whether a read must be given its recorded bytes as it happens (see prepare_memory).
-        std::vector<bool> inject_{};
-        size_t cursor_{};
         bool used_{};
-        // The execute event of the instruction running now.
-        std::optional<size_t> running_{};
-        std::optional<std::string> divergence_{};
-
-        const access_event* expect(const access_kind kind, const uint64_t address, const size_t size)
-        {
-            if (this->divergence_)
-            {
-                return nullptr;
-            }
-            if (this->cursor_ >= this->events_.size())
-            {
-                this->divergence_ = describe("TTD replay produced an unrecorded", kind, address, size);
-            }
-            else if (const auto& event = this->events_[this->cursor_];
-                     event.kind != kind || event.address != address || (size && event.size != size))
-            {
-                this->divergence_ = describe("TTD replay produced", kind, address, size) + " where the recording has " +
-                                    describe("", event.kind, event.address, static_cast<size_t>(event.size));
-            }
-            else
-            {
-                return &event;
-            }
-            this->cpu_->stop();
-            return nullptr;
-        }
 
         // Maps the pages the events touch and gives each byte the first value an instruction executed or read there.
-        // Guest writes in the interval change bytes later, as they did while recording.
-        void prepare_memory(const std::span<const access_event> events, const std::optional<access_event>& following)
+        // Guest writes in the interval change bytes later, as they did while recording. Returns, per event, whether a read must
+        // be given its recorded bytes as it happens.
+        std::vector<bool> prepare_memory(const std::span<const access_event> events, const std::optional<access_event>& following)
         {
             const auto touched = [&](const auto& visit) {
                 for (const auto& event : events)
@@ -367,7 +178,7 @@ namespace sogen::ttd
             // Following the recorded writes from there shows which reads find bytes memory would not hold by then
             // (memory that changed without a write, such as the shared user data); only those get their recorded bytes
             // written as they happen.
-            this->inject_.assign(events.size(), false);
+            std::vector<bool> inject(events.size());
             for (size_t i = 0; i < events.size(); ++i)
             {
                 const auto& event = events[i];
@@ -386,11 +197,12 @@ namespace sogen::ttd
                     auto& value = contents[page_index * page_size + static_cast<size_t>(address % page_size)];
                     if (event.kind == access_kind::read && value != bytes[k])
                     {
-                        this->inject_[i] = true;
+                        inject[i] = true;
                     }
                     value = bytes[k];
                 }
             }
+            return inject;
         }
 
         void map_pages(const std::span<const uint64_t> pages)
@@ -510,13 +322,12 @@ namespace sogen::ttd
             thread_local uint64_t loaded{};
             if (!cpu)
             {
-                cpu = create_cpu();
+                cpu = create_replay_cpu();
             }
             if (loaded != id)
             {
                 loaded = 0;
-                cpu->restore_registers(registers);
-                cpu->reg<uint64_t>(x86_register::rflags, cpu->reg<uint64_t>(x86_register::rflags));
+                restore_snapshot_registers(*cpu, registers);
                 loaded = id;
             }
             return *cpu;

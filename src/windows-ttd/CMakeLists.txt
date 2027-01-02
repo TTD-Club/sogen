@@ -1,6 +1,7 @@
 # Three targets, so a consumer that only reads traces does not link the emulator:
 #   windows-ttd-reader (reader/): trace files, queries, no emulator or CPU backend
-#   windows-ttd-view (view/): cpu_view, the registers at a position, on a standalone Unicorn CPU
+#   windows-ttd-view (view/): cpu_view, the registers at a position, and playback of whole traces, on a standalone
+#     Unicorn CPU
 #   windows-ttd (this directory): recording, replay, keyframes, scans; needs windows-emulator
 add_subdirectory(reader)
 add_subdirectory(view)

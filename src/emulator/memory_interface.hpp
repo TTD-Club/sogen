@@ -42,6 +42,8 @@ namespace sogen
     {
         // The TTD CPU view's standalone CPU, which maps pages itself (it has no process memory to manage).
         class view_engine;
+        // The same for the CPU that plays a whole TTD trace back.
+        class playback_memory;
     }
 
     class EMULATOR_INTERFACE memory_interface
@@ -50,6 +52,7 @@ namespace sogen
         friend memory_manager;
         friend posix_memory_manager;
         friend ttd::view_engine;
+        friend ttd::playback_memory;
 
         virtual ~memory_interface() = default;
 
