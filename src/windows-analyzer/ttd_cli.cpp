@@ -357,12 +357,13 @@ namespace sogen::ttd
             trace recorded(options.replay);
             use_recorded_registry(win_emu, recorded);
             use_recorded_network(win_emu, recorded);
+            const auto files = use_recorded_files(win_emu, recorded, options.strict);
             size_t mismatches = 0;
             for (const auto& target : recorded.checkpoints())
             {
                 const auto origin = recorded.checkpoint_for_step(target.step - 1);
                 snapshot::load_emulator_state(win_emu, *origin.state);
-                replay_verifier verifier(win_emu, recorded, origin.step, options.strict);
+                replay_verifier verifier(win_emu, recorded, origin.step, options.strict, files.get());
                 const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(origin.step),
                                    [&verifier] { return verifier.position(); });
                 win_emu.start(static_cast<size_t>(target.step - origin.step));
@@ -673,12 +674,16 @@ namespace sogen::ttd
         // exposes system geometry through the PEB and shared user data.
         trace recorded(options.replayed_trace());
         prepare_emulator(win_emu, recorded);
-        // A plain seek, the string scan and indexing restore their checkpoint themselves; the other scans start from the setup.
-        if (options.indexes() || options.scan_selfmod || !options.buffers.empty() || !options.strings.empty() || options.is_plain_seek())
+        if (options.scan_selfmod || !options.buffers.empty())
         {
             return;
         }
-        snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(options.seek).state);
+        // A plain seek, the string scan and indexing restore their checkpoint themselves. They still need a process here, which the
+        // trace can provide without the application and its DLLs.
+        const auto restores_later = options.indexes() || !options.strings.empty() || options.is_plain_seek();
+        const auto position = restores_later ? recorded.start_position() : options.seek;
+        const auto files = use_recorded_files(win_emu, recorded, options.strict);
+        snapshot::load_emulator_state(win_emu, *recorded.checkpoint_for_step(position).state);
     }
 
     replay_result replay(windows_emulator& win_emu, const cli_options& options)

@@ -306,6 +306,8 @@ namespace sogen::ttd
         // The memory map at the start and its changes, and the index of each mapped file's name.
         memory_region_table memory_regions_{};
         std::unordered_map<std::string, uint32_t> memory_region_names_{};
+        uint32_t memory_region_name(uint64_t address);
+        void name_mapped_files(uint64_t first_event);
         // Lists the regions in [address, address + size) as they are now; at the start (`initial`), only reserved ones.
         void note_memory_regions(uint64_t address, uint64_t size, bool initial);
         std::vector<section_view> section_views_{};
@@ -438,6 +440,8 @@ namespace sogen::ttd
         void write_sections(std::span<const section_entry> sections);
     };
 
+    class recorded_files;
+
     // Checks every event a replay produces against the recording and stops the emulator at the first difference.
     //
     // Syscalls and host writes are the environment's input to the guest (statuses, network data, file contents). When
@@ -453,7 +457,9 @@ namespace sogen::ttd
     class replay_verifier
     {
       public:
-        replay_verifier(windows_emulator& emu, trace& recorded, uint64_t from_step, bool strict = false);
+        // `files` are the recorded files the emulator was given, whose use counts as inputs taken from the recording.
+        replay_verifier(windows_emulator& emu, trace& recorded, uint64_t from_step, bool strict = false,
+                        const recorded_files* files = nullptr);
         ~replay_verifier();
         replay_verifier(const replay_verifier&) = delete;
         replay_verifier& operator=(const replay_verifier&) = delete;
@@ -475,10 +481,7 @@ namespace sogen::ttd
             return {.step = emu_.get_executed_instructions(), .event_number = next_event_number()};
         }
 
-        uint64_t substituted_inputs() const
-        {
-            return substituted_inputs_;
-        }
+        uint64_t substituted_inputs() const;
 
         // Whether the replay differed from the recording; finish() then throws.
         bool diverged() const
@@ -568,6 +571,8 @@ namespace sogen::ttd
         // Set while writing recorded bytes, whose own host-write notification is not an event.
         bool substituting_{};
         uint64_t substituted_inputs_{};
+        const recorded_files* files_{};
+        uint64_t earlier_file_uses_{};
 
         struct live_event
         {

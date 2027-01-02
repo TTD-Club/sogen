@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@
 
 #include "ttd_format.hpp"
 #include "ttd_record.hpp"
+#include "ttd_recorded_files.hpp"
 #include "ttd_ui.hpp"
 
 namespace sogen::ttd
@@ -103,6 +105,11 @@ namespace sogen::ttd
     // processes, so a replay starts none and needs no process manager; for an older trace, the emulator's own answers.
     // seek, run_to, replay_to_end and prepare_keyframes call it; call it before restoring a checkpoint any other way.
     void use_recorded_processes(windows_emulator& win_emu, const trace& recorded);
+
+    // For a replay that is not strict (nothing otherwise): has the recording provide the mapped files the emulator does not
+    // have, until the result is destroyed. Call it before restoring a checkpoint, which reopens files. seek, run_to,
+    // replay_to_end, record_range and prepare_keyframes do it themselves.
+    std::unique_ptr<recorded_files> use_recorded_files(windows_emulator& win_emu, trace& recorded, bool strict);
 
     // The same check before building an emulator: what an emulator built with `settings` would read differently from
     // the recording, without the cost of an emulator. The system root comes from the hives, as at setup (system_dlls

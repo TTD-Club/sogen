@@ -122,6 +122,47 @@ namespace sogen::test
         EXPECT_EQ(this->root / "c" / "x.txt", file_system_test_access::translate(fs, windows_path{'c', {u"mnt", u"..", u"..", u"x.txt"}}));
     }
 
+    TEST_F(FileSystemTest, ReplacedFilesAreReadWithTheirReplacement)
+    {
+        const windows_path existing{'c', {u"x.txt"}};
+        const windows_path missing{'c', {u"windows", u"missing.dll"}};
+        const std::string_view text = "replacement";
+        const auto bytes = std::as_bytes(std::span(text));
+        const auto contents = std::make_shared<const std::vector<std::byte>>(bytes.begin(), bytes.end());
+
+        file_system fs{this->root, filesystem_mode::read_write};
+        fs.set_file_replacement([&](const windows_path& path) { return path == existing || path == missing ? contents : nullptr; });
+        for (const auto& path : {existing, missing})
+        {
+            const auto info = fs.stat(path);
+            ASSERT_TRUE(info);
+            EXPECT_EQ(static_cast<int64_t>(text.size()), info->st_size);
+
+            std::vector<std::byte> data{};
+            ASSERT_TRUE(fs.read_file(path, &data));
+            EXPECT_EQ(*contents, data);
+
+            const auto opened = fs.open(path, u"rb");
+            ASSERT_TRUE(opened.file);
+            ASSERT_TRUE(opened.file->seek(-4, SEEK_END));
+            std::array<std::byte, 8> tail{};
+            EXPECT_EQ(4u, opened.file->read(tail));
+            EXPECT_TRUE(std::ranges::equal(std::span(tail).first(4), bytes.last(4)));
+            EXPECT_EQ(0u, opened.file->read(tail));
+        }
+
+        {
+            const auto writable = fs.open(existing, u"r+b");
+            ASSERT_TRUE(writable.file);
+            EXPECT_EQ(4, writable.file->size());
+        }
+        EXPECT_FALSE(std::filesystem::exists(this->root / "c" / "windows" / "missing.dll"));
+
+        fs.set_file_replacement({});
+        EXPECT_FALSE(fs.stat(missing));
+        EXPECT_EQ(4, fs.stat(existing)->st_size);
+    }
+
     TEST_F(FileSystemTest, DeepestMountWins)
     {
         file_system fs{this->root};

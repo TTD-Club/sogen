@@ -28,11 +28,11 @@ namespace sogen
             return !root_stat || is_directory(*root_stat);
         }
 
-        // Folders above a mount have no file of their own, so their stable file ID comes from their path.
-        uint64_t folder_file_id(const windows_path& folder)
+        // Folders above a mount and replaced files have no file of their own, so their stable file ID comes from their path.
+        uint64_t path_file_id(const windows_path& path)
         {
             uint64_t hash = 0xcbf29ce484222325;
-            for (const auto c : folder.u16string())
+            for (const auto c : path.u16string())
             {
                 hash ^= c;
                 hash *= 0x100000001b3;
@@ -217,7 +217,41 @@ namespace sogen
         return best;
     }
 
+    void file_system::set_file_replacement(std::function<file_contents(const windows_path&)> replacement)
+    {
+        this->replacement_ = std::move(replacement);
+    }
+
+    file_contents file_system::find_replacement(const windows_path& path) const
+    {
+        return this->replacement_ ? this->replacement_(path) : nullptr;
+    }
+
+    struct compat_stat file_system::describe_replacement(const windows_path& path, const file_contents& contents) const
+    {
+        auto info = this->stat_mounted(path);
+        if (!info)
+        {
+            info.emplace();
+            info->st_mode = S_IFREG | 0644;
+            info->st_nlink = 1;
+            info->st_ino = path_file_id(path.lexically_normal());
+        }
+        info->st_size = static_cast<int64_t>(contents->size());
+        return *info;
+    }
+
     std::optional<struct compat_stat> file_system::stat(const windows_path& path) const
+    {
+        if (const auto contents = this->find_replacement(path))
+        {
+            return this->describe_replacement(path, contents);
+        }
+
+        return this->stat_mounted(path);
+    }
+
+    std::optional<struct compat_stat> file_system::stat_mounted(const windows_path& path) const
     {
         if (const auto resolved = this->resolve(path))
         {
@@ -260,7 +294,7 @@ namespace sogen
                 folder = folder.parent();
             }
 
-            folder_stat->st_ino = folder_file_id(folder);
+            folder_stat->st_ino = path_file_id(folder);
             folders.try_emplace(folder.leaf(), *folder_stat);
         }
 
@@ -409,6 +443,14 @@ namespace sogen
 
     open_result file_system::open(const windows_path& path, const std::u16string& mode, const std::u16string_view spelled)
     {
+        if (!is_write_open_mode(mode))
+        {
+            if (const auto contents = this->find_replacement(path))
+            {
+                return {.file = std::make_unique<memory_file>(contents, this->describe_replacement(path, contents))};
+            }
+        }
+
         const auto resolved = this->resolve(path);
         if (!resolved)
         {
@@ -425,6 +467,11 @@ namespace sogen
 
     open_result file_system::open_read(const windows_path& path) const
     {
+        if (const auto contents = this->find_replacement(path))
+        {
+            return {.file = std::make_unique<memory_file>(contents, this->describe_replacement(path, contents))};
+        }
+
         const auto resolved = this->resolve(path);
         if (!resolved)
         {

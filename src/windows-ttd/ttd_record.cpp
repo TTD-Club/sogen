@@ -1,4 +1,5 @@
 #include "ttd_record.hpp"
+#include "ttd_recorded_files.hpp"
 #include "emulator_state.hpp"
 
 #include <disassembler.hpp>
@@ -974,6 +975,39 @@ namespace sogen::ttd
         }
     }
 
+    uint32_t recorder::memory_region_name(const uint64_t address)
+    {
+        const auto file = emu_.memory.get_region_mapped_filename(address);
+        if (!file)
+        {
+            return UINT32_MAX;
+        }
+        const auto name = u16_to_u8(*file);
+        const auto known = memory_region_names_.try_emplace(name, static_cast<uint32_t>(memory_regions_.names.size()));
+        if (known.second)
+        {
+            memory_regions_.names.push_back(name);
+        }
+        return known.first->second;
+    }
+
+    // A view's memory is reported when it is allocated, before the syscall that maps it names its file.
+    void recorder::name_mapped_files(const uint64_t first_event)
+    {
+        const auto step = emu_.get_executed_instructions();
+        for (auto& region : memory_regions_.regions | std::views::reverse)
+        {
+            if (region.step != step || region.event_number < first_event)
+            {
+                return;
+            }
+            if (region.state != mem_free && region.name == UINT32_MAX)
+            {
+                region.name = memory_region_name(region.address);
+            }
+        }
+    }
+
     void recorder::note_memory_regions(const uint64_t address, const uint64_t size, const bool initial)
     {
         const auto events = event_count();
@@ -983,16 +1017,7 @@ namespace sogen::ttd
             region.event_number = events;
             if (is_reserved)
             {
-                if (const auto file = emu_.memory.get_region_mapped_filename(region.address))
-                {
-                    const auto name = u16_to_u8(*file);
-                    const auto known = memory_region_names_.try_emplace(name, static_cast<uint32_t>(memory_regions_.names.size()));
-                    if (known.second)
-                    {
-                        memory_regions_.names.push_back(name);
-                    }
-                    region.name = known.first->second;
-                }
+                region.name = memory_region_name(region.address);
             }
 
             // At the start, free memory is what is not listed.
@@ -1061,6 +1086,7 @@ namespace sogen::ttd
         entry.id = id;
         entry.event_count = event_count() - entry.event_number;
         entry.result = emu_.active_x64_cpu().reg<uint64_t>(x86_register::rax);
+        name_mapped_files(entry.event_number);
         if (!syscalls_.names.contains(id))
         {
             try
@@ -2268,13 +2294,16 @@ namespace sogen::ttd
         }
     }
 
-    replay_verifier::replay_verifier(windows_emulator& emu, trace& recorded, const uint64_t from_step, const bool strict)
+    replay_verifier::replay_verifier(windows_emulator& emu, trace& recorded, const uint64_t from_step, const bool strict,
+                                     const recorded_files* files)
         : emu_(emu),
           trace_(recorded),
           first_number_(recorded.first_event_after_state(from_step)),
           reader_(recorded, first_number_),
           access_mask_(recorded.access_mask()),
-          strict_(strict)
+          strict_(strict),
+          files_(files),
+          earlier_file_uses_(files ? files->uses() : 0)
     {
         caches_code_ =
             recorded.has_mapping_changes() && recorded.has_instruction_bytes() && (access_mask_ & code_change_kinds) == code_change_kinds;
@@ -2443,6 +2472,11 @@ namespace sogen::ttd
         emu_.set_virtual_time_limit(0);
         emu_.set_between_instructions_callback({});
         emu_.process.set_thread_id_input_callback({});
+    }
+
+    uint64_t replay_verifier::substituted_inputs() const
+    {
+        return substituted_inputs_ + (files_ ? files_->uses() - earlier_file_uses_ : 0);
     }
 
     void replay_verifier::diverge(const std::string& message)

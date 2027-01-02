@@ -581,6 +581,11 @@ namespace sogen::ttd
         trace_recorder.finish();
     }
 
+    std::unique_ptr<recorded_files> use_recorded_files(windows_emulator& win_emu, trace& recorded, const bool strict)
+    {
+        return strict ? nullptr : std::make_unique<recorded_files>(win_emu, recorded);
+    }
+
     namespace
     {
         // Gives the emulator the state of the checkpoint a replay to `position` starts from, which it returns if the trace
@@ -692,11 +697,11 @@ namespace sogen::ttd
         seek_result replay_range(windows_emulator& win_emu, trace& recorded, const uint64_t from, const uint64_t position,
                                  const bool strict, const bool from_checkpoint, std::shared_ptr<const checkpoint_pages> checkpoint = {},
                                  keyframe_store* keyframes = nullptr, const bool exact_start = true, const bool every_interval = false,
-                                 const operation_control& control = {})
+                                 const operation_control& control = {}, const recorded_files* files = nullptr)
         {
             try
             {
-                replay_verifier verifier(win_emu, recorded, from, strict);
+                replay_verifier verifier(win_emu, recorded, from, strict, files);
                 const auto clock = [&verifier] { return verifier.position(); };
                 std::optional<ui_replay> ui{};
                 if (from_checkpoint)
@@ -879,6 +884,7 @@ namespace sogen::ttd
     {
         require_deterministic(win_emu);
         prepare_emulator(win_emu, recorded);
+        const auto files = use_recorded_files(win_emu, recorded, strict);
         auto& store = keyframes(recorded);
         const auto checkpoint_step = recorded.checkpoint_step_for(position);
         auto from = checkpoint_step;
@@ -897,7 +903,7 @@ namespace sogen::ttd
             checkpoint = restore_checkpoint(win_emu, recorded, position);
         }
         return replay_range(win_emu, recorded, from, position, strict, from == checkpoint_step, std::move(checkpoint), &store, exact, false,
-                            control);
+                            control, files.get());
     }
 
     void prepare_keyframes(trace& recorded, const std::span<windows_emulator* const> emulators, const operation_control& control)
@@ -929,10 +935,11 @@ namespace sogen::ttd
                                auto& emulator = *emulators[worker];
                                trace reader(recorded.path());
                                share_keyframes(reader, recorded);
+                               const recorded_files files(emulator, reader);
                                restore_checkpoint(emulator, reader, first);
                                auto& store = keyframes(reader);
                                store.capture(emulator, true);
-                               replay_range(emulator, reader, first, last, false, true, {}, &store, true, true, next_control());
+                               replay_range(emulator, reader, first, last, false, true, {}, &store, true, true, next_control(), &files);
                            });
     }
 
@@ -955,7 +962,8 @@ namespace sogen::ttd
             throw std::out_of_range("TTD position is beyond end of trace");
         }
         const event_read_ahead read_ahead(recorded, from, position);
-        return replay_range(win_emu, recorded, from, position, strict, false, {}, nullptr, true, false, control);
+        const auto files = use_recorded_files(win_emu, recorded, strict);
+        return replay_range(win_emu, recorded, from, position, strict, false, {}, nullptr, true, false, control, files.get());
     }
 
     namespace
@@ -993,6 +1001,7 @@ namespace sogen::ttd
                                   const operation_control& control = {})
         {
             prepare_emulator(win_emu, recorded);
+            const recorded_files files(win_emu, recorded);
             restore_checkpoint(win_emu, recorded, from);
             const event_read_ahead read_ahead(recorded, from, position);
             auto discard = utils::finally([&] {
@@ -1001,7 +1010,7 @@ namespace sogen::ttd
             });
             try
             {
-                replay_verifier verifier(win_emu, recorded, from);
+                replay_verifier verifier(win_emu, recorded, from, false, &files);
                 const ui_replay ui(win_emu, recorded.ui_inputs(), recorded.checkpoint_index(from),
                                    [&verifier] { return verifier.position(); });
                 const auto replay_recorder = create_recorder();
@@ -1149,6 +1158,7 @@ namespace sogen::ttd
         const auto start = recorded.start_position();
         const auto end = recorded.metadata().instruction_count;
         const event_read_ahead read_ahead(recorded, start, end);
+        const auto files = use_recorded_files(win_emu, recorded, strict);
         if (restore)
         {
             prepare_emulator(win_emu, recorded);
@@ -1167,7 +1177,7 @@ namespace sogen::ttd
         attach();
         try
         {
-            replay_verifier verifier(win_emu, recorded, start, strict);
+            replay_verifier verifier(win_emu, recorded, start, strict, files.get());
             const ui_replay ui(win_emu, recorded.ui_inputs(), 0, [&verifier] { return verifier.position(); });
             const auto reached = run_intervals(win_emu, recorded, end, {}, {}, control);
             verifier.finish();
