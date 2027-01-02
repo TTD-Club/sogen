@@ -3,6 +3,7 @@
 #include <emulator_utils.hpp>
 #include <file_system.hpp>
 #include <filesystem/guest_file.hpp>
+#include <windows_objects.hpp>
 
 #include <cstdlib>
 #include <fstream>
@@ -580,6 +581,36 @@ namespace sogen::test
         guest_file restored{};
         deserializer.read(restored);
         EXPECT_EQ(recorded, get_state(restored));
+    }
+
+    TEST_F(FileSystemTest, FileRestoredInAnotherRootUsesThatRoot)
+    {
+        const auto other_root = this->root / "other";
+        std::filesystem::create_directories(other_root / "c");
+        write_host_file(other_root / "c" / "x.txt", "other");
+        file_system saved_fs{this->root, filesystem_mode::read_only};
+        file_system restored_fs{other_root, filesystem_mode::read_only};
+        const windows_path path{'c', {u"x.txt"}};
+
+        const auto get_state = [](const file& object) {
+            utils::buffer_serializer serializer{};
+            object.serialize_object(serializer);
+            return serializer.move_buffer();
+        };
+
+        file saved{};
+        saved.name = u"c:\\x.txt";
+        saved.host_path = file_system_test_access::translate(saved_fs, path);
+        saved.handle = guest_file{saved_fs, path, u"rb", saved_fs.open(path, u"rb").file};
+        const auto state = get_state(saved);
+
+        utils::buffer_deserializer deserializer{state};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{restored_fs}; });
+        file restored{};
+        restored.deserialize_object(deserializer);
+
+        EXPECT_EQ(restored.host_path, file_system_test_access::translate(restored_fs, path));
+        EXPECT_EQ(state, get_state(restored));
     }
 
     TEST_F(FileSystemTest, SnapshotRestoreKeepsDeletePendingAndItsPosixOwner)

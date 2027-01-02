@@ -1473,7 +1473,8 @@ namespace sogen
             buffer.write(this->file_mode);
             buffer.write(this->drive_number);
             buffer.write(this->renamed_to);
-            buffer.write(this->host_path.u16string());
+            // The guest's name for it: a state can be restored in another emulation root or on another machine.
+            buffer.write(this->host_path.empty() ? std::u16string{} : this->name);
             buffer.write(this->handle);
             buffer.write_vector(this->change_watches);
             buffer.write_optional(this->completion_association);
@@ -1489,8 +1490,9 @@ namespace sogen
             buffer.read(this->file_mode);
             buffer.read(this->drive_number);
             buffer.read(this->renamed_to);
-            this->host_path = buffer.read<std::u16string>();
+            const auto has_host_path = !buffer.read<std::u16string>().empty();
             buffer.read(this->handle);
+            this->host_path = has_host_path ? this->handle.find_host_path() : std::filesystem::path{};
             buffer.read_vector(this->change_watches);
             buffer.read_optional(this->completion_association);
             buffer.read(this->completion_notification_flags);

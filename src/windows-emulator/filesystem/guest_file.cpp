@@ -178,6 +178,11 @@ namespace sogen
         return this->io_->stat();
     }
 
+    std::filesystem::path guest_file::find_host_path() const
+    {
+        return this->file_sys_->translate(this->path_).value_or(std::filesystem::path{});
+    }
+
     std::optional<file_identity> guest_file::get_identity() const
     {
         return this->identity_;
