@@ -3869,7 +3869,8 @@ namespace sogen::ttd
 
     std::shared_ptr<const page_chain> trace::checkpoint_pages_at(const uint64_t index)
     {
-        if (page_checkpoints_.empty() || version_ < 9)
+        // A trace whose only checkpoint is its initial state has no list of page checkpoints.
+        if (version_ < 9 || checkpoint_memory_offsets_.empty() || (page_checkpoints_.empty() && checkpoints_.size() > 1))
         {
             return nullptr;
         }

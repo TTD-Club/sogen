@@ -90,6 +90,12 @@ def main() -> None:
         assert played.returncode == 0, played.stdout + played.stderr
         assert played.stdout.count(" matches") == checkpoint_count, played.stdout
 
+        # A recording that ends before its second checkpoint plays back too.
+        short = str(pathlib.Path(directory) / "short.sogttd")
+        run("--ttd-record", short, "--ttd-max-instructions", "50000", *emulator_args, sample)
+        played = play(short)
+        assert played.returncode == 0, played.stdout + played.stderr
+
         # RDRAND and RDSEED do not give the guest host randomness: their results differ from each other, and a replay
         # gets the recorded ones.
         random = int(re.search(r"ttd-random ([0-9A-Fa-f]+)", recording).group(1), 16)
