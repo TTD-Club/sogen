@@ -24,9 +24,9 @@ namespace sogen::ttd
     std::vector<std::byte> rebuild_image_file(uint64_t base, std::span<const mapped_bytes> writes);
 
     // While it exists, the files the recording mapped into the guest (images, file views and NLS tables) are opened with
-    // their recorded contents where the emulator's own file is missing or another one, and folders the recording opened as
-    // empty ones where the emulator has none. Create it before restoring a checkpoint, which reopens the guest's files, and
-    // keep it until the replay ends.
+    // their recorded contents where the emulator's own file is missing or another one. Where the emulator lacks what an open
+    // that may return a folder got, an empty folder is opened. Create it before restoring a checkpoint, which reopens the
+    // guest's files, and keep it until the replay ends.
     class recorded_files
     {
       public:
@@ -88,7 +88,7 @@ namespace sogen::ttd
         syscall_callback syscall_exit_{};
 
         void enter_syscall(uint32_t id);
-        ULONG stack_argument(uint64_t offset) const;
+        std::optional<ULONG> stack_argument(uint64_t offset) const;
         bool provide_folder();
         file_contents find(const windows_path& path);
         std::span<const mapping> mappings_of(const windows_path& path);

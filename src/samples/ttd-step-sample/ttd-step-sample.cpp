@@ -250,6 +250,21 @@ namespace
         ttd_input_attributes = GetFileAttributesA(path.data());
     }
 
+    // Without FILE_DIRECTORY_FILE, as CreateFile opens every folder. The handle stays open while a DLL is loaded, whose
+    // file gets the next handle.
+    int load_library_beside_open_folder()
+    {
+        auto* const folder = CreateFileA("C:\\Windows", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (folder == INVALID_HANDLE_VALUE)
+        {
+            return 13;
+        }
+        const auto* const library = LoadLibraryA("version.dll");
+        CloseHandle(folder);
+        return library ? 0 : 14;
+    }
+
     // Window input arrives between instruction slices; each Sleep gives the emulator a chance to deliver it.
     void wait_for_window_input()
     {
@@ -297,6 +312,10 @@ int main(const int argc, char** argv)
     {
         Sleep(5000);
         return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "ttd-folder") == 0)
+    {
+        return load_library_beside_open_folder();
     }
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     auto* illegal = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

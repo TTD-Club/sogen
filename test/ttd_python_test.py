@@ -687,14 +687,17 @@ def main() -> None:
                     "--ttd-replay", file_trace, "--ttd-buffers", str(bare_buffers), "-e", str(bare_root), sample)
                 assert "TTD replay verified" in run("--ttd-replay", file_trace, "--ttd-scan-selfmod", "-e", str(bare_root), sample)
 
-                # The loader opens the working directory, which the empty root lacks, before the DLLs it maps.
+                # Folders the empty root lacks, opened before a DLL is mapped: the working directory, which the loader opens
+                # as a folder, and one the sample opens without saying that it is a folder.
                 folder_trace = str(pathlib.Path(directory) / "folder.sogttd")
-                with ttd.record(ttd.create_emulator(sample, headless=True, working_directory="c:/windows", **settings),
-                                folder_trace, checkpoint_interval=1000000) as folder_recording:
-                    folder_settings = {**bare_settings, "working_directory": "c:/windows", "trace": folder_recording}
-                    folder_replay = ttd.Replay(folder_recording, ttd.create_emulator(sample, headless=True, **folder_settings))
-                    assert folder_replay.strings() and folder_replay.position == folder_recording.instruction_count
-                    del folder_replay
+                for arguments, folder_options in (([], {"working_directory": "c:/windows"}), (["ttd-folder"], {})):
+                    with ttd.record(ttd.create_emulator(sample, arguments, headless=True, **folder_options, **settings),
+                                    folder_trace, checkpoint_interval=1000000) as folder_recording:
+                        folder_settings = {**bare_settings, **folder_options, "trace": folder_recording}
+                        folder_replay = ttd.Replay(
+                            folder_recording, ttd.create_emulator(sample, arguments, headless=True, **folder_settings))
+                        assert folder_replay.strings() and folder_replay.position == folder_recording.instruction_count
+                        del folder_replay
                 assert not (bare_root / "filesys" / "c" / "windows").exists()
 
             # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the

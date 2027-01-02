@@ -57,6 +57,13 @@ namespace sogen::ttd
             return std::ranges::find(names, name) != names.end();
         }
 
+        // CreateFile opens folders without FILE_DIRECTORY_FILE, and the trace may not tell that such an open got a file. An
+        // empty folder keeps the handles right in that case too, and the guest gets the recorded results of its uses.
+        bool may_open_folder(const std::optional<ULONG> options)
+        {
+            return options && !(*options & FILE_NON_DIRECTORY_FILE);
+        }
+
         bool is_within(const mapped_bytes& write, const uint64_t address, const uint64_t size)
         {
             return write.address >= address && write.address - address < size && write.data.size() <= size - (write.address - address);
@@ -198,24 +205,25 @@ namespace sogen::ttd
             // Any other disposition may create the file, so whether it exists has to come from the emulator's own files.
             constexpr uint64_t create_disposition_offset = 0x40;
             constexpr uint64_t create_options_offset = 0x48;
-            opens_files_ = stack_argument(create_disposition_offset) == FILE_OPEN;
-            opens_folder_ = opens_files_ && (stack_argument(create_options_offset) & FILE_DIRECTORY_FILE);
+            opens_files_ = stack_argument(create_disposition_offset) == ULONG{FILE_OPEN};
+            opens_folder_ = opens_files_ && may_open_folder(stack_argument(create_options_offset));
             return;
         }
         if (name == "NtOpenFile")
         {
             constexpr uint64_t open_options_offset = 0x30;
-            opens_folder_ = (stack_argument(open_options_offset) & FILE_DIRECTORY_FILE) != 0;
+            opens_folder_ = may_open_folder(stack_argument(open_options_offset));
         }
         maps_files_ = is_one_of(mapping_syscalls, name);
         opens_files_ = maps_files_ || is_one_of(opening_syscalls, name);
     }
 
-    ULONG recorded_files::stack_argument(const uint64_t offset) const
+    std::optional<ULONG> recorded_files::stack_argument(const uint64_t offset) const
     {
         auto& cpu = emu_.active_x64_cpu();
         ULONG value{};
-        return cpu.try_read_memory(cpu.reg<uint64_t>(x86_register::rsp) + offset, &value, sizeof(value)) ? value : 0;
+        return cpu.try_read_memory(cpu.reg<uint64_t>(x86_register::rsp) + offset, &value, sizeof(value)) ? std::optional{value}
+                                                                                                         : std::nullopt;
     }
 
     // Without the folder, the emulator would store no handle for it, and its later handles would not be the recorded ones.
