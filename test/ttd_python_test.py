@@ -682,6 +682,10 @@ def main() -> None:
                 assert bare_replay.strings() and bare_replay.position == file_recording.instruction_count
                 del bare_replay
                 run("--ttd-replay", file_trace, "--ttd-seek", hex(attributes.position), "-e", str(bare_root), sample)
+                bare_buffers = pathlib.Path(directory) / "bare-buffers.tsv"
+                assert "TTD buffer scan verified" in run(
+                    "--ttd-replay", file_trace, "--ttd-buffers", str(bare_buffers), "-e", str(bare_root), sample)
+                assert "TTD replay verified" in run("--ttd-replay", file_trace, "--ttd-scan-selfmod", "-e", str(bare_root), sample)
 
             # Recorded again during a replay, a trace with host writes alone gets its guest accesses back, with what the
             # replay took from the recording instead of its own results.
@@ -813,6 +817,9 @@ def main() -> None:
         fork_strings = pathlib.Path(directory) / "fork-strings.tsv"
         run("--ttd-replay", fork_trace, "--ttd-strings", str(fork_strings), *emulator_args, sample)
         assert fork_strings.exists()
+        fork_buffers = pathlib.Path(directory) / "fork-buffers.tsv"
+        run("--ttd-replay", fork_trace, "--ttd-buffers", str(fork_buffers), *emulator_args, sample)
+        assert fork_buffers.exists()
         stripped =str(pathlib.Path(directory) / "stripped.sogttd")
         shutil.copyfile(ui_trace, stripped)
         ttd_format.drop_section(stripped, ttd_format.UI_INPUTS)
