@@ -67,6 +67,11 @@ namespace sogen::ttd
             return unexplained_section_reads_;
         }
 
+        uint64_t unexplained_section_bytes() const
+        {
+            return unexplained_section_bytes_;
+        }
+
         void run_to(const uint64_t position)
         {
             if (position > trace_.metadata().instruction_count)
@@ -86,6 +91,10 @@ namespace sogen::ttd
             limit_ = boundary;
             this->run_to_event(boundary->event_number, step);
             limit_.reset();
+            if (trace_.has_checkpoint_section_memory())
+            {
+                this->take_sections_of_checkpoint();
+            }
 
             const auto checkpoint = trace_.checkpoint_pages_for_step(step);
             if (auto difference = this->memory_difference(*checkpoint))
@@ -111,6 +120,7 @@ namespace sogen::ttd
         // Whether the CPU holds the registers of the position.
         bool registers_known_{true};
         uint64_t unexplained_section_reads_{};
+        uint64_t unexplained_section_bytes_{};
         // The checkpoint to stop at: the host can change more before the next event.
         std::optional<checkpoint_state_boundary> limit_{};
         std::unique_ptr<x86_64_emulator> comparison_cpu_{};
@@ -403,10 +413,11 @@ namespace sogen::ttd
                     }
                 }
             }
-            return trace_.has_checkpoint_section_memory() ? this->section_difference() : std::nullopt;
+            return std::nullopt;
         }
 
-        std::optional<std::string> section_difference()
+        // Another process can change shared memory, which the trace has no events for.
+        void take_sections_of_checkpoint()
         {
             for (auto& [storage, memory] : memory_.sections())
             {
@@ -415,11 +426,11 @@ namespace sogen::ttd
                 {
                     if (const auto value = (*recorded)[offset]; value && *value != memory.data()[offset])
                     {
-                        return "section memory " + std::to_string(storage) + " at offset " + hex(offset);
+                        memory.data()[offset] = *value;
+                        ++unexplained_section_bytes_;
                     }
                 }
             }
-            return std::nullopt;
         }
 
         bool has_registers_of(const checkpoint_pages& expected)
@@ -467,6 +478,11 @@ namespace sogen::ttd
     uint64_t playback::unexplained_section_reads() const
     {
         return engine_->unexplained_section_reads();
+    }
+
+    uint64_t playback::unexplained_section_bytes() const
+    {
+        return engine_->unexplained_section_bytes();
     }
 
     void playback::run_to(const uint64_t position)

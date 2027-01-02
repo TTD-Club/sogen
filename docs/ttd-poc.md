@@ -357,8 +357,11 @@ views. No system call handler runs, so files that were added to or removed from
 a root cannot change the result. Every access is checked against its event, and
 registers and committed memory are compared with every checkpoint (`matches` or
 `differs`). Reads of `KUSER_SHARED_DATA`, whose clock changes without events,
-get their recorded bytes. Section memory is compared too, except in full
-recordings made before they stored where a checkpoint has it (section type 33).
+get their recorded bytes. Another process can change section memory, which the
+trace has no events for: such bytes are taken from the recorded reads and the
+checkpoints, and counted in the last line. Full recordings made before they
+stored where a checkpoint has section memory (section type 33) only have the
+reads.
 Light recordings and traces without register snapshots or section views are
 refused. Seeks, scans and the Python API still use `--ttd-replay`'s emulator.
 

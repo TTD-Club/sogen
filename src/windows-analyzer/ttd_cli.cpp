@@ -227,8 +227,9 @@ namespace sogen::ttd
                        difference ? difference->c_str() : "");
             }
             player.run_to(recorded.metadata().instruction_count);
-            printf("TTD playback reached position %" PRIx64 ":0 (%" PRIu64 " unexplained section reads)\n", player.position(),
-                   player.unexplained_section_reads());
+            printf("TTD playback reached position %" PRIx64 ":0 (%" PRIu64 " unexplained section reads, %" PRIu64
+                   " unexplained section bytes at checkpoints)\n",
+                   player.position(), player.unexplained_section_reads(), player.unexplained_section_bytes());
             return mismatches ? 1 : 0;
         }
 

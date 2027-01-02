@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
@@ -135,6 +136,53 @@ namespace
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
         return static_cast<int>(result);
+    }
+
+    constexpr size_t shared_size = 0x2000;
+
+    int run_section_child(const char* handle)
+    {
+        auto* const section = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(std::strtoull(handle, nullptr, 16)));
+        auto* const view = static_cast<char*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, shared_size));
+        if (!view || view[0] != 'P')
+        {
+            return 12;
+        }
+        std::memset(view + shared_size / 2, 'C', shared_size / 2);
+        return 0;
+    }
+
+    // The child changes memory of this process, and no instruction or system call of this process does.
+    int run_section_parent()
+    {
+        SECURITY_ATTRIBUTES inherited{.nLength = sizeof(inherited), .lpSecurityDescriptor = nullptr, .bInheritHandle = TRUE};
+        auto* const section = CreateFileMappingA(INVALID_HANDLE_VALUE, &inherited, PAGE_READWRITE, 0, shared_size, nullptr);
+        auto* const view = static_cast<char*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, shared_size));
+        std::array<char, MAX_PATH> executable{};
+        if (!view || !GetModuleFileNameA(nullptr, executable.data(), static_cast<DWORD>(executable.size())))
+        {
+            return 13;
+        }
+        std::memset(view, 'P', shared_size);
+        std::array<char, MAX_PATH * 2> command{};
+        std::snprintf(command.data(), command.size(), "\"%s\" ttd-section-child %llx", executable.data(),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(section)));
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessA(executable.data(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process))
+        {
+            return 14;
+        }
+        WaitForSingleObject(process.hProcess, INFINITE);
+        DWORD result{};
+        GetExitCodeProcess(process.hProcess, &result);
+        volatile uint32_t steps = 0;
+        while (steps < 20000)
+        {
+            steps = steps + 1;
+        }
+        return result == 0 && view[shared_size / 2] == 'C' ? 0 : 15;
     }
 
     // Skips the two-byte ud2. A vectored handler instead of __try/__except, which MinGW does not support.
@@ -319,6 +367,14 @@ int main(const int argc, char** argv)
     if (argc > 1 && std::strcmp(argv[1], "ttd-thread-parent") == 0)
     {
         return run_thread_parent();
+    }
+    if (argc > 2 && std::strcmp(argv[1], "ttd-section-child") == 0)
+    {
+        return run_section_child(argv[2]);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "ttd-section-parent") == 0)
+    {
+        return run_section_parent();
     }
     if (argc > 1 && std::strcmp(argv[1], "ttd-sleep") == 0)
     {
