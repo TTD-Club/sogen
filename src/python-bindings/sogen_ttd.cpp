@@ -5,6 +5,8 @@
 #include "sogen_internal.hpp"
 
 #include <ttd_buffer_scan.hpp>
+#include <ttd_scan.hpp>
+#include <ttd_selfmod_scan.hpp>
 #include <ttd_session.hpp>
 #include <ttd_string_scan.hpp>
 #include <ttd_trace.hpp>
@@ -375,36 +377,30 @@ namespace sogen::py
 
             std::vector<ttd::recovered_string> strings(const size_t minimum_length) const
             {
-                auto& emulator = this->emulator_->native();
                 std::optional<ttd::string_scanner> scanner{};
-                ttd::replay_to_end(
-                    emulator, this->trace_.native(),
-                    [&] {
-                        scanner.emplace(emulator, minimum_length);
-                        scanner->scan_initial_memory();
-                    },
-                    this->strict_);
-                scanner->finish();
+                this->scan([&](const ttd::scanned_guest& guest) -> ttd::replay_observer& {
+                    scanner.emplace(guest.cpu, minimum_length);
+                    scanner->scan_initial_memory(guest.committed, guest.position);
+                    return *scanner;
+                });
                 return scanner->results();
             }
 
             std::vector<ttd::recovered_buffer> buffers() const
             {
-                auto& emulator = this->emulator_->native();
                 std::optional<ttd::buffer_scanner> scanner{};
-                ttd::replay_to_end(
-                    emulator, this->trace_.native(), [&] { scanner.emplace(emulator, this->trace_.native()); }, this->strict_);
-                scanner->finish();
+                this->scan([&](const ttd::scanned_guest& guest) -> ttd::replay_observer& {
+                    return scanner.emplace(guest.cpu, this->trace_.native());
+                });
                 return scanner->results();
             }
 
             std::vector<ttd::self_modifying_hit> self_modifying_waves() const
             {
-                auto& emulator = this->emulator_->native();
                 std::optional<ttd::replay_selfmod_scanner> scanner{};
-                ttd::replay_to_end(
-                    emulator, this->trace_.native(), [&] { scanner.emplace(emulator, this->trace_.native()); }, this->strict_);
-                scanner->finish();
+                this->scan([&](const ttd::scanned_guest& guest) -> ttd::replay_observer& {
+                    return scanner.emplace(guest.cpu, this->trace_.native());
+                });
                 return scanner->hits();
             }
 
@@ -429,6 +425,11 @@ namespace sogen::py
             bool strict_{};
             // The position the last successful seek or run_to reached; run_to checks the emulator is still there.
             mutable std::optional<uint64_t> replayed_{};
+
+            void scan(const ttd::scan_factory& create) const
+            {
+                ttd::scan_replay(this->emulator_->native(), this->trace_.native(), create, this->strict_);
+            }
         };
 
         std::vector<windows_emulator*> native_emulators(const std::vector<sogen_windows_emulator*>& emulators)

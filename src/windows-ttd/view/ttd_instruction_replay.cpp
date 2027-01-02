@@ -41,9 +41,10 @@ namespace sogen::ttd
         cpu.reg<uint64_t>(x86_register::rflags, cpu.reg<uint64_t>(x86_register::rflags));
     }
 
-    instruction_replayer::instruction_replayer(x86_64_emulator& cpu, read_mismatch_handler on_mismatch)
+    instruction_replayer::instruction_replayer(x86_64_emulator& cpu, read_mismatch_handler on_mismatch, event_handler on_event)
         : cpu_(cpu),
-          on_mismatch_(std::move(on_mismatch))
+          on_mismatch_(std::move(on_mismatch)),
+          on_event_(std::move(on_event))
     {
         cpu_.hook_memory_execution_metadata(
             [this](cpu_interface&, const uint64_t address, const size_t size) { this->on_execute(address, size); });
@@ -63,6 +64,7 @@ namespace sogen::ttd
         position_ = position;
         cursor_ = 0;
         furthest_ = 0;
+        unreported_ = 0;
         restarts_ = 0;
         running_.reset();
         trapped_ = false;
@@ -105,7 +107,18 @@ namespace sogen::ttd
             this->throw_divergence();
         }
         // The host can record accesses of its own for an instruction that ends there.
-        if (cursor_ != end && !trapped_)
+        if (trapped_)
+        {
+            for (auto index = std::max(cursor_, unreported_); index < end; ++index)
+            {
+                if (events_[index].kind == access_kind::write)
+                {
+                    this->report(index);
+                }
+            }
+            return;
+        }
+        if (cursor_ != end)
         {
             throw divergence_error("TTD replay to position " + std::to_string(position_) + " stopped after " + std::to_string(cursor_) +
                                    " of " + std::to_string(end) + " recorded events");
@@ -186,6 +199,19 @@ namespace sogen::ttd
         if (this->expect(access_kind::execute, address, size))
         {
             running_ = cursor_++;
+            this->report(*running_);
+        }
+    }
+
+    void instruction_replayer::report(const size_t index)
+    {
+        if (index >= unreported_)
+        {
+            unreported_ = index + 1;
+            if (on_event_)
+            {
+                on_event_(events_[index], index);
+            }
         }
     }
 
@@ -208,7 +234,7 @@ namespace sogen::ttd
         {
             if (inject_.empty() && !on_mismatch_(*event))
             {
-                divergence_ = describe("TTD replay holds other bytes for", event->kind, address, size);
+                divergence_ = describe("TTD replay diverged from the recording:", event->kind, address, size) + " accessed different data";
                 cpu_.stop();
                 return;
             }
@@ -237,11 +263,12 @@ namespace sogen::ttd
         }
         if (memcmp(data.data(), event->payload.data(), data.size()) != 0)
         {
-            divergence_ = describe("TTD replay produced other bytes for", event->kind, event->address, data.size());
+            divergence_ =
+                describe("TTD replay diverged from the recording:", event->kind, event->address, data.size()) + " accessed different data";
             cpu_.stop();
             return;
         }
-        ++cursor_;
+        this->report(cursor_++);
     }
 
     const access_event* instruction_replayer::expect(const access_kind kind, const uint64_t address, const size_t size)
@@ -262,7 +289,7 @@ namespace sogen::ttd
         }
         else if (const auto& event = events_[cursor_]; event.kind != kind || event.address != address || (size && event.size != size))
         {
-            divergence_ = describe("TTD replay produced", kind, address, size) + " where the recording has " +
+            divergence_ = describe("TTD replay diverged from the recording:", kind, address, size) + " where the recording has " +
                           describe("", event.kind, event.address, static_cast<size_t>(event.size));
         }
         else

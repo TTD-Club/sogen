@@ -46,7 +46,9 @@ namespace sogen::ttd
             : trace_(recorded),
               cpu_(create_replay_cpu()),
               memory_(*cpu_, recorded.section_views()),
-              replayer_(*cpu_, [this](const access_event& event) { return this->accepts_mismatch(event); })
+              replayer_(
+                  *cpu_, [this](const access_event& event) { return this->accepts_mismatch(event); },
+                  [this](const access_event& event, const size_t index) { this->report(event, index); })
         {
             this->install_trap_hooks();
             this->load_checkpoint(recorded.checkpoint_step_for(position));
@@ -70,6 +72,24 @@ namespace sogen::ttd
         uint64_t unexplained_section_bytes() const
         {
             return unexplained_section_bytes_;
+        }
+
+        void observe(replay_observer* const observer)
+        {
+            observer_ = observer;
+        }
+
+        std::vector<address_range> private_memory() const
+        {
+            std::vector<address_range> committed{};
+            for (const auto& [address, size, shared_with_host] : memory_.committed_ranges())
+            {
+                if (!shared_with_host)
+                {
+                    append_range(committed, {address, size});
+                }
+            }
+            return committed;
         }
 
         void run_to(const uint64_t position)
@@ -109,6 +129,9 @@ namespace sogen::ttd
         std::unique_ptr<x86_64_emulator> cpu_;
         playback_memory memory_;
         instruction_replayer replayer_;
+        replay_observer* observer_{};
+        // The number of the first event the replayer runs.
+        uint64_t replayed_from_{};
         uint64_t position_{};
         // The first event that has not happened yet.
         uint64_t next_event_{};
@@ -282,6 +305,7 @@ namespace sogen::ttd
                 // Another thread's instruction says nothing about where this one leaves the CPU.
                 const auto continues =
                     rest.empty() && following && trace_.thread_at(following->step) == trace_.thread_at(events.back().step);
+                replayed_from_ = first + first_instruction;
                 this->run(guest.first(guest_size), continues ? following : std::nullopt);
                 applied = first_instruction + guest_size;
             }
@@ -301,6 +325,20 @@ namespace sogen::ttd
             replayer_.begin(events, {}, following, events.back().step);
             replayer_.run_to_instruction(replayer_.instruction_count());
             registers_known_ = !replayer_.trapped();
+        }
+
+        void report(const access_event& event, const size_t index)
+        {
+            if (!observer_)
+            {
+                return;
+            }
+            if (event.kind == access_kind::execute)
+            {
+                observer_->on_execute(event);
+                return;
+            }
+            observer_->on_write(event, replayed_from_ + index);
         }
 
         bool accepts_mismatch(const access_event& event)
@@ -335,7 +373,12 @@ namespace sogen::ttd
             bool changed = false;
             for (; next_mapping_change_ < change_end && changes[next_mapping_change_].event_number <= number; ++next_mapping_change_)
             {
-                memory_.discard_contents(changes[next_mapping_change_]);
+                const auto& change = changes[next_mapping_change_];
+                memory_.discard_contents(change);
+                if (observer_)
+                {
+                    observer_->on_mapping_change(change.address, change.size);
+                }
                 changed = true;
             }
             for (; next_region_ < region_end && regions[next_region_].event_number <= number; ++next_region_)
@@ -378,14 +421,7 @@ namespace sogen::ttd
 
         std::optional<std::string> memory_difference(const checkpoint_pages& expected)
         {
-            std::vector<address_range> committed{};
-            for (const auto& [address, size, shared_with_host] : memory_.committed_ranges())
-            {
-                if (!shared_with_host)
-                {
-                    append_range(committed, {address, size});
-                }
-            }
+            const auto committed = this->private_memory();
             std::vector<address_range> recorded_ranges{};
             for (const auto& range : expected.committed_ranges())
             {
@@ -473,6 +509,16 @@ namespace sogen::ttd
     uint64_t playback::position() const
     {
         return engine_->position();
+    }
+
+    void playback::observe(replay_observer* const observer)
+    {
+        engine_->observe(observer);
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> playback::private_memory() const
+    {
+        return engine_->private_memory();
     }
 
     uint64_t playback::unexplained_section_reads() const

@@ -18,40 +18,32 @@ namespace sogen::ttd
         }
     }
 
-    string_scanner::string_scanner(windows_emulator& emu, size_t minimum_length)
-        : emu_(emu),
+    string_scanner::string_scanner(x86_64_emulator& cpu, size_t minimum_length)
+        : cpu_(cpu),
           minimum_length_(minimum_length)
     {
         if (minimum_length_ < 2 || minimum_length_ > maximum_string_length)
         {
             throw std::invalid_argument("Invalid TTD minimum string length");
         }
-        auto& cpu = emu_.emu();
-        write_hook_ = scoped_hook(
-            cpu, cpu.hook_memory_write_data(0, UINT64_MAX, [this](cpu_interface&, uint64_t address, std::span<const std::byte> data) {
-                if (!data.empty())
-                {
-                    pending_.emplace_back(address, data.size());
-                }
-            }));
-        execute_hook_ = scoped_hook(cpu, cpu.hook_memory_execution_metadata([this](cpu_interface&, uint64_t, size_t) { flush_pending(); }));
     }
 
-    void string_scanner::scan_initial_memory()
+    void string_scanner::scan_initial_memory(const std::span<const std::pair<uint64_t, uint64_t>> committed, const uint64_t step)
     {
-        const auto step = emu_.get_executed_instructions();
-        for (const auto& [base, reservation] : emu_.memory.get_reserved_regions())
+        for (const auto& [address, size] : committed)
         {
-            (void)base;
-            if (reservation.kind == memory_region_kind::mmio || reservation.kind == memory_region_kind::host_reserved)
-            {
-                continue;
-            }
-            for (const auto& [address, committed] : reservation.committed_regions)
-            {
-                scan_range(address, committed.length, step);
-            }
+            scan_range(address, size, step);
         }
+    }
+
+    void string_scanner::on_execute(const access_event& event)
+    {
+        flush_pending(event.step);
+    }
+
+    void string_scanner::on_write(const access_event& event, const uint64_t /*number*/)
+    {
+        pending_.emplace_back(event.address, event.size);
     }
 
     void string_scanner::scan_range(uint64_t address, uint64_t size, uint64_t step)
@@ -61,7 +53,7 @@ namespace sogen::ttd
             const auto begin = offset > context_bytes ? offset - context_bytes : 0;
             const auto end = std::min<uint64_t>(size, offset + scan_chunk + context_bytes);
             std::vector<uint8_t> bytes(static_cast<size_t>(end - begin));
-            if (emu_.emu().try_read_memory(address + begin, bytes.data(), bytes.size()))
+            if (cpu_.try_read_memory(address + begin, bytes.data(), bytes.size()))
             {
                 inspect(address + begin, bytes, step);
             }
@@ -71,7 +63,7 @@ namespace sogen::ttd
                 {
                     const auto length = static_cast<size_t>(std::min<uint64_t>(4096, end - page));
                     bytes.resize(length);
-                    if (emu_.emu().try_read_memory(address + page, bytes.data(), bytes.size()))
+                    if (cpu_.try_read_memory(address + page, bytes.data(), bytes.size()))
                     {
                         inspect(address + page, bytes, step);
                     }
@@ -144,13 +136,12 @@ namespace sogen::ttd
         entries.push_back({.address = address, .step = step, .encoding = std::move(encoding), .value = std::move(value)});
     }
 
-    void string_scanner::flush_pending()
+    void string_scanner::flush_pending(const uint64_t step)
     {
         if (pending_.empty())
         {
             return;
         }
-        const auto step = emu_.get_executed_instructions();
         auto pending = std::move(pending_);
         pending_.clear();
         for (const auto& [address, size] : pending)
@@ -165,11 +156,9 @@ namespace sogen::ttd
         }
     }
 
-    void string_scanner::finish()
+    void string_scanner::on_end(const uint64_t step)
     {
-        write_hook_.remove();
-        execute_hook_.remove();
-        flush_pending();
+        flush_pending(step);
     }
 
     void string_scanner::save(const std::filesystem::path& path) const

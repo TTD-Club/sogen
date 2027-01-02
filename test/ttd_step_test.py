@@ -82,13 +82,24 @@ def main() -> None:
 
         # The trace alone is enough to play it back: nothing but the trace is in the working directory, and no emulation
         # root or program is named. Registers and memory must match every checkpoint.
-        def play(path: str) -> subprocess.CompletedProcess[str]:
+        def run_alone(*args: str) -> subprocess.CompletedProcess[str]:
             with tempfile.TemporaryDirectory() as empty:
-                return subprocess.run([str(analyzer), "--ttd-playback", path], text=True, capture_output=True, cwd=empty)
+                return subprocess.run([str(analyzer), *args], text=True, capture_output=True, cwd=empty)
+
+        def play(path: str) -> subprocess.CompletedProcess[str]:
+            return run_alone("--ttd-playback", path)
 
         played = play(trace)
         assert played.returncode == 0, played.stdout + played.stderr
         assert played.stdout.count(" matches") == checkpoint_count, played.stdout
+
+        # So do a seek and the scans.
+        sought = run_alone("--ttd-replay", trace, "--ttd-seek", hex(write_step), "--ttd-read", hex(address))
+        assert f"TTD memory {address:x} = {NEW_VALUE:x}" in sought.stdout, sought.stdout + sought.stderr
+        for scan in (["--ttd-strings", str(pathlib.Path(directory) / "alone-strings.tsv")],
+                     ["--ttd-buffers", str(pathlib.Path(directory) / "alone-buffers.tsv")], ["--ttd-scan-selfmod"]):
+            scanned = run_alone("--ttd-replay", trace, *scan)
+            assert scanned.returncode == 0, scanned.stdout + scanned.stderr
 
         # A recording that ends before its second checkpoint plays back too.
         short = str(pathlib.Path(directory) / "short.sogttd")

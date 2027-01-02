@@ -107,6 +107,9 @@ namespace sogen::ttd
     void apply_recorded_clock_contract(cli_options& options);
 
     std::optional<int> run_offline(const cli_options& options);
+    // Replays a trace that holds all a playback needs, without its program, emulation root or registry. Nothing for other
+    // traces, and for the options that check the emulator itself; replay does those.
+    std::optional<int> replay_without_emulator(const cli_options& options);
 
     // Whether the emulator should load hive files: not for replaying a trace that carries its hives.
     bool needs_hive_files(const cli_options& options);
