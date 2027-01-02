@@ -20,6 +20,7 @@ emu = ttd.create_emulator("c:/sample.exe", emulation_root="root")
 trace = ttd.record(emu, "sample.sogttd", checkpoint_interval=500_000)
 # Records faster (light=True): only what a replay needs, without the guest's accesses. See "Light recordings".
 # trace = ttd.record(emu, "sample.sogttd", light=True)
+# trace.attach_indexer([ttd.create_emulator("c:/sample.exe", emulation_root="root")])
 
 # Offline queries; positions are instruction numbers (position N is the state after instruction N).
 with ttd.Trace("sample.sogttd") as trace:
@@ -484,10 +485,35 @@ taint flow may be incomplete.
 what a replay needs, such as checkpoints, host writes and syscalls, along with modules, threads and the memory map.
 Recording takes about 1.5 to 3 times as long as a plain run. Checkpoints are 5,000,000 instructions apart by default.
 
-Replays and seeks work as with a full recording. A query that needs the missing accesses raises
-`ttd.NotIndexedError`; `Replay.record_range` records them for a range between checkpoints into a full trace, which then
-answers it. Event numbers count host writes only. `Trace.written_pages(interval)` lists the pages that guest instructions
-wrote to between two checkpoints.
+Replays and seeks work as with a full recording. Event numbers count host writes only, so use positions to refer to a
+moment. `Trace.written_pages(interval)` lists the pages that guest instructions wrote to between two checkpoints.
+
+Queries take the missing accesses from an index file beside the trace (`sample.sogttd.idx`), which replays fill with
+everything between two checkpoints at a time. This needs the program and the emulation root of the recording:
+
+```python
+trace = ttd.Trace("sample.sogttd")
+emulators = [ttd.create_emulator("c:/sample.exe", emulation_root="root") for _ in range(2)]  # one thread each
+
+# From now on, queries index what they need: the last write to an address only what wrote to its page, for example.
+trace.attach_indexer(emulators)
+trace.previous_access(0x140005000, 8, position=trace.instruction_count, kinds=ttd.WRITE)
+
+ttd.build_index(trace, emulators, start=0, end=None, progress=lambda done, total: print(done, total))  # all of it
+print(trace.indexed_ranges)
+for event in trace.events(start=1000, end=2000):
+    print(event.position, event.kind)
+```
+
+```
+analyzer --ttd-index sample.sogttd -e root c:/sample.exe
+analyzer --ttd-index sample.sogttd --ttd-from 1000000 --ttd-to 2000000 -e root c:/sample.exe
+```
+
+Without an indexer, a query that needs positions the index lacks raises `ttd.NotIndexedError` with these positions, never
+a partial answer. A replayed interval is added only if it ends with the registers and memory of the recorded checkpoint.
+The index stays valid for later sessions and for the command line queries; deleting it only costs the time to build it
+again. Only one process can add to it at a time, while others read it.
 
 Light recordings have format version 11, which older builds refuse: version 10 with host writes as the only events, a
 checkpoint at the end, and two more sections, both zstd frames of varints:
@@ -495,6 +521,17 @@ checkpoint at the end, and two more sections, both zstd frames of varints:
 - Written pages (type 32): the interval count, then per interval the page count and the page number deltas.
 - Checkpoint section memory (type 33): the checkpoint count, then per checkpoint the size of the section view state its
   decoded state ends with. `memory_at` reads shared memory from it.
+
+The index file starts with 8 bytes magic (`SOGTTDI1`) and the trace's `trace_id`, padded with zeros to 40 bytes. An index
+with another ID is ignored, and replaced when something is added. Then follow records in any order, each with a header of
+three `u64` (the interval, the size of the segment after it, and the XXH64 of both and the record's file offset). The
+header is written last, so the records end at the first invalid one.
+
+A segment is laid out like a version 10 trace of one interval, with offsets from its own start and event numbers from the
+start of the interval. It has the sections for the chunk table, page index, code table, bulk table, register snapshots,
+syscalls, threads, thread stacks, mapping changes, memory regions, section views, modules and one checkpoint state boundary.
+Its large guest accesses are in its own bulk block, numbered from the light trace's checkpoint count; large host writes
+refer to the light trace's bulk blocks.
 
 ## Format v10
 

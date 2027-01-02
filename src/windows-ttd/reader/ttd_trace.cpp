@@ -1,4 +1,5 @@
 #include "ttd_trace.hpp"
+#include "ttd_index.hpp"
 #include "snapshot_format.hpp"
 
 #include <utils/background_task.hpp>
@@ -308,6 +309,264 @@ namespace sogen::ttd
             read_legacy_layout(length);
         }
         compute_id();
+    }
+
+    namespace
+    {
+        [[noreturn]] void throw_segment_mismatch(const std::string_view what)
+        {
+            throw divergence_error("The index of this TTD trace has other " + std::string(what) +
+                                   " than the trace; delete it to build it again");
+        }
+
+        // The entry of `segment` that `is_same` picks.
+        template <std::ranges::forward_range Entries, typename Same>
+        const std::ranges::range_value_t<Entries>& matching_entry(const Entries& segment, const Same& is_same, const std::string_view what)
+        {
+            const auto found = std::ranges::find_if(segment, is_same);
+            if (found == segment.end())
+            {
+                throw_segment_mismatch(what);
+            }
+            return *found;
+        }
+    }
+
+    trace::trace(const trace& light, const trace_index& index)
+        : file_(light.path_, std::ios::binary),
+          metadata_(light.metadata_),
+          version_(light_trace_version - 1),
+          access_mask_(all_access_kinds),
+          written_pages_(light.written_pages_),
+          index_file_(index.path(), std::ios::binary),
+          checkpoints_(light.checkpoints_),
+          checkpoint_state_boundaries_(light.checkpoint_state_boundaries_),
+          manifest_(light.manifest_),
+          syscalls_(light.syscalls_),
+          modules_(light.modules_),
+          threads_(light.threads_),
+          mapping_changes_(light.mapping_changes_),
+          has_mapping_changes_(light.has_mapping_changes_),
+          thread_stacks_(light.thread_stacks_),
+          has_thread_stacks_(light.has_thread_stacks_),
+          memory_regions_(light.memory_regions_),
+          has_memory_regions_(light.has_memory_regions_),
+          section_views_(light.section_views_),
+          has_section_views_(light.has_section_views_),
+          checkpoint_memory_offsets_(light.checkpoint_memory_offsets_),
+          checkpoint_section_sizes_(light.checkpoint_section_sizes_),
+          page_checkpoints_(light.page_checkpoints_),
+          page_blocks_(light.page_blocks_),
+          bulk_table_(light.bulk_table_),
+          path_(light.path_),
+          id_(light.id_)
+    {
+        if (!file_)
+        {
+            throw std::runtime_error("Cannot open TTD trace: " + path_.string());
+        }
+        const auto checkpoint_count = checkpoints_.size();
+        indexed_intervals_.resize(index.interval_count());
+        bulk_table_.resize(checkpoint_count * 2);
+        event_sources_.push_back(
+            {.end_block = page_blocks_.size(), .end_event = UINT64_MAX, .chunks = std::vector<uint32_t>(light.chunks_.size(), UINT32_MAX)});
+
+        // The interval after the last checkpoint has no instructions, so the trace holds all its events.
+        const auto segment_of = [&](const size_t interval) {
+            return interval < index.interval_count() ? index.segment(interval).get() : nullptr;
+        };
+        const auto light_events_begin = [&](const size_t interval) {
+            return interval < checkpoint_count ? light.checkpoint_state_boundaries_[interval].event_number : light.metadata_.event_count;
+        };
+        std::vector<uint64_t> first_numbers{};
+        uint64_t next_number = 0;
+        for (size_t interval = 0, light_chunk = 0; interval < checkpoint_count; ++interval)
+        {
+            first_numbers.push_back(next_number);
+            const auto* segment = segment_of(interval);
+            const auto interval_end = light_events_begin(interval + 1);
+            for (; light_chunk < light.chunks_.size() && light.chunks_[light_chunk].first_event < interval_end; ++light_chunk)
+            {
+                auto chunk = light.chunks_[light_chunk];
+                if (chunk.first_event + chunk.event_count > interval_end)
+                {
+                    throw std::runtime_error("Invalid light TTD trace: an event chunk crosses a checkpoint");
+                }
+                if (!segment)
+                {
+                    event_sources_.front().chunks[light_chunk] = static_cast<uint32_t>(chunks_.size());
+                    chunk.first_event = next_number;
+                    next_number += chunk.event_count;
+                    chunks_.push_back(chunk);
+                    chunk_segments_.emplace_back();
+                }
+            }
+            if (!segment)
+            {
+                continue;
+            }
+
+            const auto& shared_segment = index.segment(interval);
+            indexed_intervals_[interval] = true;
+            bulk_table_[checkpoint_count + interval] = segment->bulk;
+            event_source source{.segment = shared_segment,
+                                .first_block = page_blocks_.size(),
+                                .end_block = page_blocks_.size() + segment->page_blocks.size(),
+                                .first_event = next_number,
+                                .end_event = next_number + segment->event_count};
+            page_blocks_.insert(page_blocks_.end(), segment->page_blocks.begin(), segment->page_blocks.end());
+            for (auto chunk : segment->chunks)
+            {
+                source.chunks.push_back(static_cast<uint32_t>(chunks_.size()));
+                chunk.first_event += next_number;
+                chunks_.push_back(chunk);
+                chunk_segments_.push_back(shared_segment);
+            }
+            event_sources_.push_back(std::move(source));
+            const auto first_snapshot = register_snapshots_.size();
+            for (auto snapshot : segment->register_snapshots)
+            {
+                snapshot.event_number += next_number;
+                snapshot.base += snapshot.base == UINT64_MAX ? 0 : first_snapshot;
+                register_snapshots_.push_back(snapshot);
+            }
+            next_number += segment->event_count;
+        }
+        metadata_.event_count = next_number;
+
+        // The interval of what came at position `step` after `number` events of the light trace.
+        const auto interval_at = [&](const uint64_t step, const uint64_t number) {
+            auto interval = interval_of(step);
+            while (interval + 1 < checkpoint_count && checkpoints_[interval + 1].step == step && number > light_events_begin(interval + 1))
+            {
+                ++interval;
+            }
+            return interval;
+        };
+        // `number_in(segment)` gives the number of the same thing in the segment of its interval.
+        const auto renumber = [&](uint64_t& number, const uint64_t step, const auto& number_in) {
+            if (step == start_position() && !number)
+            {
+                return;
+            }
+            const auto interval = interval_at(step, number);
+            const auto* segment = segment_of(interval);
+            number = first_numbers[interval] + (segment ? number_in(*segment) : number - light_events_begin(interval));
+        };
+        for (auto& change : threads_.switches)
+        {
+            renumber(change.event_number, change.step, [&](const index_segment& segment) {
+                return matching_entry(
+                           std::ranges::equal_range(segment.thread_switches, change.step, {}, &thread_switch::step),
+                           [&](const thread_switch& entry) { return entry.thread_id == change.thread_id; }, "thread switches")
+                    .event_number;
+            });
+        }
+        for (auto& stack : thread_stacks_)
+        {
+            renumber(stack.event_number, stack.step, [&](const index_segment& segment) {
+                return matching_entry(
+                           segment.thread_stacks,
+                           [&](const thread_stack& entry) { return entry.step == stack.step && entry.thread_id == stack.thread_id; },
+                           "threads")
+                    .event_number;
+            });
+        }
+        for (auto& view : section_views_)
+        {
+            const auto light_view = view;
+            renumber(view.event_number, view.step, [&](const index_segment& segment) {
+                return matching_entry(
+                           segment.section_views,
+                           [&](const section_view& entry) { return entry.step == view.step && entry.address == view.address; },
+                           "section views")
+                    .event_number;
+            });
+            if (view.unmap_step != UINT64_MAX)
+            {
+                renumber(view.unmap_event_number, view.unmap_step, [&](const index_segment& segment) {
+                    return matching_entry(
+                               segment.section_views,
+                               [&](const section_view& entry) {
+                                   return entry.unmap_step == light_view.unmap_step && entry.address == light_view.address;
+                               },
+                               "section views")
+                        .unmap_event_number;
+                });
+            }
+        }
+        for (auto& mod : modules_)
+        {
+            renumber(mod.load_event_number, mod.load_step, [&](const index_segment& segment) {
+                return matching_entry(
+                           segment.modules,
+                           [&](const module_entry& entry) { return entry.load_step == mod.load_step && entry.base == mod.base; }, "modules")
+                    .load_event_number;
+            });
+            if (mod.unload_step)
+            {
+                renumber(*mod.unload_event_number, *mod.unload_step, [&](const index_segment& segment) {
+                    return matching_entry(
+                               segment.modules,
+                               [&](const module_entry& entry) { return entry.unload_step == mod.unload_step && entry.base == mod.base; },
+                               "modules")
+                        .unload_event_number.value_or(0);
+                });
+            }
+        }
+
+        // A replay can change the memory map in other steps than the recording did, such as where another process changed it,
+        // so an indexed interval takes its changes from the segment.
+        const auto& first_boundary = light.checkpoint_state_boundaries_.front();
+        mapping_changes_.resize(static_cast<size_t>(first_boundary.mapping_change_count));
+        memory_regions_.regions.resize(static_cast<size_t>(first_boundary.memory_region_count));
+        auto syscall = syscalls_ ? syscalls_->entries.begin() : std::vector<syscall_entry>::iterator{};
+        for (size_t interval = 0; interval < checkpoint_count; ++interval)
+        {
+            const auto* segment = segment_of(interval);
+            const auto& begin = light.checkpoint_state_boundaries_[interval];
+            const auto last = interval + 1 == checkpoint_count;
+            const auto end = last ? checkpoint_state_boundary{.mapping_change_count = light.mapping_changes_.size(),
+                                                              .memory_region_count = light.memory_regions_.regions.size()}
+                                  : light.checkpoint_state_boundaries_[interval + 1];
+            checkpoint_state_boundaries_[interval] = {.event_number = first_numbers[interval],
+                                                      .mapping_change_count = mapping_changes_.size(),
+                                                      .memory_region_count = memory_regions_.regions.size()};
+            const auto add_entries = [&](auto& entries, const auto& light_entries, const uint64_t from, const uint64_t to,
+                                         const auto* indexed) {
+                const auto source = indexed ? std::span(*indexed)
+                                            : std::span(light_entries).subspan(static_cast<size_t>(from), static_cast<size_t>(to - from));
+                for (auto entry : source)
+                {
+                    entry.event_number += first_numbers[interval] - (indexed ? 0 : begin.event_number);
+                    entries.push_back(entry);
+                }
+            };
+            add_entries(mapping_changes_, light.mapping_changes_, begin.mapping_change_count, end.mapping_change_count,
+                        segment ? &segment->mapping_changes : nullptr);
+            add_entries(memory_regions_.regions, light.memory_regions_.regions, begin.memory_region_count, end.memory_region_count,
+                        segment ? &segment->memory_regions : nullptr);
+            if (!syscalls_)
+            {
+                continue;
+            }
+            const auto next = last ? syscalls_->entries.end()
+                                   : std::ranges::partition_point(syscall, syscalls_->entries.end(), [&](const syscall_entry& entry) {
+                                         return entry.step <= checkpoints_[interval + 1].step;
+                                     });
+            const auto calls = std::span(syscall, next);
+            syscall = next;
+            if (segment && !std::ranges::equal(calls, segment->syscalls, {}, &syscall_entry::step, &syscall_entry::step))
+            {
+                throw_segment_mismatch("syscalls");
+            }
+            for (size_t i = 0; i < calls.size(); ++i)
+            {
+                calls[i].event_number =
+                    first_numbers[interval] + (segment ? segment->syscalls[i].event_number : calls[i].event_number - begin.event_number);
+                calls[i].event_count = segment ? segment->syscalls[i].event_count : calls[i].event_count;
+            }
+        }
     }
 
     void trace::compute_id()
@@ -1123,6 +1382,19 @@ namespace sogen::ttd
         return reusable;
     }
 
+    std::span<const code_entry> trace::chunk_code(const uint32_t index) const
+    {
+        const auto* segment = chunk_segments_.empty() ? nullptr : chunk_segments_[index].get();
+        return segment ? segment->code : code_;
+    }
+
+    std::vector<std::byte> trace::read_chunk(const uint32_t index)
+    {
+        const auto& entry = chunks_[index];
+        const auto indexed = !chunk_segments_.empty() && chunk_segments_[index];
+        return read_file_bytes(indexed ? index_file_ : file_, entry.offset, entry.size);
+    }
+
     std::shared_ptr<const decoded_chunk> trace::chunk(const uint32_t index)
     {
         if (auto cached = cached_chunk_at(index))
@@ -1139,7 +1411,7 @@ namespace sogen::ttd
         auto decoded =
             std::make_shared<decoded_chunk>(ahead ? std::move(*ahead)
                                                   : decode_chunk(
-                                                        read_bytes(entry.offset, entry.size), code_,
+                                                        read_chunk(index), chunk_code(index),
                                                         [this](const uint64_t block) { return bulk(block); }, true, std::move(reuse)));
         if (decoded->events.size() != entry.event_count)
         {
@@ -1172,7 +1444,7 @@ namespace sogen::ttd
             {
                 if (!cached_chunk_at(index))
                 {
-                    pending.push_back({.index = index, .compressed = read_bytes(chunks_[index].offset, chunks_[index].size)});
+                    pending.push_back({.index = index, .compressed = read_chunk(index)});
                 }
             }
             if (pending.size() < 2)
@@ -1188,7 +1460,7 @@ namespace sogen::ttd
             for (auto& chunk : pending)
             {
                 chunk.decoded = utils::background_task(
-                    [&] { return decode_chunk(chunk.compressed, code_, shared_bulk, true, std::move(chunk.reuse)); });
+                    [&] { return decode_chunk(chunk.compressed, chunk_code(chunk.index), shared_bulk, true, std::move(chunk.reuse)); });
             }
         }
         catch (const std::exception&)
@@ -1268,13 +1540,18 @@ namespace sogen::ttd
         }
         if (index >= bulk_table_.size())
         {
+            if (indexed_)
+            {
+                return indexed_->bulk(index);
+            }
             throw std::runtime_error("Invalid TTD bulk block reference");
         }
         const auto& entry = bulk_table_[static_cast<size_t>(index)];
         auto block = std::make_shared<std::vector<std::byte>>();
         if (entry.size)
         {
-            *block = decode_bulk_block(read_bytes(entry.offset, entry.size), version_ >= 8);
+            auto& file = indexed_intervals_.empty() || index < checkpoints_.size() ? file_ : index_file_;
+            *block = decode_bulk_block(read_file_bytes(file, entry.offset, entry.size), version_ >= 8);
             if (block->empty())
             {
                 throw std::runtime_error("Cannot decompress TTD bulk block");
@@ -1633,8 +1910,8 @@ namespace sogen::ttd
         return found;
     }
 
-    std::vector<access_event> trace::calls(const std::string_view name, const uint64_t start, const uint64_t end,
-                                           const operation_control& control)
+    std::vector<access_event> trace::find_calls(const std::string_view name, const uint64_t start, const uint64_t end,
+                                                const operation_control& control)
     {
         struct target
         {
@@ -1708,18 +1985,21 @@ namespace sogen::ttd
 
     std::vector<std::byte> trace::snapshot_registers(const size_t index)
     {
+        auto& file = indexed_intervals_.empty() ? file_ : index_file_;
         const auto& entry = register_snapshots_.at(index);
         const auto base = entry.base == UINT64_MAX ? index : entry.base;
         if (!register_base_cache_ || register_base_cache_->first != base)
         {
             const auto& base_entry = register_snapshots_[static_cast<size_t>(base)];
-            register_base_cache_.emplace(base, utils::compression::zstd::decompress(read_bytes(base_entry.offset, base_entry.size)));
+            register_base_cache_.emplace(base,
+                                         utils::compression::zstd::decompress(read_file_bytes(file, base_entry.offset, base_entry.size)));
         }
         if (base == index)
         {
             return register_base_cache_->second;
         }
-        return utils::compression::zstd::decompress_with_reference(read_bytes(entry.offset, entry.size), register_base_cache_->second);
+        return utils::compression::zstd::decompress_with_reference(read_file_bytes(file, entry.offset, entry.size),
+                                                                   register_base_cache_->second);
     }
 
     uint64_t trace::checkpoint_index(const uint64_t step) const
@@ -1902,11 +2182,10 @@ namespace sogen::ttd
         return step ? first_event_after(step - 1) : 0;
     }
 
-    not_indexed_error::not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing, const std::string_view reason)
+    not_indexed_error::not_indexed_error(std::vector<std::pair<uint64_t, uint64_t>> missing)
         : std::runtime_error([&] {
               std::ostringstream message{};
-              message << reason;
-              message << "This light TTD trace does not hold the guest's accesses at positions";
+              message << "This light TTD trace and its index do not hold the guest's accesses at positions";
               for (const auto& [first, last] : missing)
               {
                   message << " " << first << "-" << last;
@@ -1917,14 +2196,220 @@ namespace sogen::ttd
     {
     }
 
+    size_t trace::interval_of(const uint64_t step) const
+    {
+        const auto next = std::ranges::lower_bound(checkpoints_, step, {}, &checkpoint_entry::step);
+        return static_cast<size_t>(std::max<ptrdiff_t>(next - checkpoints_.begin() - 1, 0));
+    }
+
+    bool trace::lacks_events(const size_t interval, const uint64_t kinds, const uint64_t first_page, const uint64_t last_page) const
+    {
+        constexpr auto writes = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write);
+        const auto other_than = [kinds](const uint64_t held) { return (kinds & ~held) != 0; };
+        if (!this->partial() || interval >= written_pages_.size() || !other_than(static_cast<uint64_t>(access_kind::host_write)) ||
+            (!indexed_intervals_.empty() && indexed_intervals_[interval]))
+        {
+            return false;
+        }
+        const auto& pages = written_pages_[interval];
+        const auto page = std::ranges::lower_bound(pages, first_page);
+        return other_than(writes) || (page != pages.end() && *page <= last_page);
+    }
+
     void trace::require_events(const uint64_t kinds, const uint64_t first_step, const uint64_t last_step) const
+    {
+        if (kinds & ~static_cast<uint64_t>(access_kind::host_write))
+        {
+            require_accesses(all_access_kinds, 0, UINT64_MAX, first_step, last_step);
+        }
+    }
+
+    void trace::require_accesses(const uint64_t kinds, const uint64_t first_page, const uint64_t last_page, const uint64_t first_step,
+                                 const uint64_t last_step) const
     {
         const auto first = std::max(first_step, start_position() + 1);
         const auto last = std::min(last_step, metadata_.instruction_count);
-        if (this->light() && (kinds & ~static_cast<uint64_t>(access_kind::host_write)) && first <= last)
+        if (!this->partial() || first > last)
         {
-            throw not_indexed_error({{first, last}});
+            return;
         }
+        std::vector<std::pair<uint64_t, uint64_t>> missing{};
+        for (auto interval = interval_of(first); interval <= interval_of(last); ++interval)
+        {
+            if (!lacks_events(interval, kinds, first_page, last_page))
+            {
+                continue;
+            }
+            const auto begin = std::max(first, checkpoints_[interval].step + 1);
+            const auto end = std::min(last, checkpoints_[interval + 1].step);
+            if (!missing.empty() && missing.back().second + 1 == begin)
+            {
+                missing.back().second = end;
+            }
+            else
+            {
+                missing.emplace_back(begin, end);
+            }
+        }
+        if (!missing.empty())
+        {
+            throw not_indexed_error(std::move(missing));
+        }
+    }
+
+    void trace::require_registers(const std::span<const uint64_t> positions) const
+    {
+        std::set<uint64_t> missing{};
+        for (const auto position : positions)
+        {
+            const auto interval = interval_of(position);
+            // The registers at a checkpoint are those at the end of one interval and the start of the next.
+            const auto starts_next = interval + 1 < checkpoints_.size() && checkpoints_[interval + 1].step == position;
+            if (lacks_events(interval, all_access_kinds, 0, UINT64_MAX) &&
+                (!starts_next || interval + 1 >= written_pages_.size() || lacks_events(interval + 1, all_access_kinds, 0, UINT64_MAX)))
+            {
+                missing.insert(std::max(position, start_position() + 1));
+            }
+        }
+        if (!missing.empty())
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> ranges{};
+            for (const auto position : missing)
+            {
+                if (!ranges.empty() && interval_of(ranges.back().first) == interval_of(position))
+                {
+                    ranges.back().second = position;
+                }
+                else
+                {
+                    ranges.emplace_back(position, position);
+                }
+            }
+            throw not_indexed_error(std::move(ranges));
+        }
+    }
+
+    trace_index& trace::index()
+    {
+        if (!this->light())
+        {
+            throw std::invalid_argument("Only light TTD traces have an index");
+        }
+        if (!index_)
+        {
+            index_ = std::make_shared<trace_index>(index_path(path_), id_, written_pages_.size());
+        }
+        return *index_;
+    }
+
+    bool trace::refresh_indexed_trace()
+    {
+        this->index().update();
+        const auto is_current = [this](const size_t interval) {
+            return !index_->segment(interval) || indexed_->indexed_intervals_[interval];
+        };
+        if (indexed_ && std::ranges::all_of(std::views::iota(size_t{0}, index_->interval_count()), is_current))
+        {
+            return false;
+        }
+        auto& source = indexed_ ? *indexed_ : *this;
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+        const std::shared_ptr<trace> indexed(new trace(*this, *index_));
+        indexed->checkpoint_cache_size_ = checkpoint_cache_size_;
+        indexed->state_cache_ = source.state_cache_;
+        indexed->page_chain_cache_ = source.page_chain_cache_;
+        indexed->page_chain_base_ = source.page_chain_base_;
+        indexed->checkpoint_memory_cache_ = source.checkpoint_memory_cache_;
+        indexed->view_engine_ = source.view_engine_;
+        indexed_ = indexed;
+        return true;
+    }
+
+    std::shared_ptr<trace> trace::indexed_trace(const uint64_t kinds, const uint64_t first_step, const uint64_t last_step)
+    {
+        refresh_indexed_trace();
+        while (true)
+        {
+            try
+            {
+                indexed_->require_events(kinds, first_step, last_step);
+                return indexed_;
+            }
+            catch (const not_indexed_error& error)
+            {
+                extend_index(error);
+            }
+        }
+    }
+
+    void trace::extend_index(const not_indexed_error& error)
+    {
+        if (refresh_indexed_trace())
+        {
+            return;
+        }
+        if (!indexer_)
+        {
+            throw not_indexed_error(error);
+        }
+        std::set<size_t> missing{};
+        for (const auto& [first, last] : error.missing())
+        {
+            const auto intervals = unindexed_intervals(first, last);
+            missing.insert(intervals.begin(), intervals.end());
+        }
+        const std::vector intervals(missing.begin(), missing.end());
+        indexer_(intervals);
+        if (!refresh_indexed_trace() ||
+            std::ranges::any_of(intervals, [this](const size_t interval) { return !index_->segment(interval); }))
+        {
+            throw std::runtime_error("The TTD indexer did not add what a query needs");
+        }
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> trace::indexed_ranges()
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> ranges{};
+        this->index().update();
+        for (size_t interval = 0; interval < written_pages_.size(); ++interval)
+        {
+            if (!index_->segment(interval))
+            {
+                continue;
+            }
+            const auto first = checkpoints_[interval].step + 1;
+            const auto last = checkpoints_[interval + 1].step;
+            if (!ranges.empty() && ranges.back().second + 1 == first)
+            {
+                ranges.back().second = last;
+            }
+            else
+            {
+                ranges.emplace_back(first, last);
+            }
+        }
+        return ranges;
+    }
+
+    std::vector<size_t> trace::unindexed_intervals(const uint64_t first_step, const uint64_t last_step)
+    {
+        std::vector<size_t> intervals{};
+        this->index().update();
+        for (size_t interval = 0; interval < written_pages_.size(); ++interval)
+        {
+            if (!index_->segment(interval) && first_step <= checkpoints_[interval + 1].step && last_step > checkpoints_[interval].step)
+            {
+                intervals.push_back(interval);
+            }
+        }
+        return intervals;
+    }
+
+    void trace::check_segment(const size_t interval, std::shared_ptr<const index_segment> segment) const
+    {
+        trace_index single(index_path(path_), id_, written_pages_.size());
+        single.set_segment(interval, std::move(segment));
+        const trace checked(*this, single);
     }
 
     std::span<const uint64_t> trace::written_pages(const size_t interval) const
@@ -1988,7 +2473,7 @@ namespace sogen::ttd
             return legacy_candidates(first_page, last_page, kind_mask, first_number, end_number);
         }
         std::vector<number_range> ranges{};
-        for (const auto& range : chunked_candidates(first_page, last_page, kind_mask))
+        for (const auto& range : chunked_candidates(first_page, last_page, kind_mask, first_number, end_number))
         {
             const auto begin = std::max(range.begin, first_number);
             const auto end = std::min(range.end, end_number);
@@ -2000,7 +2485,7 @@ namespace sogen::ttd
         return ranges;
     }
 
-    const std::vector<page_entry>& trace::page_entries(const size_t block)
+    const std::vector<page_entry>& trace::page_entries(const size_t block, const bool indexed)
     {
         const auto cached = std::ranges::find(page_block_cache_, block, &cached_page_block::index);
         if (cached != page_block_cache_.end())
@@ -2009,7 +2494,7 @@ namespace sogen::ttd
             return page_block_cache_.back().entries;
         }
         const auto& entry = page_blocks_[block];
-        auto entries = decode_page_block(read_bytes(entry.offset, entry.size), entry);
+        auto entries = decode_page_block(read_file_bytes(indexed ? index_file_ : file_, entry.offset, entry.size), entry);
         if (page_block_cache_.size() == cached_page_blocks)
         {
             page_block_cache_.erase(page_block_cache_.begin());
@@ -2018,32 +2503,49 @@ namespace sogen::ttd
     }
 
     std::vector<trace::number_range> trace::chunked_candidates(const uint64_t first_page, const uint64_t last_page,
-                                                               const uint64_t kind_mask)
+                                                               const uint64_t kind_mask, const uint64_t first_number,
+                                                               const uint64_t end_number)
     {
-        // Entries of one page can continue from the block before the first block starting at or after it.
-        auto block = std::ranges::lower_bound(page_blocks_, first_page, {}, &page_block::first_page);
-        if (block != page_blocks_.begin())
-        {
-            --block;
-        }
-
         std::vector<uint32_t> matches{};
-        for (; block != page_blocks_.end() && block->first_page <= last_page; ++block)
-        {
-            const auto& entries = page_entries(static_cast<size_t>(block - page_blocks_.begin()));
-            for (auto position = std::ranges::lower_bound(entries, first_page, {}, &page_entry::page);
-                 position != entries.end() && position->page <= last_page; ++position)
+        const auto add_matches = [&](const size_t first_block, const size_t end_block, const event_source* source) {
+            const auto blocks = std::span(page_blocks_).subspan(first_block, end_block - first_block);
+            // Entries of one page can continue from the block before the first block starting at or after it.
+            auto block = std::ranges::lower_bound(blocks, first_page, {}, &page_block::first_page);
+            if (block != blocks.begin())
             {
-                const auto& entry = *position;
-                if (!(entry.kinds & kind_mask))
+                --block;
+            }
+            for (; block != blocks.end() && block->first_page <= last_page; ++block)
+            {
+                const auto& entries = page_entries(first_block + static_cast<size_t>(block - blocks.begin()), source && source->segment);
+                for (auto position = std::ranges::lower_bound(entries, first_page, {}, &page_entry::page);
+                     position != entries.end() && position->page <= last_page; ++position)
                 {
-                    continue;
+                    const auto& entry = *position;
+                    if (!(entry.kinds & kind_mask))
+                    {
+                        continue;
+                    }
+                    if (entry.chunk >= (source ? source->chunks.size() : chunks_.size()))
+                    {
+                        throw std::runtime_error("Invalid TTD page index entry");
+                    }
+                    if (const auto chunk = source ? source->chunks[entry.chunk] : entry.chunk; chunk != UINT32_MAX)
+                    {
+                        matches.push_back(chunk);
+                    }
                 }
-                if (entry.chunk >= chunks_.size())
-                {
-                    throw std::runtime_error("Invalid TTD page index entry");
-                }
-                matches.push_back(entry.chunk);
+            }
+        };
+        if (event_sources_.empty())
+        {
+            add_matches(0, page_blocks_.size(), nullptr);
+        }
+        for (const auto& source : event_sources_)
+        {
+            if (source.first_event < end_number && first_number < source.end_event)
+            {
+                add_matches(source.first_block, source.end_block, &source);
             }
         }
         std::ranges::sort(matches);
@@ -2070,9 +2572,9 @@ namespace sogen::ttd
             const std::scoped_lock lock(file_mutex);
             return bulk(block);
         };
-        const auto read_chunk = [&](const chunk_entry& entry) {
+        const auto read_locked_chunk = [&](const uint32_t index) {
             const std::scoped_lock lock(file_mutex);
-            return read_bytes(entry.offset, entry.size);
+            return read_chunk(index);
         };
 
         struct pending_range
@@ -2092,8 +2594,8 @@ namespace sogen::ttd
             {
                 return {.cached = std::move(cached)};
             }
-            return {.decoding = utils::background_task([&, entry, compressed = read_chunk(entry), range] {
-                        return decode_matching_events(compressed, code_, shared_bulk, with_data, entry.event_count,
+            return {.decoding = utils::background_task([&, entry, compressed = read_locked_chunk(index), code = chunk_code(index), range] {
+                        return decode_matching_events(compressed, code, shared_bulk, with_data, entry.event_count,
                                                       range.begin - entry.first_event, range.end - entry.first_event, filter);
                     })};
         };
@@ -2229,15 +2731,15 @@ namespace sogen::ttd
         return std::nullopt;
     }
 
-    std::vector<access_event> trace::accesses(uint64_t address, uint64_t size, uint64_t first_step, uint64_t last_step, uint64_t kind_mask,
-                                              const operation_control& control)
+    std::vector<access_event> trace::find_accesses(uint64_t address, uint64_t size, uint64_t first_step, uint64_t last_step,
+                                                   uint64_t kind_mask, const operation_control& control)
     {
         std::vector<access_event> result{};
         if (!size || first_step > last_step)
         {
             return result;
         }
-        require_events(kind_mask, first_step, last_step);
+        require_accesses(kind_mask, address / page_size, last_byte(address, size) / page_size, first_step, last_step);
         const auto first_number = first_event_at_or_after(first_step);
         const auto end_number = last_step == UINT64_MAX ? metadata_.event_count : first_event_after(last_step);
         const auto last = last_byte(address, size);
@@ -2258,55 +2760,97 @@ namespace sogen::ttd
         return result;
     }
 
-    std::optional<access_event> trace::next_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
+    std::optional<access_event> trace::find_next_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
     {
         if (!size || step == UINT64_MAX)
         {
             return std::nullopt;
         }
-        require_events(kind_mask, step + 1);
         const auto last = last_byte(address, size);
         const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
-        range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, first_event_after(step), metadata_.event_count),
-                        false);
-        for (size_t position = 0; position < scan.ranges().size(); ++position)
-        {
-            for (const auto& event : scan.events(position))
+        const auto find = [&](const uint64_t first_number, const uint64_t end_number) -> std::optional<access_event> {
+            range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, first_number, end_number), false);
+            for (size_t position = 0; position < scan.ranges().size(); ++position)
             {
-                if (filter.matches(event))
+                for (const auto& event : scan.events(position))
+                {
+                    if (filter.matches(event))
+                    {
+                        return event;
+                    }
+                }
+            }
+            return std::nullopt;
+        };
+        auto first_number = first_event_after(step);
+        if (this->partial())
+        {
+            // The nearest intervals first: the later ones may lack events.
+            for (auto interval = interval_of(step + 1); interval < written_pages_.size(); ++interval)
+            {
+                require_accesses(kind_mask, address / page_size, last / page_size, std::max(step, checkpoints_[interval].step) + 1,
+                                 checkpoints_[interval + 1].step);
+                const auto end_number = checkpoint_state_boundaries_[interval + 1].event_number;
+                if (auto event = find(first_number, end_number))
                 {
                     return event;
                 }
+                first_number = std::max(first_number, end_number);
             }
         }
-        return std::nullopt;
+        return find(first_number, metadata_.event_count);
     }
 
-    std::optional<access_event> trace::previous_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
+    std::optional<access_event> trace::find_previous_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
     {
         if (!size || !step)
         {
             return std::nullopt;
         }
-        require_events(kind_mask, 0, step - 1);
         const auto last = last_byte(address, size);
         const event_filter filter{.kind_mask = kind_mask, .first_address = address, .last_address = last};
-        range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, 0, first_event_after(step - 1)), true);
-        for (size_t position = 0; position < scan.ranges().size(); ++position)
-        {
-            for (const auto& event : std::views::reverse(scan.events(position)))
+        const auto find = [&](const uint64_t first_number, const uint64_t end_number) -> std::optional<access_event> {
+            range_scan scan(*this, candidates(address / page_size, last / page_size, kind_mask, first_number, end_number), true);
+            for (size_t position = 0; position < scan.ranges().size(); ++position)
             {
-                if (filter.matches(event))
+                for (const auto& event : std::views::reverse(scan.events(position)))
+                {
+                    if (filter.matches(event))
+                    {
+                        return event;
+                    }
+                }
+            }
+            return std::nullopt;
+        };
+        auto end_number = first_event_after(step - 1);
+        if (this->partial() && !written_pages_.empty())
+        {
+            for (auto interval = std::min(interval_of(step - 1), written_pages_.size() - 1) + 1; interval-- > 0;)
+            {
+                const auto first_number = checkpoint_state_boundaries_[interval].event_number;
+                if (const auto after = checkpoint_state_boundaries_[interval + 1].event_number; after < end_number)
+                {
+                    if (auto event = find(after, end_number))
+                    {
+                        return event;
+                    }
+                    end_number = after;
+                }
+                require_accesses(kind_mask, address / page_size, last / page_size, checkpoints_[interval].step + 1,
+                                 std::min(step - 1, checkpoints_[interval + 1].step));
+                if (auto event = find(first_number, end_number))
                 {
                     return event;
                 }
+                end_number = std::min(end_number, first_number);
             }
         }
-        return std::nullopt;
+        return find(0, end_number);
     }
 
-    std::vector<std::optional<uint8_t>> trace::memory_at(const uint64_t position, const uint64_t address, const uint64_t size,
-                                                         const operation_control& control)
+    std::vector<std::optional<uint8_t>> trace::find_memory(const uint64_t position, const uint64_t address, const uint64_t size,
+                                                           const operation_control& control)
     {
         if (position > metadata_.instruction_count)
         {
@@ -2408,22 +2952,27 @@ namespace sogen::ttd
                                .first_event = other.event_number,
                                .end_event = other.unmap_event_number});
         }
-        if (this->light())
+        if (!checkpoint_section_sizes_.empty())
         {
-            // The position is a checkpoint, which has the section's bytes, unless the host changed them right after it.
-            auto value = section_memory_at(position, view.storage, first, size);
-            const auto end_number = first_event_after(position);
-            for (auto number = first_event_after_state(position); value && number < end_number; ++number)
+            const auto checkpoint_step = checkpoint_step_for(position);
+            if (auto value = section_memory_at(checkpoint_step, view.storage, first, size))
             {
-                const auto event = event_at(number);
-                if (std::ranges::any_of(
-                        aliases, [&](const memory_alias& alias) { return overlaps(event.address, event.size, alias.address, alias.size); }))
+                constexpr auto writes = static_cast<uint64_t>(access_kind::write) | static_cast<uint64_t>(access_kind::host_write);
+                const auto after_checkpoint = first_event_after_state(checkpoint_step);
+                const auto boundary = first_event_after(position);
+                for (auto& alias : aliases)
                 {
-                    value.reset();
+                    alias.first_event = std::max(alias.first_event, after_checkpoint);
+                    alias.end_event = std::min(alias.end_event, boundary);
                 }
-            }
-            if (value)
-            {
+                const auto written = memory_from_aliases(position, aliases, size, writes, false, control);
+                for (size_t index = 0; index < written.size(); ++index)
+                {
+                    if (written[index])
+                    {
+                        (*value)[index] = written[index];
+                    }
+                }
                 return *std::move(value);
             }
         }
@@ -2632,11 +3181,7 @@ namespace sogen::ttd
     std::vector<std::optional<uint8_t>> trace::memory_from_accesses(const uint64_t position, const uint64_t address, const uint64_t size,
                                                                     const operation_control& control)
     {
-        if (this->light())
-        {
-            throw not_indexed_error({{start_position() + 1, metadata_.instruction_count}},
-                                    "No checkpoint holds this memory, only accesses show it. ");
-        }
+        require_events(all_access_kinds);
         const memory_alias alias{.address = address, .size = size, .end_event = metadata_.event_count};
         auto value = memory_from_aliases(position, std::span(&alias, 1), size, all_access_kinds, true, control);
         // What no access shows is what the checkpoint the position replays from holds, unless remapped since.
@@ -3603,10 +4148,76 @@ namespace sogen::ttd
         }
     }
 
+    std::vector<access_event> trace::accesses(uint64_t address, uint64_t size, uint64_t first_step, uint64_t last_step, uint64_t kind_mask,
+                                              const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_accesses(address, size, first_step, last_step, kind_mask, control); });
+    }
+
+    std::optional<access_event> trace::next_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
+    {
+        return with_events([&](trace& events) { return events.find_next_access(address, size, step, kind_mask); });
+    }
+
+    std::optional<access_event> trace::previous_access(uint64_t address, uint64_t size, uint64_t step, uint64_t kind_mask)
+    {
+        return with_events([&](trace& events) { return events.find_previous_access(address, size, step, kind_mask); });
+    }
+
+    std::vector<std::optional<uint8_t>> trace::memory_at(const uint64_t position, const uint64_t address, const uint64_t size,
+                                                         const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_memory(position, address, size, control); });
+    }
+
+    std::vector<self_modifying_hit> trace::self_modifying_code(const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_self_modifying_code(control); });
+    }
+
+    std::vector<access_event> trace::calls(const std::string_view name, const uint64_t start, const uint64_t end,
+                                           const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_calls(name, start, end, control); });
+    }
+
+    std::vector<call_event> trace::calls_to(const uint64_t address, const uint64_t start, const uint64_t end,
+                                            const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_calls_to(address, start, end, control); });
+    }
+
+    std::vector<indirect_branch> trace::indirect_branches(const std::span<const std::pair<uint64_t, uint64_t>> ranges, const bool jumps,
+                                                          const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_indirect_branches(ranges, jumps, control); });
+    }
+
+    std::vector<exception_event> trace::exceptions(const operation_control& control)
+    {
+        return with_events([&](trace& events) { return events.find_exceptions(control); });
+    }
+
+    std::optional<access_event> trace::previous_instruction(const uint64_t step, const uint32_t thread_id)
+    {
+        return with_events([&](trace& events) { return events.find_previous_instruction(step, thread_id); });
+    }
+
+    std::optional<access_event> trace::next_instruction(const uint64_t step, const uint32_t thread_id)
+    {
+        return with_events([&](trace& events) { return events.find_next_instruction(step, thread_id); });
+    }
+
     std::optional<trace_difference> first_difference(trace& first, trace& second)
     {
-        first.require_events(all_access_kinds);
-        second.require_events(all_access_kinds);
+        if (first.light())
+        {
+            return first_difference(*first.indexed_trace(all_access_kinds), second);
+        }
+        if (second.light())
+        {
+            return first_difference(first, *second.indexed_trace(all_access_kinds));
+        }
         const auto kinds = first.access_mask() & second.access_mask();
         if (!kinds)
         {
@@ -3734,7 +4345,7 @@ namespace sogen::ttd
         };
     }
 
-    std::vector<self_modifying_hit> trace::self_modifying_code(const operation_control& control)
+    std::vector<self_modifying_hit> trace::find_self_modifying_code(const operation_control& control)
     {
         struct pending_hit
         {
@@ -3845,7 +4456,7 @@ namespace sogen::ttd
         return std::nullopt;
     }
 
-    std::optional<access_event> trace::previous_instruction(const uint64_t step, const uint32_t thread_id)
+    std::optional<access_event> trace::find_previous_instruction(const uint64_t step, const uint32_t thread_id)
     {
         if (step <= start_position() + 1)
         {
@@ -3872,7 +4483,7 @@ namespace sogen::ttd
         return std::nullopt;
     }
 
-    std::optional<access_event> trace::next_instruction(const uint64_t step, const uint32_t thread_id)
+    std::optional<access_event> trace::find_next_instruction(const uint64_t step, const uint32_t thread_id)
     {
         const auto& switches = threads_.switches;
         if (switches.empty())
@@ -3952,11 +4563,11 @@ namespace sogen::ttd
         }
     }
 
-    std::vector<call_event> trace::calls_to(const uint64_t address, const uint64_t start, const uint64_t end,
-                                            const operation_control& control)
+    std::vector<call_event> trace::find_calls_to(const uint64_t address, const uint64_t start, const uint64_t end,
+                                                 const operation_control& control)
     {
         require_events(all_access_kinds, start, end);
-        if (!(access_mask() & static_cast<uint64_t>(access_kind::execute)))
+        if (!this->light() && !(access_mask() & static_cast<uint64_t>(access_kind::execute)))
         {
             throw std::runtime_error("TTD call queries need a trace recorded with execute events");
         }
@@ -3992,11 +4603,11 @@ namespace sogen::ttd
         return result;
     }
 
-    std::vector<indirect_branch> trace::indirect_branches(const std::span<const std::pair<uint64_t, uint64_t>> ranges, const bool jumps,
-                                                          const operation_control& control)
+    std::vector<indirect_branch> trace::find_indirect_branches(const std::span<const std::pair<uint64_t, uint64_t>> ranges,
+                                                               const bool jumps, const operation_control& control)
     {
         require_events(static_cast<uint64_t>(access_kind::execute));
-        if (!(access_mask() & static_cast<uint64_t>(access_kind::execute)) || !has_instruction_bytes())
+        if (!this->light() && (!(access_mask() & static_cast<uint64_t>(access_kind::execute)) || !has_instruction_bytes()))
         {
             throw std::runtime_error("TTD branch queries need a trace recorded with execute events and their bytes");
         }
@@ -4097,11 +4708,11 @@ namespace sogen::ttd
         return result;
     }
 
-    std::vector<exception_event> trace::exceptions(const operation_control& control)
+    std::vector<exception_event> trace::find_exceptions(const operation_control& control)
     {
         constexpr auto needed = static_cast<uint64_t>(access_kind::execute) | static_cast<uint64_t>(access_kind::host_write);
         require_events(needed);
-        if ((access_mask() & needed) != needed || !has_access_data())
+        if (!this->light() && ((access_mask() & needed) != needed || !has_access_data()))
         {
             throw std::runtime_error("TTD exception queries need a trace recorded with execute and host write events");
         }

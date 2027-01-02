@@ -345,6 +345,58 @@ def main() -> None:
                 assert rebuilt.event_count == full.event_count
                 assert ttd.first_difference(full, rebuilt) is None
 
+            # With an index, its queries answer like those of the full recording. What the index lacks still raises.
+            indexing_emulator = ttd.create_emulator(sample, headless=True, **settings)
+            ttd.build_index(light, [indexing_emulator], middle, middle)
+            covered = bisect.bisect_left(light.checkpoints, middle)
+            assert light.indexed_ranges == [(light.checkpoints[covered - 1] + 1, light.checkpoints[covered])]
+            kinds = ttd.READ | ttd.WRITE | ttd.HOST_WRITE | ttd.EXECUTE
+
+            def facts(events):
+                return [(e.position, e.ip, e.address, e.kind, bytes(e.data)) for e in events]
+
+            def registers(recorded, position):
+                cpu = recorded.cpu_at(position)
+                return [cpu.read_register(register) for register in (sogen.Register.rax, sogen.Register.rsp, sogen.Register.rip)]
+
+            assert registers(light, middle) == registers(full, middle)
+            try:
+                light.cpu_at(light.checkpoints[1] // 2)
+                raise AssertionError("An index answered for positions it does not hold")
+            except ttd.NotIndexedError:
+                pass
+
+            # The emulator goes on to the end and back again, as queries ask for intervals in any order.
+            light.attach_indexer([indexing_emulator])
+            sampled = random.Random(1)
+            for _ in range(40):
+                position = sampled.randint(1, full.instruction_count)
+                event = next(full.events(start=position))
+                assert registers(light, position) == registers(full, position), position
+                assert light.memory_at(position, event.address, 64) == full.memory_at(position, event.address, 64), position
+                for query in ("next_access", "previous_access"):
+                    for wanted in (ttd.WRITE | ttd.HOST_WRITE, kinds):
+                        answers = [getattr(recorded, query)(event.address, 8, position=position, kinds=wanted)
+                                   for recorded in (light, full)]
+                        assert facts(filter(None, answers[:1])) == facts(filter(None, answers[1:])), (query, position)
+                assert facts(light.events(start=position, end=position + 100)) == facts(full.events(start=position, end=position + 100))
+            light.attach_indexer(None)
+            ttd.build_index(light, [indexing_emulator])
+            assert light.indexed_ranges == [(1, light.instruction_count)]
+            assert ttd.first_difference(full, light) is None
+
+            # The command line builds the same index, and an unfinished record at its end does not count.
+            cli_light = shutil.copy(pathlib.Path(directory) / "light.sogttd", pathlib.Path(directory) / "light-cli.sogttd")
+            index = pathlib.Path(f"{cli_light}.idx")
+            run("--ttd-index", str(cli_light), "--ttd-to", "1", *emulator_args, sample)
+            index.write_bytes(index.read_bytes()[:-100])
+            with ttd.Trace(str(cli_light)) as truncated:
+                assert truncated.indexed_ranges == []
+            run("--ttd-index", str(cli_light), *emulator_args, sample)
+            query = ["--ttd-access", "all", "--ttd-address", hex(event.address), "--ttd-size", "8"]
+            assert run("--ttd-query", str(cli_light), *query) == run(
+                "--ttd-query", str(pathlib.Path(directory) / "full.sogttd"), *query)
+
         # At its checkpoints, a light recording shows the memory a replay has there, also where memory was mapped around
         # the checkpoint without a host write in between.
         with record_small("light-start.sogttd", light=True, checkpoint_interval=200000, max_instructions=600000) as light:

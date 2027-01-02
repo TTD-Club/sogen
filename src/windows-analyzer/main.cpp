@@ -898,9 +898,11 @@ namespace sogen
                         debugger::enter_breakpoint(win_emu, win_emu.mod_manager.executable->entry_point);
                     }
 #endif
-                    if (options.ttd.replays())
+                    if (options.ttd.replays() || options.ttd.indexes())
                     {
-                        const auto result = ttd::replay(win_emu, options.ttd);
+                        const auto result = options.ttd.indexes()
+                                                ? ttd::build_index(win_emu, options.ttd, [&] { return signals_received > 0; })
+                                                : ttd::replay(win_emu, options.ttd);
                         if (result.failure)
                         {
                             return emit_failure(*result.failure);
@@ -1409,7 +1411,7 @@ namespace sogen
             {
                 ui = std::make_unique<ttd::recordable_ui_backend>(create_default_ui_backend());
             }
-            else if (options.ttd.replays())
+            else if (options.ttd.replays() || options.ttd.indexes())
             {
                 ui = std::make_unique<ttd::recordable_ui_backend>(std::make_unique<null_ui_backend>());
             }
@@ -2000,7 +2002,7 @@ namespace sogen
                                                .backend_name = backend_name,
                                            });
                 ttd::apply_recorded_clock_contract(options.ttd);
-                if (options.ttd.records() || options.ttd.replays())
+                if (options.ttd.records() || options.ttd.replays() || options.ttd.indexes())
                 {
                     options.backend = backend_type::unicorn;
                     options.reproducible = true;

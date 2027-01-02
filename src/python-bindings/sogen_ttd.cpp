@@ -80,12 +80,66 @@ namespace sogen::py
             std::vector<std::optional<uint8_t>> value{};
         };
 
+        // The callbacks run on the calling thread while the GIL is released. The references must outlive the control.
+        ttd::operation_control python_control(const nb::object& interrupted, const nb::object& progress)
+        {
+            ttd::operation_control control{};
+            if (!interrupted.is_none())
+            {
+                control.interrupted = [&interrupted] {
+                    const nb::gil_scoped_acquire acquire{};
+                    return nb::cast<bool>(interrupted());
+                };
+            }
+            if (!progress.is_none())
+            {
+                control.progress = [&progress](const uint64_t done, const uint64_t total) {
+                    const nb::gil_scoped_acquire acquire{};
+                    progress(done, total);
+                };
+            }
+            return control;
+        }
+
+        // What Trace.attach_indexer got.
+        struct python_indexer
+        {
+            std::vector<nb::object> emulators{};
+            std::vector<windows_emulator*> natives{};
+            nb::object interrupted{};
+            nb::object progress{};
+
+            int traverse(const visitproc visit, void* arg) const
+            {
+                for (const auto& emulator : this->emulators)
+                {
+                    Py_VISIT(emulator.ptr());
+                }
+                Py_VISIT(this->interrupted.ptr());
+                Py_VISIT(this->progress.ptr());
+                return 0;
+            }
+        };
+
         class ttd_trace
         {
           public:
             explicit ttd_trace(const std::filesystem::path& path)
                 : trace_(std::make_shared<ttd::trace>(path))
             {
+            }
+
+            explicit ttd_trace(std::shared_ptr<ttd::trace> trace)
+                : trace_(std::move(trace))
+            {
+            }
+
+            // A trace with the events of `kinds` in the range: itself, or for a light one with the events of its index.
+            ttd_trace with_events(const uint64_t kinds, const uint64_t start, const uint64_t end) const
+            {
+                constexpr auto host_writes = static_cast<uint64_t>(access_kind::host_write);
+                return this->native().light() && (kinds & ~host_writes) ? ttd_trace(this->native().indexed_trace(kinds, start, end))
+                                                                        : *this;
             }
 
             ttd::trace& native() const
@@ -100,7 +154,40 @@ namespace sogen::py
             // The file stays open while a replay or an event iterator of this trace exists.
             void close()
             {
+                this->set_indexer(nullptr);
                 this->trace_.reset();
+            }
+
+            void set_indexer(std::shared_ptr<python_indexer> indexer)
+            {
+                this->indexer_ = std::move(indexer);
+                if (!this->trace_)
+                {
+                    return;
+                }
+                if (!this->indexer_)
+                {
+                    this->trace_->set_indexer({});
+                    return;
+                }
+                this->trace_->set_indexer([attached = std::weak_ptr(this->indexer_),
+                                           &recorded = *this->trace_](const std::span<const size_t> intervals) {
+                    const auto current = attached.lock();
+                    if (!current)
+                    {
+                        throw std::runtime_error("The TTD trace with the indexer is gone");
+                    }
+                    // Queries come with or without the GIL.
+                    const nb::gil_scoped_acquire acquire{};
+                    const nb::gil_scoped_release release{};
+                    ttd::index_intervals(recorded, current->natives, intervals, python_control(current->interrupted, current->progress));
+                });
+            }
+
+            int traverse(const visitproc visit, void* arg) const
+            {
+                // Copies of this trace, in replays and iterators, share the references.
+                return this->indexer_ && this->indexer_.use_count() == 1 ? this->indexer_->traverse(visit, arg) : 0;
             }
 
             ttd_event event(const ttd::access_event& event) const
@@ -156,6 +243,7 @@ namespace sogen::py
 
           private:
             std::shared_ptr<ttd::trace> trace_;
+            std::shared_ptr<python_indexer> indexer_{};
         };
 
         struct ttd_difference
@@ -190,9 +278,11 @@ namespace sogen::py
         class ttd_event_iterator
         {
           public:
-            ttd_event_iterator(const ttd_trace& recorded, const uint64_t first, const uint64_t kinds, const std::optional<uint32_t> thread)
+            ttd_event_iterator(const ttd_trace& recorded, const uint64_t first, const uint64_t end, const uint64_t kinds,
+                               const std::optional<uint32_t> thread)
                 : trace_(recorded),
                   reader_(recorded.native(), first),
+                  end_(end),
                   kinds_(kinds),
                   thread_(thread)
             {
@@ -207,7 +297,7 @@ namespace sogen::py
                 while (true)
                 {
                     const auto event = this->reader_.next(this->kinds_);
-                    if (!event)
+                    if (!event || event->step > this->end_)
                     {
                         throw nb::stop_iteration();
                     }
@@ -221,6 +311,7 @@ namespace sogen::py
           private:
             ttd_trace trace_;
             ttd::event_reader reader_;
+            uint64_t end_{};
             uint64_t kinds_{};
             std::optional<uint32_t> thread_{};
             // The switch in effect for the last event; events are read in order.
@@ -339,6 +430,57 @@ namespace sogen::py
             // The position the last successful seek or run_to reached; run_to checks the emulator is still there.
             mutable std::optional<uint64_t> replayed_{};
         };
+
+        std::vector<windows_emulator*> native_emulators(const std::vector<sogen_windows_emulator*>& emulators)
+        {
+            std::vector<windows_emulator*> natives{};
+            natives.reserve(emulators.size());
+            for (const auto* emulator : emulators)
+            {
+                natives.push_back(&emulator->native());
+            }
+            return natives;
+        }
+
+        void attach_indexer(ttd_trace& self, const std::optional<std::vector<nb::object>>& emulators, const nb::object& interrupted,
+                            const nb::object& progress)
+        {
+            if (!self.native().light())
+            {
+                throw nb::value_error("Only light TTD traces have an index");
+            }
+            if (!emulators)
+            {
+                self.set_indexer(nullptr);
+                return;
+            }
+            const auto indexer = std::make_shared<python_indexer>(
+                python_indexer{.emulators = *emulators, .natives = {}, .interrupted = interrupted, .progress = progress});
+            for (const auto& emulator : *emulators)
+            {
+                indexer->natives.push_back(&nb::cast<sogen_windows_emulator&>(emulator).native());
+            }
+            self.set_indexer(indexer);
+        }
+
+        // An attached indexer can refer back to the trace; these slots let the garbage collector free such cycles.
+        int trace_tp_traverse(PyObject* self, const visitproc visit, void* arg)
+        {
+            Py_VISIT(Py_TYPE(self));
+            return nb::inst_ready(self) ? nb::inst_ptr<ttd_trace>(self)->traverse(visit, arg) : 0;
+        }
+
+        int trace_tp_clear(PyObject* self)
+        {
+            nb::inst_ptr<ttd_trace>(self)->set_indexer(nullptr);
+            return 0;
+        }
+
+        std::array<PyType_Slot, 3> trace_slots = {{
+            {.slot = Py_tp_traverse, .pfunc = reinterpret_cast<void*>(trace_tp_traverse)},
+            {.slot = Py_tp_clear, .pfunc = reinterpret_cast<void*>(trace_tp_clear)},
+            {},
+        }};
 
         uint64_t end_position(const std::optional<uint64_t>& end)
         {
@@ -620,7 +762,7 @@ namespace sogen::py
                 .def("__iter__", [](nb::handle self) { return self; })
                 .def("__next__", &ttd_event_iterator::next);
 
-            nb::class_<ttd_trace>(m, "Trace", "A recorded trace, queried without replaying")
+            nb::class_<ttd_trace>(m, "Trace", nb::type_slots{trace_slots.data()}, "A recorded trace, queried without replaying")
                 .def(nb::init<std::filesystem::path>(), nb::arg("path"))
                 .def("close", &ttd_trace::close, "Release the trace file; replays and iterators keep their own reference")
                 .def("__enter__", [](nb::handle self) { return self; })
@@ -630,28 +772,8 @@ namespace sogen::py
                     "prepare_seeks",
                     [](const ttd_trace& self, const std::vector<sogen_windows_emulator*>& emulators, const nb::object& interrupted,
                        const nb::object& progress) {
-                        std::vector<windows_emulator*> natives{};
-                        natives.reserve(emulators.size());
-                        for (auto* emulator : emulators)
-                        {
-                            natives.push_back(&emulator->native());
-                        }
-                        // The callbacks run on this thread while the GIL is released.
-                        ttd::operation_control control{};
-                        if (!interrupted.is_none())
-                        {
-                            control.interrupted = [&] {
-                                const nb::gil_scoped_acquire acquire{};
-                                return nb::cast<bool>(interrupted());
-                            };
-                        }
-                        if (!progress.is_none())
-                        {
-                            control.progress = [&](const uint64_t done, const uint64_t total) {
-                                const nb::gil_scoped_acquire acquire{};
-                                progress(done, total);
-                            };
-                        }
+                        const auto natives = native_emulators(emulators);
+                        const auto control = python_control(interrupted, progress);
                         const nb::gil_scoped_release release{};
                         ttd::prepare_keyframes(self.native(), natives, control);
                     },
@@ -660,6 +782,14 @@ namespace sogen::py
                     "keyframes, so that seeks anywhere become fast; the emulators end up at arbitrary positions. "
                     "interrupted() returning True stops it with OperationCancelled (keyframes kept so far stay); "
                     "progress(done, total) reports instructions replayed")
+                .def("attach_indexer", &attach_indexer, nb::arg("emulators").none(), nb::arg("interrupted") = nb::none(),
+                     nb::arg("progress") = nb::none(),
+                     "For a light trace: from now on, queries replay the parts their index lacks on these emulators (from "
+                     "ttd.create_emulator, one thread each) and add them to the index file beside the trace, instead of raising "
+                     "NotIndexedError; None detaches them. interrupted and progress as for build_index, for each time that happens")
+                .def_prop_ro(
+                    "indexed_ranges", [](const ttd_trace& self) { return self.native().indexed_ranges(); },
+                    "For a light trace: the (first, last) positions whose events its index holds, in order")
                 .def_prop_rw(
                     "keyframe_budget", [](const ttd_trace& self) { return sogen::ttd::keyframes(self.native()).memory_budget(); },
                     [](const ttd_trace& self, const size_t budget) { sogen::ttd::keyframes(self.native()).set_memory_budget(budget); },
@@ -678,7 +808,8 @@ namespace sogen::py
                 .def_prop_ro(
                     "light", [](const ttd_trace& self) { return self.native().light(); },
                     "Whether this is a light recording, which holds host writes but no accesses of the guest. Queries that "
-                    "need those raise NotIndexedError.")
+                    "need those take them from the trace's index (see attach_indexer and build_index) or raise "
+                    "NotIndexedError. Event numbers count host writes only.")
                 .def(
                     "written_pages",
                     [](const ttd_trace& self, const size_t interval) {
@@ -786,12 +917,21 @@ namespace sogen::py
                      "Every read and write of the range up to end, with the range's value after each")
                 .def(
                     "events",
-                    [](const ttd_trace& self, const uint64_t first, const access_kind kinds, const std::optional<uint32_t> thread) {
-                        self.native().require_events(static_cast<uint64_t>(kinds));
-                        return ttd_event_iterator(self, first, static_cast<uint64_t>(kinds), thread);
+                    [](const ttd_trace& self, const uint64_t first, const access_kind kinds, const std::optional<uint32_t> thread,
+                       const uint64_t start, const std::optional<uint64_t> end) {
+                        const auto kind_mask = static_cast<uint64_t>(kinds);
+                        const auto recorded = self.with_events(kind_mask, start, end_position(end));
+                        auto& native = recorded.native();
+                        if (first && native.light() != self.native().light())
+                        {
+                            throw nb::value_error("Event numbers of a light trace count host writes only; pass start instead of first");
+                        }
+                        const auto first_in_range = start > native.start_position() ? native.first_event_after(start - 1) : 0;
+                        return ttd_event_iterator(recorded, std::max(first, first_in_range), end_position(end), kind_mask, thread);
                     },
                     nb::arg("first") = 0, nb::arg("kinds") = static_cast<access_kind>(ttd::all_access_kinds),
-                    nb::arg("thread") = nb::none(), "Iterate events from event number first, optionally only those of one thread")
+                    nb::arg("thread") = nb::none(), nb::kw_only(), nb::arg("start") = 0, nb::arg("end") = nb::none(),
+                    "Iterate events from event number first at positions start through end, optionally only those of one thread")
                 .def_prop_ro(
                     "modules",
                     [](const ttd_trace& self) {
@@ -1056,6 +1196,23 @@ namespace sogen::py
                 "depend on, and a UI whose window input a recording logs and a replay delivers again (headless=True for no "
                 "window). Accepts the keyword arguments of sogen.windows.create_application except backend and "
                 "use_relative_time.");
+
+            m.def(
+                "build_index",
+                [](const ttd_trace& recorded, const std::vector<sogen_windows_emulator*>& emulators, const uint64_t start,
+                   const std::optional<uint64_t> end, const nb::object& interrupted, const nb::object& progress) {
+                    const auto natives = native_emulators(emulators);
+                    const auto control = python_control(interrupted, progress);
+                    const nb::gil_scoped_release release{};
+                    ttd::build_index(recorded.native(), natives, start, end_position(end), control);
+                },
+                nb::arg("trace"), nb::arg("emulators"), nb::arg("start") = 0, nb::arg("end") = nb::none(),
+                nb::arg("interrupted") = nb::none(), nb::arg("progress") = nb::none(),
+                "Index a light trace at positions start through end, in whole checkpoint intervals: replay what the index file "
+                "beside the trace lacks on these emulators (from ttd.create_emulator, one thread each) and add every event. Raises "
+                "DivergenceError where a replay differs from the recording, which adds nothing for that interval. interrupted() "
+                "returning True stops it with OperationCancelled (finished intervals stay); progress(done, total) reports "
+                "instructions replayed");
 
             m.def(
                 "inject_ui_event",
